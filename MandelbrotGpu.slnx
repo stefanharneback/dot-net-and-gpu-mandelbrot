@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="MandelbrotGpu/MandelbrotGpu.csproj" />
+  <Project Path="MandelbrotGpu.Tests/MandelbrotGpu.Tests.csproj" />
+</Solution>

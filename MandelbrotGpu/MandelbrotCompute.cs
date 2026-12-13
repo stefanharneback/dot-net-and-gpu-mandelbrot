@@ -159,19 +159,27 @@ public sealed class MandelbrotCompute : IDisposable
     /// <summary>
     /// Computes a TDR-safe dispatch plan, splitting heavy FP64 or high-iteration frames into aligned tiles.
     /// </summary>
-    public DispatchPlan PlanDispatch()
+    public DispatchPlan PlanDispatch() =>
+        CalculateDispatchPlan(Width, Height, MaxIterations, Zoom, CurrentPrecisionMode);
+
+    internal static DispatchPlan CalculateDispatchPlan(
+        int width,
+        int height,
+        int maxIterations,
+        double zoom,
+        PrecisionMode precisionMode)
     {
-        bool useF32 = CurrentPrecisionMode switch
+        bool useF32 = precisionMode switch
         {
             PrecisionMode.ForceFP32 => true,
             PrecisionMode.ForceFP64 => false,
-            _ => Zoom < FloatPrecisionZoomLimit
+            _ => zoom < FloatPrecisionZoomLimit
         };
 
         long precisionWeight = useF32 ? 1L : 64L;
-        int iterations = Math.Max(MaxIterations, 1);
-        long workUnits = (long)Width * Height * iterations * precisionWeight;
-        int maxDimension = Math.Max(Width, Height);
+        int iterations = Math.Max(maxIterations, 1);
+        long workUnits = (long)width * height * iterations * precisionWeight;
+        int maxDimension = Math.Max(width, height);
 
         if (workUnits <= MaxSingleDispatchWorkUnits)
             return new DispatchPlan(useF32, maxDimension, 1);
@@ -181,8 +189,8 @@ public sealed class MandelbrotCompute : IDisposable
         int alignedTileSize = (rawTileSize / WorkgroupSize) * WorkgroupSize;
         int tileSize = Math.Clamp(alignedTileSize, MinTileSize, maxDimension);
 
-        int tilesX = (Width + tileSize - 1) / tileSize;
-        int tilesY = (Height + tileSize - 1) / tileSize;
+        int tilesX = (width + tileSize - 1) / tileSize;
+        int tilesY = (height + tileSize - 1) / tileSize;
         return new DispatchPlan(useF32, tileSize, tilesX * tilesY);
     }
 

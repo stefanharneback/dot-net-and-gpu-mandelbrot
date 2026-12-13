@@ -782,12 +782,13 @@ public sealed class MandelbrotApp : IDisposable
         Console.WriteLine($"Auto iterations: {(_autoIterationsEnabled ? $"ON ({_compute.MaxIterations:N0})" : "OFF")}");
     }
 
-    private static int CalculateAutoIterations(double zoom, int baseIterations)
+    internal static int CalculateAutoIterations(double zoom, int baseIterations)
     {
+        int minIterations = Math.Clamp(baseIterations, 64, MaxIterationLimit);
         double logZoom = Math.Max(0.0, Math.Log10(Math.Max(1.0, zoom)));
         int scaled = baseIterations + (int)Math.Round(180.0 * Math.Pow(logZoom, 1.85));
         int rounded = ((scaled + 31) / 32) * 32;
-        return Math.Clamp(rounded, Math.Max(64, baseIterations), MaxIterationLimit);
+        return Math.Clamp(rounded, minIterations, MaxIterationLimit);
     }
 
     private void CyclePerformanceProfile()

@@ -1,0 +1,153 @@
+using System.Numerics;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using SilkKey = Silk.NET.Input.Key;
+using WpfKey = System.Windows.Input.Key;
+
+namespace MandelbrotGpu.Tests;
+
+[TestClass]
+public sealed class CoreDomainTests
+{
+    [TestMethod]
+    public void TerrainGridCache_Build_ProducesValidBoundsAndIndices()
+    {
+        const int resolution = 16;
+        TerrainGridMesh mesh = TerrainGridCache.Build(resolution);
+
+        Assert.AreEqual(resolution * resolution * TerrainGridCache.FloatsPerVertex, mesh.Vertices.Length);
+        Assert.AreEqual((resolution - 1) * (resolution - 1) * 6, mesh.Indices.Length);
+
+        for (int i = 0; i < mesh.Vertices.Length; i += TerrainGridCache.FloatsPerVertex)
+        {
+            float x = mesh.Vertices[i + 0];
+            float z = mesh.Vertices[i + 1];
+            float u = mesh.Vertices[i + 2];
+            float v = mesh.Vertices[i + 3];
+
+            Assert.IsTrue(x >= -1.0001f && x <= 1.0001f);
+            Assert.IsTrue(z >= -1.0001f && z <= 1.0001f);
+            Assert.IsTrue(u >= 0f && u <= 1f);
+            Assert.IsTrue(v >= 0f && v <= 1f);
+        }
+
+        uint maxVertexIndex = (uint)(resolution * resolution - 1);
+        foreach (uint index in mesh.Indices)
+            Assert.IsTrue(index <= maxVertexIndex);
+    }
+
+    [TestMethod]
+    public void TerrainGridCache_Build_ThrowsWhenResolutionBelowTwo()
+    {
+        Assert.ThrowsException<ArgumentOutOfRangeException>(() => TerrainGridCache.Build(1));
+    }
+
+    [TestMethod]
+    public void FractalCatalog_ContainsAllKindsWithSixValidPresetsEach()
+    {
+        FractalKind[] expectedKinds = Enum.GetValues<FractalKind>();
+        CollectionAssert.AreEquivalent(
+            expectedKinds,
+            FractalCatalog.Definitions.Select(d => d.Kind).ToArray());
+
+        foreach (FractalDefinition def in FractalCatalog.Definitions)
+        {
+            Assert.AreEqual(6, def.Presets.Count, $"Expected 6 presets for {def.DisplayName}.");
+            Assert.AreEqual(def.Kind == FractalKind.Julia, def.UsesJuliaConstant);
+
+            foreach (FractalPreset preset in def.Presets)
+            {
+                Assert.IsFalse(string.IsNullOrWhiteSpace(preset.Name));
+                Assert.IsTrue(preset.Zoom > 0);
+                Assert.IsTrue(preset.Iterations > 0);
+                Assert.IsTrue(preset.HeightScale > 0f);
+            }
+        }
+    }
+
+    [TestMethod]
+    public void ColorPalette_AllPalettesReturnNormalizedFiniteRgbValues()
+    {
+        for (int paletteIndex = 0; paletteIndex < 4; paletteIndex++)
+        {
+            float[] palette = ColorPalette.GeneratePalette(paletteIndex, size: 256);
+            Assert.AreEqual(256 * 3, palette.Length);
+            Assert.IsTrue(ColorPalette.GetPaletteCycles(paletteIndex) > 0f);
+
+            foreach (float channel in palette)
+            {
+                Assert.IsTrue(float.IsFinite(channel));
+                Assert.IsTrue(channel >= 0f && channel <= 1f);
+            }
+        }
+    }
+
+    [TestMethod]
+    public void Camera_ClampsElevationDistanceAndProducesFiniteMatrices()
+    {
+        var camera = new Camera();
+
+        camera.Orbit(0f, 1000f);
+        Assert.IsTrue(camera.Position.Y > 0f);
+
+        camera.Orbit(0f, -1000f);
+        Assert.IsTrue(camera.Position.Y > 0f);
+
+        camera.Zoom(100f);
+        float minDistance = (camera.Position - camera.Target).Length();
+        Assert.IsTrue(minDistance >= 0.299f && minDistance <= 0.301f);
+
+        camera.Zoom(-1000f);
+        float maxDistance = (camera.Position - camera.Target).Length();
+        Assert.IsTrue(maxDistance >= 19.999f && maxDistance <= 20.001f);
+
+        camera.Pan(10f, -5f);
+        AssertFiniteMatrix(camera.GetViewMatrix());
+        AssertFiniteMatrix(Camera.GetProjectionMatrix(1.5f));
+    }
+
+    [TestMethod]
+    public void HotkeyBindings_MapsExpectedKeysAndRejectsUnmappedKeys()
+    {
+        Assert.IsTrue(HotkeyBindings.TryMapHudKey(WpfKey.U, out SilkKey uKey));
+        Assert.AreEqual(SilkKey.U, uKey);
+
+        Assert.IsTrue(HotkeyBindings.TryMapHudKey(WpfKey.T, out SilkKey tKey));
+        Assert.AreEqual(SilkKey.T, tKey);
+
+        Assert.IsTrue(HotkeyBindings.TryMapHudKey(WpfKey.D1, out SilkKey d1Key));
+        Assert.AreEqual(SilkKey.Number1, d1Key);
+
+        Assert.IsTrue(HotkeyBindings.TryMapHudKey(WpfKey.D6, out SilkKey d6Key));
+        Assert.AreEqual(SilkKey.Number6, d6Key);
+
+        Assert.IsTrue(HotkeyBindings.TryMapHudKey(WpfKey.Escape, out SilkKey escKey));
+        Assert.AreEqual(SilkKey.Escape, escKey);
+
+        Assert.IsFalse(HotkeyBindings.TryMapHudKey(WpfKey.F10, out _));
+    }
+
+    [TestMethod]
+    public void PerformanceSettings_AllProfilesHavePositiveResolutions()
+    {
+        foreach (PerformanceProfile profile in Enum.GetValues<PerformanceProfile>())
+        {
+            PerformanceSettings settings = PerformanceSettings.Create(profile);
+            Assert.IsTrue(settings.ComputeResolution > 0);
+            Assert.IsTrue(settings.RenderMeshResolution > 0);
+        }
+    }
+
+    private static void AssertFiniteMatrix(Matrix4x4 m)
+    {
+        float[] elements =
+        [
+            m.M11, m.M12, m.M13, m.M14,
+            m.M21, m.M22, m.M23, m.M24,
+            m.M31, m.M32, m.M33, m.M34,
+            m.M41, m.M42, m.M43, m.M44
+        ];
+
+        foreach (float e in elements)
+            Assert.IsTrue(float.IsFinite(e));
+    }
+}
