@@ -13,13 +13,26 @@ public enum PrecisionMode
 public readonly record struct DispatchPlan(bool UseF32, int TileSize, int TileCount);
 
 /// <summary>
-/// GPU-accelerated fractal set computation using OpenGL Compute Shaders.
+/// GPU-accelerated fractal set computation using specialized OpenGL Compute Shaders.
 /// </summary>
 public sealed class MandelbrotCompute : IDisposable
 {
-    private const int WorkgroupSize = 16;
+    private const int WorkgroupSize = 8;
     private const int MinTileSize = 32;
     private const long MaxSingleDispatchWorkUnits = 4_000_000_000L;
+
+    private readonly record struct ComputeProgramBinding(
+        uint Handle,
+        int UWidth,
+        int UHeight,
+        int UTileOffset,
+        int UTileMax,
+        int UXMin,
+        int UYMin,
+        int UXMax,
+        int UYMax,
+        int UMaxIterations,
+        int UJuliaC);
 
     public PrecisionMode CurrentPrecisionMode { get; set; } = PrecisionMode.Auto;
     public bool IsComputing { get; private set; }
@@ -49,36 +62,9 @@ public sealed class MandelbrotCompute : IDisposable
     };
 
     private readonly GL _gl;
-    private readonly uint _computeProgramF32;
-    private readonly uint _computeProgramF64;
+    private readonly Dictionary<(FractalKind Kind, bool UseF32), ComputeProgramBinding> _programs = new();
     private readonly uint _ssboMinMax;
     private bool _disposed;
-
-    // Uniform locations for F32 shader
-    private readonly int _uWidthF32;
-    private readonly int _uHeightF32;
-    private readonly int _uTileOffsetF32;
-    private readonly int _uTileMaxF32;
-    private readonly int _uXMinF32;
-    private readonly int _uYMinF32;
-    private readonly int _uXMaxF32;
-    private readonly int _uYMaxF32;
-    private readonly int _uMaxIterationsF32;
-    private readonly int _uFractalTypeF32;
-    private readonly int _uJuliaCF32;
-
-    // Uniform locations for F64 shader
-    private readonly int _uWidthF64;
-    private readonly int _uHeightF64;
-    private readonly int _uTileOffsetF64;
-    private readonly int _uTileMaxF64;
-    private readonly int _uXMinF64;
-    private readonly int _uYMinF64;
-    private readonly int _uXMaxF64;
-    private readonly int _uYMaxF64;
-    private readonly int _uMaxIterationsF64;
-    private readonly int _uFractalTypeF64;
-    private readonly int _uJuliaCF64;
 
     public MandelbrotCompute(GL gl, int width, int height)
     {
@@ -86,34 +72,8 @@ public sealed class MandelbrotCompute : IDisposable
         Width = width;
         Height = height;
 
-        _computeProgramF32 = CreateComputeProgram(Shaders.MandelbrotComputeShaderF32);
-        _computeProgramF64 = CreateComputeProgram(Shaders.MandelbrotComputeShaderF64);
-
-        // Fetch variable locations for FP32
-        _uWidthF32 = _gl.GetUniformLocation(_computeProgramF32, "uWidth");
-        _uHeightF32 = _gl.GetUniformLocation(_computeProgramF32, "uHeight");
-        _uTileOffsetF32 = _gl.GetUniformLocation(_computeProgramF32, "uTileOffset");
-        _uTileMaxF32 = _gl.GetUniformLocation(_computeProgramF32, "uTileMax");
-        _uXMinF32 = _gl.GetUniformLocation(_computeProgramF32, "uXMin");
-        _uYMinF32 = _gl.GetUniformLocation(_computeProgramF32, "uYMin");
-        _uXMaxF32 = _gl.GetUniformLocation(_computeProgramF32, "uXMax");
-        _uYMaxF32 = _gl.GetUniformLocation(_computeProgramF32, "uYMax");
-        _uMaxIterationsF32 = _gl.GetUniformLocation(_computeProgramF32, "uMaxIterations");
-        _uFractalTypeF32 = _gl.GetUniformLocation(_computeProgramF32, "uFractalType");
-        _uJuliaCF32 = _gl.GetUniformLocation(_computeProgramF32, "uJuliaC");
-
-        // Fetch variable locations for FP64
-        _uWidthF64 = _gl.GetUniformLocation(_computeProgramF64, "uWidth");
-        _uHeightF64 = _gl.GetUniformLocation(_computeProgramF64, "uHeight");
-        _uTileOffsetF64 = _gl.GetUniformLocation(_computeProgramF64, "uTileOffset");
-        _uTileMaxF64 = _gl.GetUniformLocation(_computeProgramF64, "uTileMax");
-        _uXMinF64 = _gl.GetUniformLocation(_computeProgramF64, "uXMin");
-        _uYMinF64 = _gl.GetUniformLocation(_computeProgramF64, "uYMin");
-        _uXMaxF64 = _gl.GetUniformLocation(_computeProgramF64, "uXMax");
-        _uYMaxF64 = _gl.GetUniformLocation(_computeProgramF64, "uYMax");
-        _uMaxIterationsF64 = _gl.GetUniformLocation(_computeProgramF64, "uMaxIterations");
-        _uFractalTypeF64 = _gl.GetUniformLocation(_computeProgramF64, "uFractalType");
-        _uJuliaCF64 = _gl.GetUniformLocation(_computeProgramF64, "uJuliaC");
+        // Pre-warm default Mandelbrot FP32 shader at startup to validate compute shader support early.
+        GetOrCreateProgram(FractalKind.Mandelbrot, useF32: true);
 
         // Create SSBO for min/max tracking (2 uints)
         _ssboMinMax = _gl.GenBuffer();
@@ -123,6 +83,31 @@ public sealed class MandelbrotCompute : IDisposable
         _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, 0);
 
         Console.WriteLine("Fractal compute initialized with OpenGL Compute Shaders.");
+    }
+
+    private ComputeProgramBinding GetOrCreateProgram(FractalKind kind, bool useF32)
+    {
+        var key = (kind, useF32);
+        if (_programs.TryGetValue(key, out ComputeProgramBinding existing))
+            return existing;
+
+        string source = Shaders.BuildComputeShaderSource(kind, useF64: !useF32);
+        uint handle = CreateComputeProgram(source);
+        var binding = new ComputeProgramBinding(
+            handle,
+            _gl.GetUniformLocation(handle, "uWidth"),
+            _gl.GetUniformLocation(handle, "uHeight"),
+            _gl.GetUniformLocation(handle, "uTileOffset"),
+            _gl.GetUniformLocation(handle, "uTileMax"),
+            _gl.GetUniformLocation(handle, "uXMin"),
+            _gl.GetUniformLocation(handle, "uYMin"),
+            _gl.GetUniformLocation(handle, "uXMax"),
+            _gl.GetUniformLocation(handle, "uYMax"),
+            _gl.GetUniformLocation(handle, "uMaxIterations"),
+            _gl.GetUniformLocation(handle, "uJuliaC"));
+
+        _programs[key] = binding;
+        return binding;
     }
 
     private uint CreateComputeProgram(string source)
@@ -225,37 +210,29 @@ public sealed class MandelbrotCompute : IDisposable
             // Bind the texture as an image so the compute shader can write to it
             _gl.BindImageTexture(0, targetTextureHandle, 0, false, 0, GLEnum.WriteOnly, GLEnum.R32f);
 
-            int uTileOffset;
-            int uTileMax;
+            ComputeProgramBinding binding = GetOrCreateProgram(FractalType, plan.UseF32);
+            _gl.UseProgram(binding.Handle);
+            _gl.Uniform1(binding.UWidth, Width);
+            _gl.Uniform1(binding.UHeight, Height);
+            _gl.Uniform1(binding.UMaxIterations, MaxIterations);
+
             if (plan.UseF32)
             {
-                _gl.UseProgram(_computeProgramF32);
-                _gl.Uniform1(_uWidthF32, Width);
-                _gl.Uniform1(_uHeightF32, Height);
-                _gl.Uniform1(_uXMinF32, (float)xMin);
-                _gl.Uniform1(_uYMinF32, (float)yMin);
-                _gl.Uniform1(_uXMaxF32, (float)xMax);
-                _gl.Uniform1(_uYMaxF32, (float)yMax);
-                _gl.Uniform1(_uMaxIterationsF32, MaxIterations);
-                _gl.Uniform1(_uFractalTypeF32, (int)FractalType);
-                _gl.Uniform2(_uJuliaCF32, (float)JuliaConstantX, (float)JuliaConstantY);
-                uTileOffset = _uTileOffsetF32;
-                uTileMax = _uTileMaxF32;
+                _gl.Uniform1(binding.UXMin, (float)xMin);
+                _gl.Uniform1(binding.UYMin, (float)yMin);
+                _gl.Uniform1(binding.UXMax, (float)xMax);
+                _gl.Uniform1(binding.UYMax, (float)yMax);
+                if (binding.UJuliaC >= 0)
+                    _gl.Uniform2(binding.UJuliaC, (float)JuliaConstantX, (float)JuliaConstantY);
             }
             else
             {
-                _gl.UseProgram(_computeProgramF64);
-                _gl.Uniform1(_uWidthF64, Width);
-                _gl.Uniform1(_uHeightF64, Height);
-                _gl.Uniform1(_uXMinF64, xMin);
-                _gl.Uniform1(_uYMinF64, yMin);
-                _gl.Uniform1(_uXMaxF64, xMax);
-                _gl.Uniform1(_uYMaxF64, yMax);
-                _gl.Uniform1(_uMaxIterationsF64, MaxIterations);
-                _gl.Uniform1(_uFractalTypeF64, (int)FractalType);
-                _gl.Uniform2(_uJuliaCF64, JuliaConstantX, JuliaConstantY);
-                uTileOffset = _uTileOffsetF64;
-                uTileMax = _uTileMaxF64;
+                _gl.Uniform1(binding.UXMin, xMin);
+                _gl.Uniform1(binding.UYMin, yMin);
+                _gl.Uniform1(binding.UXMax, xMax);
+                _gl.Uniform1(binding.UYMax, yMax);
+                if (binding.UJuliaC >= 0)
+                    _gl.Uniform2(binding.UJuliaC, JuliaConstantX, JuliaConstantY);
             }
 
             for (int tileY = 0; tileY < Height; tileY += plan.TileSize)
@@ -264,8 +241,8 @@ public sealed class MandelbrotCompute : IDisposable
                 for (int tileX = 0; tileX < Width; tileX += plan.TileSize)
                 {
                     int tileW = Math.Min(plan.TileSize, Width - tileX);
-                    _gl.Uniform2(uTileOffset, tileX, tileY);
-                    _gl.Uniform2(uTileMax, tileX + tileW, tileY + tileH);
+                    _gl.Uniform2(binding.UTileOffset, tileX, tileY);
+                    _gl.Uniform2(binding.UTileMax, tileX + tileW, tileY + tileH);
 
                     uint numGroupsX = (uint)((tileW + WorkgroupSize - 1) / WorkgroupSize);
                     uint numGroupsY = (uint)((tileH + WorkgroupSize - 1) / WorkgroupSize);
@@ -319,8 +296,10 @@ public sealed class MandelbrotCompute : IDisposable
             return;
 
         _disposed = true;
-        _gl.DeleteProgram(_computeProgramF32);
-        _gl.DeleteProgram(_computeProgramF64);
+        foreach (ComputeProgramBinding binding in _programs.Values)
+            _gl.DeleteProgram(binding.Handle);
+
+        _programs.Clear();
         _gl.DeleteBuffer(_ssboMinMax);
     }
 }

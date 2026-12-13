@@ -25,7 +25,7 @@ public sealed class MandelbrotApp : IDisposable
     private const int RequiredOpenGlMinorVersion = 3;
     private const int LargeIterationThreshold = 1000;
     private const int IterationLinearStep = 128;
-    private const int MaxIterationLimit = 2_000_000;
+    private const int MaxIterationLimit = 50_000_000;
     private const int MinimumHudWidth = 360;
     private const int PreferredHudWidth = 520;
     private const int FallbackHudWidth = 300;
@@ -74,6 +74,7 @@ public sealed class MandelbrotApp : IDisposable
     private bool _needsRecompute = true;
     private bool _paletteDirty = true;
     private bool _wireframeMode;
+    private bool _autoIterationsEnabled;
 
     private bool _leftMouseDown;
     private bool _middleMouseDown;
@@ -140,6 +141,8 @@ public sealed class MandelbrotApp : IDisposable
 
     public bool WireframeMode => _wireframeMode;
 
+    public bool AutoIterationsEnabled => _autoIterationsEnabled;
+
     public PrecisionMode CurrentPrecisionMode => _compute?.CurrentPrecisionMode ?? PrecisionMode.Auto;
 
     public string CurrentPrecisionStatus => _currentFrame?.PrecisionMode ?? _compute?.PrecisionStatus ?? PrecisionMode.Auto.ToString();
@@ -162,6 +165,7 @@ public sealed class MandelbrotApp : IDisposable
         builder.AppendLine($"Compute resolution: {(_compute != null ? $"{_compute.Width} x {_compute.Height}" : "not initialized")}");
         builder.AppendLine($"Render resolution: {RenderMeshResolution} x {RenderMeshResolution}");
         builder.AppendLine($"Iterations: {(_compute != null ? _compute.MaxIterations.ToString("N0") : "not initialized")}");
+        builder.AppendLine($"Auto iterations: {(_autoIterationsEnabled ? "ON" : "OFF")}");
         builder.AppendLine($"Zoom: {(_compute != null ? _compute.Zoom.ToString("G17") : "not initialized")}");
         builder.AppendLine($"Center: {(_compute != null ? $"{_compute.CenterX:G17}, {_compute.CenterY:G17}" : "not initialized")}");
         if (_compute != null && _compute.LastTileCount > 0)
@@ -354,11 +358,15 @@ public sealed class MandelbrotApp : IDisposable
             case Key.Equal:
             case Key.KeypadAdd:
                 _compute.Zoom *= zoomFactor;
+                if (_autoIterationsEnabled)
+                    _compute.MaxIterations = CalculateAutoIterations(_compute.Zoom, CurrentFractal.DefaultIterations);
                 MarkDirty(preservePreset: false);
                 break;
             case Key.Minus:
             case Key.KeypadSubtract:
                 _compute.Zoom /= zoomFactor;
+                if (_autoIterationsEnabled)
+                    _compute.MaxIterations = CalculateAutoIterations(_compute.Zoom, CurrentFractal.DefaultIterations);
                 MarkDirty(preservePreset: false);
                 break;
 
@@ -374,6 +382,7 @@ public sealed class MandelbrotApp : IDisposable
                 break;
 
             case Key.I:
+                _autoIterationsEnabled = false;
                 _compute.MaxIterations = _compute.MaxIterations < LargeIterationThreshold
                     ? Math.Min(_compute.MaxIterations + IterationLinearStep, MaxIterationLimit)
                     : Math.Min(_compute.MaxIterations * 2, MaxIterationLimit);
@@ -381,6 +390,7 @@ public sealed class MandelbrotApp : IDisposable
                 Console.WriteLine($"Max iterations: {_compute.MaxIterations:N0}");
                 break;
             case Key.K:
+                _autoIterationsEnabled = false;
                 _compute.MaxIterations = _compute.MaxIterations <= LargeIterationThreshold
                     ? Math.Max(32, _compute.MaxIterations - IterationLinearStep)
                     : Math.Max(LargeIterationThreshold, _compute.MaxIterations / 2);
@@ -431,6 +441,10 @@ public sealed class MandelbrotApp : IDisposable
 
             case Key.T:
                 CycleFractalSet();
+                break;
+
+            case Key.U:
+                ToggleAutoIterations();
                 break;
 
             case Key.V:
@@ -644,6 +658,26 @@ public sealed class MandelbrotApp : IDisposable
     {
         int nextIndex = (_currentFractalIndex + 1) % _fractalDefinitions.Length;
         ApplyFractalDefinition(nextIndex);
+    }
+
+    private void ToggleAutoIterations()
+    {
+        _autoIterationsEnabled = !_autoIterationsEnabled;
+        if (_autoIterationsEnabled)
+        {
+            _compute.MaxIterations = CalculateAutoIterations(_compute.Zoom, CurrentFractal.DefaultIterations);
+            MarkDirty();
+        }
+
+        Console.WriteLine($"Auto iterations: {(_autoIterationsEnabled ? $"ON ({_compute.MaxIterations:N0})" : "OFF")}");
+    }
+
+    private static int CalculateAutoIterations(double zoom, int baseIterations)
+    {
+        double logZoom = Math.Max(0.0, Math.Log10(Math.Max(1.0, zoom)));
+        int scaled = baseIterations + (int)Math.Round(180.0 * Math.Pow(logZoom, 1.85));
+        int rounded = ((scaled + 31) / 32) * 32;
+        return Math.Clamp(rounded, Math.Max(64, baseIterations), MaxIterationLimit);
     }
 
     private void CyclePerformanceProfile()

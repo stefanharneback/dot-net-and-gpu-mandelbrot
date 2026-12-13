@@ -11,6 +11,11 @@ public static class Shaders
 layout(location = 0) in vec2 aBaseXZ;
 layout(location = 1) in vec2 aUv;
 
+layout(std430, binding = 1) readonly buffer MinMaxBuffer {
+    uint bMinVal;
+    uint bMaxVal;
+};
+
 uniform sampler2D uHeightField;
 uniform mat4 uModel;
 uniform mat4 uView;
@@ -24,21 +29,32 @@ out vec3 vFragPos;
 out float vValue;
 out float vHeight;
 
-float sampleHeight(vec2 uv)
+float sampleRawHeight(vec2 uv)
 {
     vec2 clampedUv = clamp(uv, uTexelSize * 0.5, vec2(1.0) - (uTexelSize * 0.5));
     return texture(uHeightField, clampedUv).r;
 }
 
+float normalizeHeight(float rawValue)
+{
+    if (rawValue <= 0.0 || bMinVal == 0xFFFFFFFFu || bMaxVal == 0u)
+        return 0.0;
+
+    float minVal = uintBitsToFloat(bMinVal);
+    float maxVal = uintBitsToFloat(bMaxVal);
+    float range = max(0.000001, maxVal - minVal);
+    return clamp((rawValue - minVal) / range, 0.0, 1.0);
+}
+
 void main()
 {
-    float value = sampleHeight(aUv);
-    float height = value * uHeightScale;
+    float rawValue = sampleRawHeight(aUv);
+    float height = normalizeHeight(rawValue) * uHeightScale;
 
-    float leftH = sampleHeight(aUv - vec2(uTexelSize.x, 0.0)) * uHeightScale;
-    float rightH = sampleHeight(aUv + vec2(uTexelSize.x, 0.0)) * uHeightScale;
-    float downH = sampleHeight(aUv - vec2(0.0, uTexelSize.y)) * uHeightScale;
-    float upH = sampleHeight(aUv + vec2(0.0, uTexelSize.y)) * uHeightScale;
+    float leftH = normalizeHeight(sampleRawHeight(aUv - vec2(uTexelSize.x, 0.0))) * uHeightScale;
+    float rightH = normalizeHeight(sampleRawHeight(aUv + vec2(uTexelSize.x, 0.0))) * uHeightScale;
+    float downH = normalizeHeight(sampleRawHeight(aUv - vec2(0.0, uTexelSize.y))) * uHeightScale;
+    float upH = normalizeHeight(sampleRawHeight(aUv + vec2(0.0, uTexelSize.y))) * uHeightScale;
 
     vec3 tangentX = vec3(uGridStep.x * 2.0, rightH - leftH, 0.0);
     vec3 tangentZ = vec3(0.0, upH - downH, uGridStep.y * 2.0);
@@ -48,8 +64,8 @@ void main()
     gl_Position = uProjection * uView * worldPos;
 
     vFragPos = worldPos.xyz;
-    vNormal = mat3(transpose(inverse(uModel))) * localNormal;
-    vValue = value;
+    vNormal = mat3(uModel) * localNormal;
+    vValue = rawValue;
     vHeight = height;
 }
 ";
@@ -62,7 +78,7 @@ in vec3 vFragPos;
 in float vValue;
 in float vHeight;
 
-layout(std430, binding = 1) buffer MinMaxBuffer {
+layout(std430, binding = 1) readonly buffer MinMaxBuffer {
     uint bMinVal;
     uint bMaxVal;
 };
@@ -95,7 +111,7 @@ vec3 samplePalette(float value)
 
 void main()
 {
-    if (bMinVal == 0xFFFFFFFFu || bMaxVal == 0u)
+    if (vValue <= 0.0 || bMinVal == 0xFFFFFFFFu || bMaxVal == 0u)
     {
         FragColor = vec4(0.0, 0.0, 0.0, 1.0);
         return;
@@ -105,7 +121,7 @@ void main()
     float maxVal = uintBitsToFloat(bMaxVal);
 
     float range = max(0.000001, maxVal - minVal);
-    float normValue = clamp((vValue - minVal) / range, 0.0, 1.0);
+    float normValue = max(0.0001, clamp((vValue - minVal) / range, 0.0, 1.0));
 
     vec3 baseColor = samplePalette(normValue);
     vec3 norm = normalize(vNormal);
@@ -174,10 +190,14 @@ void main()
 }
 ";
 
-    public const string MandelbrotComputeShaderF32 = @"
-#version 430 core
+    public static string BuildComputeShaderSource(FractalKind fractalKind, bool useF64)
+    {
+        string template = useF64 ? ComputeShaderTemplateF64 : ComputeShaderTemplateF32;
+        return $"#version 430 core\n#define ACTIVE_FRACTAL {(int)fractalKind}\n{template}";
+    }
 
-layout(local_size_x = 16, local_size_y = 16) in;
+    private const string ComputeShaderTemplateF32 = @"
+layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0, r32f) writeonly uniform image2D uOutputImage;
 
 layout(std430, binding = 1) buffer MinMaxBuffer {
@@ -194,38 +214,28 @@ uniform float uYMin;
 uniform float uXMax;
 uniform float uYMax;
 uniform int uMaxIterations;
-uniform int uFractalType;
 uniform vec2 uJuliaC;
 
 shared uint localMin;
 shared uint localMax;
 
-const int FRACTAL_MANDELBROT = 0;
-const int FRACTAL_JULIA = 1;
-const int FRACTAL_BURNING_SHIP = 2;
-const int FRACTAL_TRICORN = 3;
-const int FRACTAL_CELTIC = 4;
+#define FRACTAL_MANDELBROT 0
+#define FRACTAL_JULIA 1
+#define FRACTAL_BURNING_SHIP 2
+#define FRACTAL_TRICORN 3
+#define FRACTAL_CELTIC 4
 
-vec2 iterateFractal(vec2 z, vec2 c, int fractalType)
-{
-    if (fractalType == FRACTAL_BURNING_SHIP)
-    {
-        vec2 absZ = abs(z);
-        return vec2(
-            absZ.x * absZ.x - absZ.y * absZ.y + c.x,
-            2.0 * absZ.x * absZ.y + c.y);
-    }
+#if ACTIVE_FRACTAL == FRACTAL_BURNING_SHIP
+#define STEP_FORMULA zy = 2.0 * abs(zx * zy) + cy; zx = zx2 - zy2 + cx
+#elif ACTIVE_FRACTAL == FRACTAL_TRICORN
+#define STEP_FORMULA zy = -2.0 * zx * zy + cy; zx = zx2 - zy2 + cx
+#elif ACTIVE_FRACTAL == FRACTAL_CELTIC
+#define STEP_FORMULA zy = 2.0 * zx * zy + cy; zx = abs(zx2 - zy2) + cx
+#else
+#define STEP_FORMULA zy = 2.0 * zx * zy + cy; zx = zx2 - zy2 + cx
+#endif
 
-    float real = z.x * z.x - z.y * z.y;
-    float imaginary = 2.0 * z.x * z.y;
-
-    if (fractalType == FRACTAL_TRICORN)
-        imaginary = -imaginary;
-    else if (fractalType == FRACTAL_CELTIC)
-        real = abs(real);
-
-    return vec2(real + c.x, imaginary + c.y);
-}
+#define STEP_ORBIT STEP_FORMULA; zx2 = zx * zx; zy2 = zy * zy; iteration++
 
 void main()
 {
@@ -248,75 +258,93 @@ void main()
 
         float x0 = uXMin + (uXMax - uXMin) * px;
         float y0 = uYMin + (uYMax - uYMin) * py;
-        vec2 coord = vec2(x0, y0);
-        vec2 c = uFractalType == FRACTAL_JULIA ? uJuliaC : coord;
-        vec2 z = uFractalType == FRACTAL_JULIA ? coord : vec2(0.0);
+
+#if ACTIVE_FRACTAL == FRACTAL_JULIA
+        float cx = uJuliaC.x;
+        float cy = uJuliaC.y;
+        float zx = x0;
+        float zy = y0;
+#else
+        float cx = x0;
+        float cy = y0;
+        float zx = 0.0;
+        float zy = 0.0;
+#endif
+        float zx2 = zx * zx;
+        float zy2 = zy * zy;
 
         bool insideSet = false;
 
+#if ACTIVE_FRACTAL == FRACTAL_MANDELBROT
         // Mandelbrot can reject its main cardioid and period-2 bulb before iterating.
-        if (uFractalType == FRACTAL_MANDELBROT)
-        {
-            float q = (x0 - 0.25) * (x0 - 0.25) + y0 * y0;
-            if (q * (q + (x0 - 0.25)) <= 0.25 * y0 * y0)
-                insideSet = true;
+        float q = (x0 - 0.25) * (x0 - 0.25) + y0 * y0;
+        if (q * (q + (x0 - 0.25)) <= 0.25 * y0 * y0)
+            insideSet = true;
 
-            float bx = x0 + 1.0;
-            if (!insideSet && (bx * bx + y0 * y0 <= 0.0625))
-                insideSet = true;
-        }
+        float bx = x0 + 1.0;
+        if (!insideSet && (bx * bx + y0 * y0 <= 0.0625))
+            insideSet = true;
+#endif
 
         int iteration = 0;
         if (!insideSet)
         {
-            vec2 zOld = z;
-            int periodCheck = 0;
+            float oldX = zx;
+            float oldY = zy;
+            int power = 1;
+            int lam = 0;
 
-            // --- Optimization 2: Loop Unrolling & Periodicity Checking ---
             int unrolledLimit = uMaxIterations - 4;
             while (iteration < unrolledLimit)
             {
-                if (dot(z, z) > 4.0) break;
-                z = iterateFractal(z, c, uFractalType); iteration++;
+                if (zx2 + zy2 > 4.0) break;
+                STEP_ORBIT;
 
-                if (dot(z, z) > 4.0) break;
-                z = iterateFractal(z, c, uFractalType); iteration++;
+                if (zx2 + zy2 > 4.0) break;
+                STEP_ORBIT;
 
-                if (dot(z, z) > 4.0) break;
-                z = iterateFractal(z, c, uFractalType); iteration++;
+                if (zx2 + zy2 > 4.0) break;
+                STEP_ORBIT;
 
-                if (dot(z, z) > 4.0) break;
-                z = iterateFractal(z, c, uFractalType); iteration++;
+                if (zx2 + zy2 > 4.0) break;
+                STEP_ORBIT;
 
-                if (++periodCheck > 20)
+                float dx = zx - oldX;
+                float dy = zy - oldY;
+                if (dx * dx + dy * dy < 1e-14)
                 {
-                    if (distance(z, zOld) < 1e-7)
-                    {
-                        iteration = uMaxIterations;
-                        break;
-                    }
-                    zOld = z;
-                    periodCheck = 0;
+                    iteration = uMaxIterations;
+                    break;
+                }
+
+                lam++;
+                if (lam == power)
+                {
+                    oldX = zx;
+                    oldY = zy;
+                    if (power < 0x40000000)
+                        power <<= 1;
+                    lam = 0;
                 }
             }
 
-            while (dot(z, z) <= 4.0 && iteration < uMaxIterations)
+            while (zx2 + zy2 <= 4.0 && iteration < uMaxIterations)
             {
-                z = iterateFractal(z, c, uFractalType);
-                iteration++;
+                STEP_ORBIT;
             }
         }
 
         if (!insideSet && iteration < uMaxIterations)
         {
-            float zn = dot(z, z);
+            float zn = zx2 + zy2;
             float nu = 0.0;
             if (!isnan(zn) && !isinf(zn) && zn > 4.0)
             {
                 float log2zn = max(log2(zn) * 0.5, 1.000001);
                 nu = log2(log2zn);
             }
-            float value = clamp((float(iteration) + 1.0 - nu) / float(max(uMaxIterations, 1)), 1e-6, 1.0);
+            float smoothIter = max(float(iteration) + 1.0 - nu, 1e-4);
+            float value = log2(1.0 + smoothIter);
             imageStore(uOutputImage, pixelCoords, vec4(value, 0.0, 0.0, 0.0));
 
             uint uVal = floatBitsToUint(value);
@@ -344,10 +372,8 @@ void main()
 }
 ";
 
-    public const string MandelbrotComputeShaderF64 = @"
-#version 430 core
-
-layout(local_size_x = 16, local_size_y = 16) in;
+    private const string ComputeShaderTemplateF64 = @"
+layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0, r32f) writeonly uniform image2D uOutputImage;
 
 layout(std430, binding = 1) buffer MinMaxBuffer {
@@ -364,38 +390,28 @@ uniform double uYMin;
 uniform double uXMax;
 uniform double uYMax;
 uniform int uMaxIterations;
-uniform int uFractalType;
 uniform dvec2 uJuliaC;
 
 shared uint localMin;
 shared uint localMax;
 
-const int FRACTAL_MANDELBROT = 0;
-const int FRACTAL_JULIA = 1;
-const int FRACTAL_BURNING_SHIP = 2;
-const int FRACTAL_TRICORN = 3;
-const int FRACTAL_CELTIC = 4;
+#define FRACTAL_MANDELBROT 0
+#define FRACTAL_JULIA 1
+#define FRACTAL_BURNING_SHIP 2
+#define FRACTAL_TRICORN 3
+#define FRACTAL_CELTIC 4
 
-dvec2 iterateFractal(dvec2 z, dvec2 c, int fractalType)
-{
-    if (fractalType == FRACTAL_BURNING_SHIP)
-    {
-        dvec2 absZ = abs(z);
-        return dvec2(
-            absZ.x * absZ.x - absZ.y * absZ.y + c.x,
-            2.0 * absZ.x * absZ.y + c.y);
-    }
+#if ACTIVE_FRACTAL == FRACTAL_BURNING_SHIP
+#define STEP_FORMULA zy = 2.0 * abs(zx * zy) + cy; zx = zx2 - zy2 + cx
+#elif ACTIVE_FRACTAL == FRACTAL_TRICORN
+#define STEP_FORMULA zy = -2.0 * zx * zy + cy; zx = zx2 - zy2 + cx
+#elif ACTIVE_FRACTAL == FRACTAL_CELTIC
+#define STEP_FORMULA zy = 2.0 * zx * zy + cy; zx = abs(zx2 - zy2) + cx
+#else
+#define STEP_FORMULA zy = 2.0 * zx * zy + cy; zx = zx2 - zy2 + cx
+#endif
 
-    double real = z.x * z.x - z.y * z.y;
-    double imaginary = 2.0 * z.x * z.y;
-
-    if (fractalType == FRACTAL_TRICORN)
-        imaginary = -imaginary;
-    else if (fractalType == FRACTAL_CELTIC)
-        real = abs(real);
-
-    return dvec2(real + c.x, imaginary + c.y);
-}
+#define STEP_ORBIT STEP_FORMULA; zx2 = zx * zx; zy2 = zy * zy; iteration++
 
 void main()
 {
@@ -418,67 +434,84 @@ void main()
 
         double x0 = uXMin + (uXMax - uXMin) * px;
         double y0 = uYMin + (uYMax - uYMin) * py;
-        dvec2 coord = dvec2(x0, y0);
-        dvec2 c = uFractalType == FRACTAL_JULIA ? uJuliaC : coord;
-        dvec2 z = uFractalType == FRACTAL_JULIA ? coord : dvec2(0.0);
+
+#if ACTIVE_FRACTAL == FRACTAL_JULIA
+        double cx = uJuliaC.x;
+        double cy = uJuliaC.y;
+        double zx = x0;
+        double zy = y0;
+#else
+        double cx = x0;
+        double cy = y0;
+        double zx = 0.0;
+        double zy = 0.0;
+#endif
+        double zx2 = zx * zx;
+        double zy2 = zy * zy;
 
         bool insideSet = false;
 
-        if (uFractalType == FRACTAL_MANDELBROT)
-        {
-            double q = (x0 - 0.25) * (x0 - 0.25) + y0 * y0;
-            if (q * (q + (x0 - 0.25)) <= 0.25 * y0 * y0)
-                insideSet = true;
+#if ACTIVE_FRACTAL == FRACTAL_MANDELBROT
+        double q = (x0 - 0.25) * (x0 - 0.25) + y0 * y0;
+        if (q * (q + (x0 - 0.25)) <= 0.25 * y0 * y0)
+            insideSet = true;
 
-            double bx = x0 + 1.0;
-            if (!insideSet && (bx * bx + y0 * y0 <= 0.0625))
-                insideSet = true;
-        }
+        double bx = x0 + 1.0;
+        if (!insideSet && (bx * bx + y0 * y0 <= 0.0625))
+            insideSet = true;
+#endif
 
         int iteration = 0;
         if (!insideSet)
         {
-            dvec2 zOld = z;
-            int periodCheck = 0;
+            double oldX = zx;
+            double oldY = zy;
+            int power = 1;
+            int lam = 0;
 
-            // --- Optimization 2: Loop Unrolling & Periodicity Checking ---
             int unrolledLimit = uMaxIterations - 4;
             while (iteration < unrolledLimit)
             {
-                if (dot(z, z) > 4.0) break;
-                z = iterateFractal(z, c, uFractalType); iteration++;
+                if (zx2 + zy2 > 4.0) break;
+                STEP_ORBIT;
 
-                if (dot(z, z) > 4.0) break;
-                z = iterateFractal(z, c, uFractalType); iteration++;
+                if (zx2 + zy2 > 4.0) break;
+                STEP_ORBIT;
 
-                if (dot(z, z) > 4.0) break;
-                z = iterateFractal(z, c, uFractalType); iteration++;
+                if (zx2 + zy2 > 4.0) break;
+                STEP_ORBIT;
 
-                if (dot(z, z) > 4.0) break;
-                z = iterateFractal(z, c, uFractalType); iteration++;
+                if (zx2 + zy2 > 4.0) break;
+                STEP_ORBIT;
 
-                if (++periodCheck > 20)
+                double dx = zx - oldX;
+                double dy = zy - oldY;
+                if (dx * dx + dy * dy < 1e-26)
                 {
-                    if (distance(z, zOld) < 1e-13)
-                    {
-                        iteration = uMaxIterations;
-                        break;
-                    }
-                    zOld = z;
-                    periodCheck = 0;
+                    iteration = uMaxIterations;
+                    break;
+                }
+
+                lam++;
+                if (lam == power)
+                {
+                    oldX = zx;
+                    oldY = zy;
+                    if (power < 0x40000000)
+                        power <<= 1;
+                    lam = 0;
                 }
             }
 
-            while (dot(z, z) <= 4.0 && iteration < uMaxIterations)
+            while (zx2 + zy2 <= 4.0 && iteration < uMaxIterations)
             {
-                z = iterateFractal(z, c, uFractalType);
-                iteration++;
+                STEP_ORBIT;
             }
         }
 
         if (!insideSet && iteration < uMaxIterations)
         {
-            double zn = dot(z, z);
+            double zn = zx2 + zy2;
             double nu = 0.0;
             if (!isnan(zn) && !isinf(zn) && zn > 4.0 && zn < 1e30)
             {
@@ -486,7 +519,8 @@ void main()
                 float log2zn = max(log2(float(zn)) * 0.5, 1.000001);
                 nu = double(log2(log2zn));
             }
-            float value = clamp(float((double(iteration) + 1.0 - nu) / double(max(uMaxIterations, 1))), 1e-6, 1.0);
+            float smoothIter = max(float(double(iteration) + 1.0 - nu), 1e-4);
+            float value = log2(1.0 + smoothIter);
             imageStore(uOutputImage, pixelCoords, vec4(value, 0.0, 0.0, 0.0));
 
             uint uVal = floatBitsToUint(value);

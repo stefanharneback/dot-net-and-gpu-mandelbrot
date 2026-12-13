@@ -12,6 +12,7 @@ internal static class HotkeyBindings
     public const string PresetSelection = "1 .. 6 / R";
     public const string Precision = "M";
     public const string Iterations = "I / K";
+    public const string AutoIterations = "U";
     public const string Palette = "C";
     public const string HeightScale = "PageUp / PageDown";
     public const string Wireframe = "F";
@@ -54,7 +55,7 @@ internal static class HotkeyBindings
         "Mouse: Left drag orbit | Middle drag pan | Wheel zoom",
         $"Move fractal: {FractalPan} or {FractalPanAlt}",
         $"Zoom fractal: {FractalZoom} (hold Shift for fine control)",
-        $"Iterations: {Iterations} | Height scale: {HeightScale}",
+        $"Iterations: {Iterations} | Auto iter: {AutoIterations} | Height: {HeightScale}",
         $"Fractal set: {FractalSet} | Presets: 1..6 | Reset: {ResetView}",
         $"Palette: {Palette} | Wireframe: {Wireframe} | Shading: {Shading}",
         $"Resolution tier: G | Precision: {Precision} | Profile: {PerformanceProfile}",
@@ -94,6 +95,7 @@ internal static class HotkeyBindings
         [WpfKey.P] = SilkKey.P,
         [WpfKey.R] = SilkKey.R,
         [WpfKey.T] = SilkKey.T,
+        [WpfKey.U] = SilkKey.U,
         [WpfKey.V] = SilkKey.V,
         [WpfKey.PageUp] = SilkKey.PageUp,
         [WpfKey.PageDown] = SilkKey.PageDown,
