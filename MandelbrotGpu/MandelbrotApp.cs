@@ -97,6 +97,10 @@ public sealed class MandelbrotApp : IDisposable
     private int _glVersionMinor;
     private InputSource _lastInputSource = InputSource.MainWindow;
     private string _lastCommandKey = "None";
+    private string _lastGlError = "NoError";
+    private string _lastGraphicsResetStatus = "NotChecked";
+    private bool _wroteDispatchBreadcrumb;
+    private bool _checkedInitialGlHealth;
 
     public MandelbrotApp()
     {
@@ -160,6 +164,13 @@ public sealed class MandelbrotApp : IDisposable
         builder.AppendLine($"Iterations: {(_compute != null ? _compute.MaxIterations.ToString("N0") : "not initialized")}");
         builder.AppendLine($"Zoom: {(_compute != null ? _compute.Zoom.ToString("G17") : "not initialized")}");
         builder.AppendLine($"Center: {(_compute != null ? $"{_compute.CenterX:G17}, {_compute.CenterY:G17}" : "not initialized")}");
+        if (_compute != null && _compute.LastTileCount > 0)
+        {
+            string precisionLabel = _compute.LastDispatchUsedF64 ? "FP64" : "FP32";
+            builder.AppendLine($"Last compute dispatch: {_compute.LastTileCount} tile(s), tile size {_compute.LastTileSize}, {precisionLabel}");
+        }
+        builder.AppendLine($"Last GL error: {_lastGlError}");
+        builder.AppendLine($"Graphics reset status: {_lastGraphicsResetStatus}");
         builder.AppendLine($"Last input source: {_lastInputSource}");
         builder.AppendLine($"Last command key: {_lastCommandKey}");
         builder.AppendLine($"Queued external commands: {_pendingCommands.Count}");
@@ -202,6 +213,14 @@ public sealed class MandelbrotApp : IDisposable
         _gl = _window.CreateOpenGL();
         CaptureGraphicsInfo();
         ValidateGraphicsCapabilities();
+
+        if (AppDiagnostics.TryFindInterruptedDispatchBreadcrumb() is { Path: var breadcrumbPath })
+        {
+            Console.Error.WriteLine(
+                $"WARNING: Previous run terminated mid-GPU-dispatch (possible driver/TDR crash). " +
+                $"Details saved at: {breadcrumbPath}");
+        }
+
         _input = _window.CreateInput();
 
         _gl.Enable(EnableCap.DepthTest);
@@ -501,7 +520,7 @@ public sealed class MandelbrotApp : IDisposable
 
     private void OnRender(double deltaTime)
     {
-        if (_isClosing)
+        if (_isClosing || _window.Size.X <= 0 || _window.Size.Y <= 0)
             return;
 
         _gl.Clear(ClearBufferMask.ColorBufferBit | ClearBufferMask.DepthBufferBit);
@@ -549,9 +568,26 @@ public sealed class MandelbrotApp : IDisposable
         long recomputeStart = Stopwatch.GetTimestamp();
         long allocatedBefore = GC.GetTotalAllocatedBytes(false);
 
+        DispatchPlan plan = _compute.PlanDispatch();
+        bool recordBreadcrumb = plan.TileCount > 1 || !plan.UseF32;
+        if (recordBreadcrumb)
+        {
+            AppDiagnostics.TryWriteDispatchBreadcrumb("InProgress", BuildDiagnosticSnapshot());
+            _wroteDispatchBreadcrumb = true;
+        }
+
         _terrainRenderer.EnsureTextureSize(_compute.Width, _compute.Height);
         HeightFieldFrame frame = _compute.Compute(_terrainRenderer.HeightTexture);
         _currentFrame = frame;
+
+        if (recordBreadcrumb || !_checkedInitialGlHealth)
+        {
+            CaptureGlHealth();
+            _checkedInitialGlHealth = true;
+        }
+
+        if (recordBreadcrumb)
+            AppDiagnostics.TryWriteDispatchBreadcrumb("Completed", BuildDiagnosticSnapshot());
 
         _latestMetrics = _latestMetrics with
         {
@@ -565,6 +601,43 @@ public sealed class MandelbrotApp : IDisposable
         };
 
         _needsRecompute = false;
+    }
+
+    private void CaptureGlHealth()
+    {
+        GLEnum firstError = GLEnum.NoError;
+        for (int i = 0; i < 8; i++)
+        {
+            GLEnum error = _gl.GetError();
+            if (error == GLEnum.NoError)
+                break;
+
+            if (firstError == GLEnum.NoError)
+                firstError = error;
+        }
+
+        _lastGlError = firstError.ToString();
+        if (firstError != GLEnum.NoError)
+            Console.Error.WriteLine($"WARNING: OpenGL reported error: {_lastGlError}");
+
+        if (_glVersionMajor > 4 || (_glVersionMajor == 4 && _glVersionMinor >= 5))
+        {
+            try
+            {
+                GLEnum resetStatus = _gl.GetGraphicsResetStatus();
+                _lastGraphicsResetStatus = resetStatus.ToString();
+                if (resetStatus != GLEnum.NoError)
+                    Console.Error.WriteLine($"WARNING: OpenGL graphics reset status: {_lastGraphicsResetStatus}");
+            }
+            catch
+            {
+                _lastGraphicsResetStatus = "Unavailable";
+            }
+        }
+        else
+        {
+            _lastGraphicsResetStatus = "RequiresGL4.5";
+        }
     }
 
     private void CycleFractalSet()
@@ -950,7 +1023,7 @@ public sealed class MandelbrotApp : IDisposable
 
     private void OnResize(Vector2D<int> size)
     {
-        if (_isClosing)
+        if (_isClosing || size.X <= 0 || size.Y <= 0)
             return;
 
         _gl.Viewport(size);
@@ -960,12 +1033,20 @@ public sealed class MandelbrotApp : IDisposable
     {
         _isClosing = true;
         CloseHudWindows();
+
+        if (_wroteDispatchBreadcrumb)
+            AppDiagnostics.TryWriteDispatchBreadcrumb("CleanExit", BuildDiagnosticSnapshot());
+
+        _compute?.Dispose();
         _terrainRenderer?.Dispose();
 
-        _gl.DeleteVertexArray(_gridVao);
-        _gl.DeleteBuffer(_gridVbo);
-        _gl.DeleteProgram(_terrainShaderProgram);
-        _gl.DeleteProgram(_gridShaderProgram);
+        if (_gl != null)
+        {
+            _gl.DeleteVertexArray(_gridVao);
+            _gl.DeleteBuffer(_gridVbo);
+            _gl.DeleteProgram(_terrainShaderProgram);
+            _gl.DeleteProgram(_gridShaderProgram);
+        }
     }
 
     private uint CreateShaderProgram(string vertexSource, string fragmentSource)
@@ -1197,7 +1278,6 @@ public sealed class MandelbrotApp : IDisposable
     {
         _isClosing = true;
         CloseHudWindows();
-        _compute?.Dispose();
         _input?.Dispose();
         _window?.Dispose();
     }

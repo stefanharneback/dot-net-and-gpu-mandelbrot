@@ -187,6 +187,8 @@ layout(std430, binding = 1) buffer MinMaxBuffer {
 
 uniform int uWidth;
 uniform int uHeight;
+uniform ivec2 uTileOffset;
+uniform ivec2 uTileMax;
 uniform float uXMin;
 uniform float uYMin;
 uniform float uXMax;
@@ -228,107 +230,116 @@ vec2 iterateFractal(vec2 z, vec2 c, int fractalType)
 void main()
 {
     // Initialize shared variables for the local workgroup
-    if (gl_LocalInvocationIndex == 0)
+    if (gl_LocalInvocationIndex == 0u)
     {
         localMin = 0xFFFFFFFFu;
         localMax = 0u;
     }
+    memoryBarrierShared();
     barrier();
 
-    ivec2 pixelCoords = ivec2(gl_GlobalInvocationID.xy);
-    if (pixelCoords.x >= uWidth || pixelCoords.y >= uHeight)
-        return;
+    ivec2 pixelCoords = uTileOffset + ivec2(gl_GlobalInvocationID.xy);
+    bool inBounds = pixelCoords.x < uTileMax.x && pixelCoords.y < uTileMax.y;
 
-    float px = float(pixelCoords.x) / float(uWidth - 1);
-    float py = float(pixelCoords.y) / float(uHeight - 1);
-
-    float x0 = uXMin + (uXMax - uXMin) * px;
-    float y0 = uYMin + (uYMax - uYMin) * py;
-    vec2 coord = vec2(x0, y0);
-    vec2 c = uFractalType == FRACTAL_JULIA ? uJuliaC : coord;
-    vec2 z = uFractalType == FRACTAL_JULIA ? coord : vec2(0.0);
-
-    // Mandelbrot can reject its main cardioid and period-2 bulb before iterating.
-    if (uFractalType == FRACTAL_MANDELBROT)
+    if (inBounds)
     {
-        float q = (x0 - 0.25) * (x0 - 0.25) + y0 * y0;
-        if (q * (q + (x0 - 0.25)) <= 0.25 * y0 * y0)
+        float px = float(pixelCoords.x) / float(max(uWidth - 1, 1));
+        float py = float(pixelCoords.y) / float(max(uHeight - 1, 1));
+
+        float x0 = uXMin + (uXMax - uXMin) * px;
+        float y0 = uYMin + (uYMax - uYMin) * py;
+        vec2 coord = vec2(x0, y0);
+        vec2 c = uFractalType == FRACTAL_JULIA ? uJuliaC : coord;
+        vec2 z = uFractalType == FRACTAL_JULIA ? coord : vec2(0.0);
+
+        bool insideSet = false;
+
+        // Mandelbrot can reject its main cardioid and period-2 bulb before iterating.
+        if (uFractalType == FRACTAL_MANDELBROT)
         {
-            imageStore(uOutputImage, pixelCoords, vec4(0.0));
-            return;
+            float q = (x0 - 0.25) * (x0 - 0.25) + y0 * y0;
+            if (q * (q + (x0 - 0.25)) <= 0.25 * y0 * y0)
+                insideSet = true;
+
+            float bx = x0 + 1.0;
+            if (!insideSet && (bx * bx + y0 * y0 <= 0.0625))
+                insideSet = true;
         }
 
-        float bx = x0 + 1.0;
-        if (bx * bx + y0 * y0 <= 0.0625)
+        int iteration = 0;
+        if (!insideSet)
         {
-            imageStore(uOutputImage, pixelCoords, vec4(0.0));
-            return;
-        }
-    }
+            vec2 zOld = z;
+            int periodCheck = 0;
 
-    vec2 zOld = z;
-    int iteration = 0;
-    int periodCheck = 0;
-
-    // --- Optimization 2: Loop Unrolling & Periodicity Checking ---
-    int unrolledLimit = uMaxIterations - 4;
-    while (iteration < unrolledLimit)
-    {
-        if (dot(z, z) > 4.0) break;
-        z = iterateFractal(z, c, uFractalType); iteration++;
-
-        if (dot(z, z) > 4.0) break;
-        z = iterateFractal(z, c, uFractalType); iteration++;
-
-        if (dot(z, z) > 4.0) break;
-        z = iterateFractal(z, c, uFractalType); iteration++;
-
-        if (dot(z, z) > 4.0) break;
-        z = iterateFractal(z, c, uFractalType); iteration++;
-
-        if (++periodCheck > 20)
-        {
-            if (distance(z, zOld) < 1e-7)
+            // --- Optimization 2: Loop Unrolling & Periodicity Checking ---
+            int unrolledLimit = uMaxIterations - 4;
+            while (iteration < unrolledLimit)
             {
-                iteration = uMaxIterations;
-                break;
+                if (dot(z, z) > 4.0) break;
+                z = iterateFractal(z, c, uFractalType); iteration++;
+
+                if (dot(z, z) > 4.0) break;
+                z = iterateFractal(z, c, uFractalType); iteration++;
+
+                if (dot(z, z) > 4.0) break;
+                z = iterateFractal(z, c, uFractalType); iteration++;
+
+                if (dot(z, z) > 4.0) break;
+                z = iterateFractal(z, c, uFractalType); iteration++;
+
+                if (++periodCheck > 20)
+                {
+                    if (distance(z, zOld) < 1e-7)
+                    {
+                        iteration = uMaxIterations;
+                        break;
+                    }
+                    zOld = z;
+                    periodCheck = 0;
+                }
             }
-            zOld = z;
-            periodCheck = 0;
+
+            while (dot(z, z) <= 4.0 && iteration < uMaxIterations)
+            {
+                z = iterateFractal(z, c, uFractalType);
+                iteration++;
+            }
         }
-    }
 
-    while (dot(z, z) <= 4.0 && iteration < uMaxIterations)
-    {
-        z = iterateFractal(z, c, uFractalType);
-        iteration++;
-    }
+        if (!insideSet && iteration < uMaxIterations)
+        {
+            float zn = dot(z, z);
+            float nu = 0.0;
+            if (!isnan(zn) && !isinf(zn) && zn > 4.0)
+            {
+                float log2zn = max(log2(zn) * 0.5, 1.000001);
+                nu = log2(log2zn);
+            }
+            float value = clamp((float(iteration) + 1.0 - nu) / float(max(uMaxIterations, 1)), 1e-6, 1.0);
+            imageStore(uOutputImage, pixelCoords, vec4(value, 0.0, 0.0, 0.0));
 
-    if (iteration < uMaxIterations)
-    {
-        float zn = dot(z, z);
-        float log2zn = log2(zn) * 0.5;
-        float nu = log2(log2zn);
-        float value = (float(iteration) + 1.0 - nu) / float(uMaxIterations);
-        imageStore(uOutputImage, pixelCoords, vec4(value, 0.0, 0.0, 0.0));
-        
-        uint uVal = floatBitsToUint(value);
-        atomicMin(localMin, uVal);
-        atomicMax(localMax, uVal);
-    }
-    else
-    {
-        imageStore(uOutputImage, pixelCoords, vec4(0.0));
+            uint uVal = floatBitsToUint(value);
+            atomicMin(localMin, uVal);
+            atomicMax(localMax, uVal);
+        }
+        else
+        {
+            imageStore(uOutputImage, pixelCoords, vec4(0.0));
+        }
     }
 
     // Wait for all threads in the workgroup to finish tracking
+    memoryBarrierShared();
     barrier();
-    
+
     // Commit the local extrema to the global SSBO
-    if (gl_LocalInvocationIndex == 0)
+    if (gl_LocalInvocationIndex == 0u)
     {
-        atomicMin(bMinVal, localMin);
-        atomicMax(bMaxVal, localMax);
+        if (localMin != 0xFFFFFFFFu)
+            atomicMin(bMinVal, localMin);
+        if (localMax != 0u)
+            atomicMax(bMaxVal, localMax);
     }
 }
 ";
@@ -346,6 +357,8 @@ layout(std430, binding = 1) buffer MinMaxBuffer {
 
 uniform int uWidth;
 uniform int uHeight;
+uniform ivec2 uTileOffset;
+uniform ivec2 uTileMax;
 uniform double uXMin;
 uniform double uYMin;
 uniform double uXMax;
@@ -387,107 +400,116 @@ dvec2 iterateFractal(dvec2 z, dvec2 c, int fractalType)
 void main()
 {
     // Initialize shared variables for the local workgroup
-    if (gl_LocalInvocationIndex == 0)
+    if (gl_LocalInvocationIndex == 0u)
     {
         localMin = 0xFFFFFFFFu;
         localMax = 0u;
     }
+    memoryBarrierShared();
     barrier();
 
-    ivec2 pixelCoords = ivec2(gl_GlobalInvocationID.xy);
-    if (pixelCoords.x >= uWidth || pixelCoords.y >= uHeight)
-        return;
+    ivec2 pixelCoords = uTileOffset + ivec2(gl_GlobalInvocationID.xy);
+    bool inBounds = pixelCoords.x < uTileMax.x && pixelCoords.y < uTileMax.y;
 
-    double px = double(pixelCoords.x) / double(uWidth - 1);
-    double py = double(pixelCoords.y) / double(uHeight - 1);
-
-    double x0 = uXMin + (uXMax - uXMin) * px;
-    double y0 = uYMin + (uYMax - uYMin) * py;
-    dvec2 coord = dvec2(x0, y0);
-    dvec2 c = uFractalType == FRACTAL_JULIA ? uJuliaC : coord;
-    dvec2 z = uFractalType == FRACTAL_JULIA ? coord : dvec2(0.0);
-
-    if (uFractalType == FRACTAL_MANDELBROT)
+    if (inBounds)
     {
-        double q = (x0 - 0.25) * (x0 - 0.25) + y0 * y0;
-        if (q * (q + (x0 - 0.25)) <= 0.25 * y0 * y0)
+        double px = double(pixelCoords.x) / double(max(uWidth - 1, 1));
+        double py = double(pixelCoords.y) / double(max(uHeight - 1, 1));
+
+        double x0 = uXMin + (uXMax - uXMin) * px;
+        double y0 = uYMin + (uYMax - uYMin) * py;
+        dvec2 coord = dvec2(x0, y0);
+        dvec2 c = uFractalType == FRACTAL_JULIA ? uJuliaC : coord;
+        dvec2 z = uFractalType == FRACTAL_JULIA ? coord : dvec2(0.0);
+
+        bool insideSet = false;
+
+        if (uFractalType == FRACTAL_MANDELBROT)
         {
-            imageStore(uOutputImage, pixelCoords, vec4(0.0));
-            return;
+            double q = (x0 - 0.25) * (x0 - 0.25) + y0 * y0;
+            if (q * (q + (x0 - 0.25)) <= 0.25 * y0 * y0)
+                insideSet = true;
+
+            double bx = x0 + 1.0;
+            if (!insideSet && (bx * bx + y0 * y0 <= 0.0625))
+                insideSet = true;
         }
 
-        double bx = x0 + 1.0;
-        if (bx * bx + y0 * y0 <= 0.0625)
+        int iteration = 0;
+        if (!insideSet)
         {
-            imageStore(uOutputImage, pixelCoords, vec4(0.0));
-            return;
-        }
-    }
+            dvec2 zOld = z;
+            int periodCheck = 0;
 
-    dvec2 zOld = z;
-    int iteration = 0;
-    int periodCheck = 0;
-
-    // --- Optimization 2: Loop Unrolling & Periodicity Checking ---
-    int unrolledLimit = uMaxIterations - 4;
-    while (iteration < unrolledLimit)
-    {
-        if (dot(z, z) > 4.0) break;
-        z = iterateFractal(z, c, uFractalType); iteration++;
-
-        if (dot(z, z) > 4.0) break;
-        z = iterateFractal(z, c, uFractalType); iteration++;
-
-        if (dot(z, z) > 4.0) break;
-        z = iterateFractal(z, c, uFractalType); iteration++;
-
-        if (dot(z, z) > 4.0) break;
-        z = iterateFractal(z, c, uFractalType); iteration++;
-
-        if (++periodCheck > 20)
-        {
-            if (distance(z, zOld) < 1e-13)
+            // --- Optimization 2: Loop Unrolling & Periodicity Checking ---
+            int unrolledLimit = uMaxIterations - 4;
+            while (iteration < unrolledLimit)
             {
-                iteration = uMaxIterations;
-                break;
+                if (dot(z, z) > 4.0) break;
+                z = iterateFractal(z, c, uFractalType); iteration++;
+
+                if (dot(z, z) > 4.0) break;
+                z = iterateFractal(z, c, uFractalType); iteration++;
+
+                if (dot(z, z) > 4.0) break;
+                z = iterateFractal(z, c, uFractalType); iteration++;
+
+                if (dot(z, z) > 4.0) break;
+                z = iterateFractal(z, c, uFractalType); iteration++;
+
+                if (++periodCheck > 20)
+                {
+                    if (distance(z, zOld) < 1e-13)
+                    {
+                        iteration = uMaxIterations;
+                        break;
+                    }
+                    zOld = z;
+                    periodCheck = 0;
+                }
             }
-            zOld = z;
-            periodCheck = 0;
+
+            while (dot(z, z) <= 4.0 && iteration < uMaxIterations)
+            {
+                z = iterateFractal(z, c, uFractalType);
+                iteration++;
+            }
         }
-    }
 
-    while (dot(z, z) <= 4.0 && iteration < uMaxIterations)
-    {
-        z = iterateFractal(z, c, uFractalType);
-        iteration++;
-    }
+        if (!insideSet && iteration < uMaxIterations)
+        {
+            double zn = dot(z, z);
+            double nu = 0.0;
+            if (!isnan(zn) && !isinf(zn) && zn > 4.0 && zn < 1e30)
+            {
+                // fallback to float for log operations as double logic isn't strictly necessary for shading calculation
+                float log2zn = max(log2(float(zn)) * 0.5, 1.000001);
+                nu = double(log2(log2zn));
+            }
+            float value = clamp(float((double(iteration) + 1.0 - nu) / double(max(uMaxIterations, 1))), 1e-6, 1.0);
+            imageStore(uOutputImage, pixelCoords, vec4(value, 0.0, 0.0, 0.0));
 
-    if (iteration < uMaxIterations)
-    {
-        double zn = dot(z, z);
-        // fallback to float for log operations as double logic isn't strictly necessary for shading calculation
-        double log2zn = log2(float(zn)) * 0.5;
-        double nu = log2(float(log2zn));
-        float value = float((double(iteration) + 1.0 - nu) / double(uMaxIterations));
-        imageStore(uOutputImage, pixelCoords, vec4(value, 0.0, 0.0, 0.0));
-        
-        uint uVal = floatBitsToUint(value);
-        atomicMin(localMin, uVal);
-        atomicMax(localMax, uVal);
-    }
-    else
-    {
-        imageStore(uOutputImage, pixelCoords, vec4(0.0));
+            uint uVal = floatBitsToUint(value);
+            atomicMin(localMin, uVal);
+            atomicMax(localMax, uVal);
+        }
+        else
+        {
+            imageStore(uOutputImage, pixelCoords, vec4(0.0));
+        }
     }
 
     // Wait for all threads in the workgroup to finish tracking
+    memoryBarrierShared();
     barrier();
-    
+
     // Commit the local extrema to the global SSBO
-    if (gl_LocalInvocationIndex == 0)
+    if (gl_LocalInvocationIndex == 0u)
     {
-        atomicMin(bMinVal, localMin);
-        atomicMax(bMaxVal, localMax);
+        if (localMin != 0xFFFFFFFFu)
+            atomicMin(bMinVal, localMin);
+        if (localMax != 0u)
+            atomicMax(bMaxVal, localMax);
     }
 }
 ";

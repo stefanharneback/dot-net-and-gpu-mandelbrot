@@ -30,6 +30,7 @@ public sealed unsafe class HeightFieldRenderer : IDisposable
     private int _heightTextureHeight;
     private Vector2 _gridStep;
     private int _indexCount;
+    private bool _disposed;
 
     public HeightFieldRenderer(GL gl, uint shaderProgram)
     {
@@ -212,6 +213,10 @@ public sealed unsafe class HeightFieldRenderer : IDisposable
 
     public void Dispose()
     {
+        if (_disposed)
+            return;
+
+        _disposed = true;
         _gl.DeleteTexture(_heightTexture);
         _gl.DeleteTexture(_paletteTexture);
         _gl.DeleteVertexArray(_vao);

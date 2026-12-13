@@ -58,6 +58,61 @@ internal static class AppDiagnostics
         }
     }
 
+    private static string[] GetBreadcrumbCandidatePaths() =>
+    [
+        Path.Combine(AppContext.BaseDirectory, "last-dispatch.log"),
+        Path.Combine(Environment.CurrentDirectory, "last-dispatch.log"),
+        Path.Combine(Path.GetTempPath(), "MandelbrotGpu-last-dispatch.log")
+    ];
+
+    public static string? TryWriteDispatchBreadcrumb(string status, string diagnostics)
+    {
+        var builder = new StringBuilder();
+        builder.AppendLine($"Timestamp (UTC): {DateTime.UtcNow:O}");
+        builder.AppendLine($"Status: {status}");
+        builder.AppendLine();
+        builder.AppendLine("Diagnostics:");
+        builder.AppendLine(diagnostics);
+
+        string payload = builder.ToString();
+        foreach (string path in GetBreadcrumbCandidatePaths())
+        {
+            try
+            {
+                File.WriteAllText(path, payload);
+                return path;
+            }
+            catch
+            {
+                // Try the next writable location.
+            }
+        }
+
+        return null;
+    }
+
+    public static (string Path, string Contents)? TryFindInterruptedDispatchBreadcrumb()
+    {
+        foreach (string path in GetBreadcrumbCandidatePaths())
+        {
+            try
+            {
+                if (!File.Exists(path))
+                    continue;
+
+                string contents = File.ReadAllText(path);
+                if (contents.Contains("Status: InProgress", StringComparison.Ordinal))
+                    return (path, contents);
+            }
+            catch
+            {
+                // Ignore unreadable locations.
+            }
+        }
+
+        return null;
+    }
+
     private static string BuildPayload(Exception exception, string diagnostics)
     {
         var builder = new StringBuilder();
