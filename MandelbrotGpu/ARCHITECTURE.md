@@ -1,33 +1,31 @@
 # Fractal 3D Explorer Architecture
 
-This application generates and visualizes multiple complex-plane fractal sets in real-time 3D by strictly separating the workload: the **CPU manages the application state and orchestrates commands**, while the **GPU performs 100% of the mathematical calculations and rendering**.
+This application generates and visualizes multiple complex-plane fractal sets in real time by strictly separating responsibilities: the **CPU manages state, scheduling, and UI**, while the **GPU performs 100% of the fractal math and 3D terrain rendering**.
 
 > [!NOTE]
-> This application requires a GPU supporting **OpenGL 4.3** or higher for dynamic color range normalization via SSBOs.
+> Requires a GPU and driver supporting **OpenGL 4.3** Core Profile or higher for compute shaders, `imageStore`, and `std430` SSBO min/max tracking.
 
-## The CPU Role (The Orchestrator)
-The CPU acts as the brain of the application. It handles logic that doesn't require massive parallelization:
+## The CPU Role (Orchestrator)
+1. **Windowing & Input (`MandelbrotApp`, `HotkeyBindings`, `Camera`):** Drives the Silk.NET window loop, handles mouse orbit/pan/zoom, drains forwarded WPF HUD commands, and applies idle frame pacing (`Thread.Sleep(12)`) when VSync is off and the scene has been static for over 250 ms.
+2. **State & Scheduling:** Tracks active fractal family, preset, zoom, center coordinates, precision mode (`Auto` / `ForceFP32` / `ForceFP64`), iteration limit (up to `50,000,000` with optional Auto-Iterations), and performance profiles.
+3. **Cancelable Tile Scheduling:** Computes a `DispatchPlan` (`CalculateDispatchPlan`) weighted for FP32 vs. FP64 (`64x` weight) so heavy workloads are split into `8`-aligned tiles (`>= 32px`). Each frame executes up to a `12 ms` budget via `BeginCompute` / `StepCompute`, canceling immediately if the user moves or zooms.
+4. **Thread-Safe UI Publishing (`HudSnapshot`):** Runs the WPF HUD windows (`StatusHUD`, `SettingsHUD`) on a separate STA thread and publishes immutable `HudSnapshot` records via `Volatile.Write` / `Volatile.Read`.
+5. **Diagnostics (`AppDiagnostics`):** Writes `last-dispatch.log` breadcrumbs around heavy/FP64 dispatches, detects interrupted runs on startup, captures OpenGL errors and `glGetGraphicsResetStatus()` (OpenGL 4.5+), and writes `error.log` on unhandled managed exceptions.
 
-1. **Windowing & Input:** Listens to keyboard/mouse events (panning, zooming) using Silk.NET and updates the `Camera` position.
-2. **State Management:** Tracks configuration variables such as fractal selection, zoom level, coordinates, Julia parameters, precision modes (FP32/FP64), and performance profiles.
-3. **GPU Dispatching:** Tells the GPU *what* to do and *when* to do it. The CPU issues commands to set coordinate uniforms, select the active fractal formula, and fire off the mathematical computations. It does not calculate the fractal itself.
-4. **UI Threading:** Runs the secondary WPF HUD window on a separate STA thread so the GUI does not stall the strict OpenGL rendering loop.
+## The GPU Role (Compute & Render)
 
-## The GPU Role (The Number Cruncher)
-The GPU handles the unimaginable scale of math required for real-time 3D fractals. It does this in two identical but separate pipelines:
+### 1. Specialized Compute Pipeline (`MandelbrotCompute` + `Shaders.BuildComputeShaderSource`)
+- **Per-Fractal Specialization:** Compiles GLSL 430 compute shaders lazily per `(FractalKind, UseF32)` with `#define ACTIVE_FRACTAL`, eliminating dynamic `uFractalType` branching in the hot loop.
+- **Workgroup & Barrier Safety:** Uses `8×8` workgroups with **uniform control flow**—no early `return` statements exist before `memoryBarrierShared(); barrier();`—preventing driver deadlocks and TDR timeouts.
+- **Hot-Loop Optimizations:** Reuses `zx2 = zx * zx` and `zy2 = zy * zy`, uses Brent's cycle detection (doubling power intervals with squared distance checks), and rejects Mandelbrot's main cardioid and period-2 bulb before iterating.
+- **High-Iteration Dynamic Range:** Escaped pixels store `log2(1.0 + smoothIter)` into an `R32f` texture and atomically update `MinMaxBuffer` (`bMinVal`, `bMaxVal`) using `floatBitsToUint` on strictly positive finite values, followed by full barriers (`ShaderImageAccessBarrierBit | TextureFetchBarrierBit | ShaderStorageBarrierBit`).
 
-### 1. The Compute Pipeline (Math)
-We wrote raw GLSL Compute Shaders (`MandelbrotComputeShaderF32` and `F64`) to calculate the active fractal. A lightweight uniform-based selector switches between Mandelbrot, Julia, Burning Ship, Tricorn, and Celtic formulas without changing the surrounding render pipeline.
-- *Why Compute Shaders?* A GPU has thousands of cores. 1080p means calculating 2,073,600 pixels. The GPU groups these pixels into 16x16 blocks and calculates thousands of them simultaneously.
-- *The Output:* It writes the final 'iteration count' (the height of the fractal at that pixel) directly into an empty slot in its own Video RAM (an OpenGL `Texture2D`). 
+### 2. Terrain Render Pipeline (`HeightFieldRenderer`)
+- **GPU Mesh Cache:** Builds each `TerrainGridCache` resolution once on CPU and caches its `VAO`/`VBO`/`EBO` in VRAM keyed by resolution, removing CPU allocations during adaptive resolution changes.
+- **Vertex Shader Normalization:** Samples the raw `R32f` height texture and normalizes against `MinMaxBuffer` directly on the GPU (`normalizeHeight`), keeping 3D relief crisp even at millions of iterations, and computes normals using `mat3(uModel)` without per-vertex `inverse(uModel)`.
+- **Fragment Shader:** Evaluates interior pixels early (`vValue <= 0.0`), maps normalized escape values through the 1D palette texture, and applies Blinn-Phong lighting, rim highlights, fog, and gamma correction.
 
-### 2. The Render Pipeline (Visuals)
-Immediately after the Compute Shader finishes, the Render Pipeline takes over.
-- *The Input:* It reads the `Texture2D` stored in VRAM from the compute step.
-- *Vertex Shader:* Displaces a flat grid into 3D mountains by pushing vertices up or down based on the height values in the texture. It also computes real-time normals for lighting.
-- *Fragment Shader:* Applies the color palette and calculates real-time diffuse/specular lighting using the view and light direction.
-
-## Why this is the "Best" Approach
-1. **Zero-Copy Memory:** Earlier versions calculated the math on the GPU, copied the massive result array back to the CPU via the PCIe bus, and then the CPU sent it *back* to the GPU to draw. This was a massive bottleneck. Now, the data is generated in VRAM, stays in VRAM, and is drawn from VRAM.
-2. **Adaptive Precision Switching:** GPUs process 32-bit floats ("FP32") extremely fast, but they lose accuracy when zooming very deep. They process 64-bit doubles ("FP64") slower, but allow extreme zooming. The CPU actively monitors the zoom height and swaps the underlying GPU GLSL shader automatically to guarantee the fastest framerates without visual artifacting.
-3. **Formula-Specific Shortcuts:** The shared compute path keeps loop unrolling and periodicity checks for all supported fractals, and Mandelbrot mode still gets its extra cardioid/bulb rejection so the classic view remains fast.
+## Why This Design Works Well
+1. **Zero-Copy VRAM Dataflow:** Fractal height values and min/max bounds remain in VRAM between compute and render stages.
+2. **TDR Resilience:** Uniform `barrier()` control flow plus time-budgeted multi-frame tiling keeps every GPU submission well under Windows WDDM's 2-second timeout while preserving interactive 3D camera controls.
+3. **Scale to 50M Iterations:** Log-scaled output + SSBO normalization prevent precision collapse in 3D geometry and palette gradients.
