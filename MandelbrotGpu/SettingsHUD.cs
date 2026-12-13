@@ -5,7 +5,6 @@ namespace MandelbrotGpu;
 
 public sealed class SettingsHUD : HudWindowBase
 {
-    private readonly MandelbrotCompute _compute;
     private readonly DispatcherTimer _timer;
 
     private readonly TextBlock _profileValue;
@@ -13,6 +12,7 @@ public sealed class SettingsHUD : HudWindowBase
     private readonly TextBlock _presetValue;
     private readonly TextBlock _precisionModeValue;
     private readonly TextBlock _iterationsValue;
+    private readonly TextBlock _autoIterationsValue;
     private readonly TextBlock _paletteValue;
     private readonly TextBlock _heightScaleValue;
     private readonly TextBlock _wireframeValue;
@@ -21,11 +21,9 @@ public sealed class SettingsHUD : HudWindowBase
     private readonly TextBlock _shadingValue;
     private readonly TextBlock _vsyncValue;
 
-    public SettingsHUD(MandelbrotApp app, MandelbrotCompute compute)
+    public SettingsHUD(MandelbrotApp app)
         : base(app, "Controls & Settings HUD", 492, 36, 620, 760)
     {
-        _compute = compute;
-
         var root = CreateRootPanel();
 
         Grid settingsGrid = CreateTableGrid();
@@ -36,6 +34,7 @@ public sealed class SettingsHUD : HudWindowBase
         _presetValue = AddValueRow(settingsGrid, ref settingsRow, "Active preset", HotkeyBindings.PresetSelection);
         _precisionModeValue = AddValueRow(settingsGrid, ref settingsRow, "Precision selector", HotkeyBindings.Precision);
         _iterationsValue = AddValueRow(settingsGrid, ref settingsRow, "Iterations", HotkeyBindings.Iterations, monospaceValue: true);
+        _autoIterationsValue = AddValueRow(settingsGrid, ref settingsRow, "Auto iterations", HotkeyBindings.AutoIterations);
         _paletteValue = AddValueRow(settingsGrid, ref settingsRow, "Palette", HotkeyBindings.Palette);
         _heightScaleValue = AddValueRow(settingsGrid, ref settingsRow, "Height scale", HotkeyBindings.HeightScale, monospaceValue: true);
         _wireframeValue = AddValueRow(settingsGrid, ref settingsRow, "Wireframe", HotkeyBindings.Wireframe);
@@ -85,18 +84,20 @@ public sealed class SettingsHUD : HudWindowBase
 
     private void UpdateData(object? sender, EventArgs e)
     {
-        PerformanceSettings settings = App.CurrentPerformanceSettings;
+        HudSnapshot snapshot = App.GetHudSnapshot();
+        PerformanceSettings settings = snapshot.PerformanceSettings;
 
         _profileValue.Text = settings.Profile.ToString();
-        _fractalValue.Text = App.CurrentFractalName;
-        _presetValue.Text = App.CurrentPresetName;
-        _precisionModeValue.Text = App.CurrentPrecisionMode.ToString();
-        _iterationsValue.Text = _compute.MaxIterations.ToString("N0");
-        _paletteValue.Text = App.CurrentPaletteName;
-        _heightScaleValue.Text = App.HeightScale.ToString("F2");
-        _wireframeValue.Text = App.WireframeMode ? "ON" : "OFF";
-        _resolutionValue.Text = $"{App.ComputeResolution} -> {App.RenderMeshResolution}";
-        _adaptiveValue.Text = App.AdaptiveResolutionEnabled ? "ON" : "OFF";
+        _fractalValue.Text = snapshot.FractalName;
+        _presetValue.Text = snapshot.PresetName;
+        _precisionModeValue.Text = snapshot.PrecisionMode.ToString();
+        _iterationsValue.Text = snapshot.MaxIterations.ToString("N0");
+        _autoIterationsValue.Text = snapshot.AutoIterationsEnabled ? "ON" : "OFF";
+        _paletteValue.Text = snapshot.PaletteName;
+        _heightScaleValue.Text = snapshot.HeightScale.ToString("F2");
+        _wireframeValue.Text = snapshot.WireframeMode ? "ON" : "OFF";
+        _resolutionValue.Text = $"{snapshot.ComputeResolution} -> {snapshot.RenderMeshResolution}";
+        _adaptiveValue.Text = snapshot.AdaptiveResolutionEnabled ? "ON" : "OFF";
         _shadingValue.Text = settings.ShadingMode.ToString();
         _vsyncValue.Text = settings.VSyncEnabled ? "ON" : "OFF";
     }

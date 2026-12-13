@@ -14,6 +14,7 @@ public readonly record struct DispatchPlan(bool UseF32, int TileSize, int TileCo
 
 /// <summary>
 /// GPU-accelerated fractal set computation using specialized OpenGL Compute Shaders.
+/// Supports progressive multi-frame tiled execution that can be canceled cleanly on new input.
 /// </summary>
 public sealed class MandelbrotCompute : IDisposable
 {
@@ -36,6 +37,8 @@ public sealed class MandelbrotCompute : IDisposable
 
     public PrecisionMode CurrentPrecisionMode { get; set; } = PrecisionMode.Auto;
     public bool IsComputing { get; private set; }
+    public bool HasPendingCompute { get; private set; }
+    public float ComputeProgress { get; private set; } = 1f;
     public int LastTileSize { get; private set; }
     public int LastTileCount { get; private set; }
     public bool LastDispatchUsedF64 { get; private set; }
@@ -65,6 +68,21 @@ public sealed class MandelbrotCompute : IDisposable
     private readonly Dictionary<(FractalKind Kind, bool UseF32), ComputeProgramBinding> _programs = new();
     private readonly uint _ssboMinMax;
     private bool _disposed;
+
+    // Active progressive compute job state
+    private uint _activeTargetTexture;
+    private DispatchPlan _activePlan;
+    private ComputeProgramBinding _activeBinding;
+    private double _activeXMin;
+    private double _activeXMax;
+    private double _activeYMin;
+    private double _activeYMax;
+    private int _activeNextTileX;
+    private int _activeNextTileY;
+    private int _activeCompletedTiles;
+    private long _activeAllocatedBefore;
+    private double _accumulatedDispatchMs;
+    private double _accumulatedSyncMs;
 
     public MandelbrotCompute(GL gl, int width, int height)
     {
@@ -169,125 +187,198 @@ public sealed class MandelbrotCompute : IDisposable
     }
 
     /// <summary>
-    /// Computes the current fractal set into the given texture using the fastest
-    /// compute shader (FP32 or FP64) based on the current zoom level.
+    /// Starts (or restarts) a fractal computation job for the target texture.
+    /// Any previously pending multi-frame job is canceled immediately.
     /// </summary>
-    public HeightFieldFrame Compute(uint targetTextureHandle)
+    public void BeginCompute(uint targetTextureHandle)
     {
-        IsComputing = true;
-        try
+        double aspectRatio = (double)Width / Height;
+        double rangeY = 2.0 / Zoom;
+        double rangeX = rangeY * aspectRatio;
+
+        _activeXMin = CenterX - rangeX;
+        _activeXMax = CenterX + rangeX;
+        _activeYMin = CenterY - rangeY;
+        _activeYMax = CenterY + rangeY;
+
+        _activePlan = PlanDispatch();
+        _activeBinding = GetOrCreateProgram(FractalType, _activePlan.UseF32);
+        _activeTargetTexture = targetTextureHandle;
+        _activeNextTileX = 0;
+        _activeNextTileY = 0;
+        _activeCompletedTiles = 0;
+        _activeAllocatedBefore = GC.GetTotalAllocatedBytes(false);
+        _accumulatedDispatchMs = 0;
+        _accumulatedSyncMs = 0;
+
+        LastTileSize = _activePlan.TileSize;
+        LastTileCount = _activePlan.TileCount;
+        LastDispatchUsedF64 = !_activePlan.UseF32;
+
+        // Clear the MinMax SSBO [0xFFFFFFFF, 0] once at the start of the job.
+        _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, _ssboMinMax);
+        ReadOnlySpan<uint> initialMinMax = stackalloc uint[] { 0xFFFFFFFFu, 0u };
+        unsafe
         {
-            long allocatedBefore = GC.GetTotalAllocatedBytes(false);
-
-            double aspectRatio = (double)Width / Height;
-            double rangeY = 2.0 / Zoom;
-            double rangeX = rangeY * aspectRatio;
-
-            double xMin = CenterX - rangeX;
-            double xMax = CenterX + rangeX;
-            double yMin = CenterY - rangeY;
-            double yMax = CenterY + rangeY;
-
-            DispatchPlan plan = PlanDispatch();
-            LastTileSize = plan.TileSize;
-            LastTileCount = plan.TileCount;
-            LastDispatchUsedF64 = !plan.UseF32;
-
-            long dispatchStart = Stopwatch.GetTimestamp();
-
-            // Clear the MinMax SSBO [0xFFFFFFFF, 0] so atomic limits can work correctly.
-            _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, _ssboMinMax);
-            ReadOnlySpan<uint> initialMinMax = stackalloc uint[] { 0xFFFFFFFFu, 0u };
-            unsafe
+            fixed (uint* ptr = initialMinMax)
             {
-                fixed (uint* ptr = initialMinMax)
-                {
-                    _gl.BufferSubData(BufferTargetARB.ShaderStorageBuffer, 0, 2 * sizeof(uint), ptr);
-                }
+                _gl.BufferSubData(BufferTargetARB.ShaderStorageBuffer, 0, 2 * sizeof(uint), ptr);
             }
-            _gl.BindBufferBase(BufferTargetARB.ShaderStorageBuffer, 1, _ssboMinMax);
+        }
+        _gl.BindBufferBase(BufferTargetARB.ShaderStorageBuffer, 1, _ssboMinMax);
 
-            // Bind the texture as an image so the compute shader can write to it
-            _gl.BindImageTexture(0, targetTextureHandle, 0, false, 0, GLEnum.WriteOnly, GLEnum.R32f);
+        HasPendingCompute = true;
+        IsComputing = true;
+        ComputeProgress = 0f;
+    }
 
-            ComputeProgramBinding binding = GetOrCreateProgram(FractalType, plan.UseF32);
-            _gl.UseProgram(binding.Handle);
-            _gl.Uniform1(binding.UWidth, Width);
-            _gl.Uniform1(binding.UHeight, Height);
-            _gl.Uniform1(binding.UMaxIterations, MaxIterations);
-
-            if (plan.UseF32)
-            {
-                _gl.Uniform1(binding.UXMin, (float)xMin);
-                _gl.Uniform1(binding.UYMin, (float)yMin);
-                _gl.Uniform1(binding.UXMax, (float)xMax);
-                _gl.Uniform1(binding.UYMax, (float)yMax);
-                if (binding.UJuliaC >= 0)
-                    _gl.Uniform2(binding.UJuliaC, (float)JuliaConstantX, (float)JuliaConstantY);
-            }
-            else
-            {
-                _gl.Uniform1(binding.UXMin, xMin);
-                _gl.Uniform1(binding.UYMin, yMin);
-                _gl.Uniform1(binding.UXMax, xMax);
-                _gl.Uniform1(binding.UYMax, yMax);
-                if (binding.UJuliaC >= 0)
-                    _gl.Uniform2(binding.UJuliaC, JuliaConstantX, JuliaConstantY);
-            }
-
-            for (int tileY = 0; tileY < Height; tileY += plan.TileSize)
-            {
-                int tileH = Math.Min(plan.TileSize, Height - tileY);
-                for (int tileX = 0; tileX < Width; tileX += plan.TileSize)
-                {
-                    int tileW = Math.Min(plan.TileSize, Width - tileX);
-                    _gl.Uniform2(binding.UTileOffset, tileX, tileY);
-                    _gl.Uniform2(binding.UTileMax, tileX + tileW, tileY + tileH);
-
-                    uint numGroupsX = (uint)((tileW + WorkgroupSize - 1) / WorkgroupSize);
-                    uint numGroupsY = (uint)((tileH + WorkgroupSize - 1) / WorkgroupSize);
-
-                    _gl.DispatchCompute(numGroupsX, numGroupsY, 1);
-                    if (plan.TileCount > 1)
-                        _gl.Finish();
-                }
-            }
-
-            long synchronizeStart = Stopwatch.GetTimestamp();
-
-            // Ensure the computation finishes and data is available for rendering
-            _gl.MemoryBarrier(
-                MemoryBarrierMask.ShaderImageAccessBarrierBit |
-                MemoryBarrierMask.TextureFetchBarrierBit |
-                MemoryBarrierMask.ShaderStorageBarrierBit);
-
-            long end = Stopwatch.GetTimestamp();
-
-            // Calculate duration of phases. Readback phase is now 0 as it's purely on-GPU
-            double kernelDispatchMs = Stopwatch.GetElapsedTime(dispatchStart, synchronizeStart).TotalMilliseconds;
-            double synchronizeMs = Stopwatch.GetElapsedTime(synchronizeStart, end).TotalMilliseconds;
-
+    /// <summary>
+    /// Executes one frame's time-budgeted batch of tiles for the active compute job.
+    /// </summary>
+    public HeightFieldFrame StepCompute(double frameBudgetMs = 12.0)
+    {
+        if (!HasPendingCompute)
+        {
             return new HeightFieldFrame(
-                null, // No CPU data buffer anymore!
+                null,
                 Width,
                 Height,
                 PrecisionStatus,
-                kernelDispatchMs,
-                synchronizeMs,
-                0.0, // readback is exactly 0.0 ms now!
-                GC.GetTotalAllocatedBytes(false) - allocatedBefore)
-            { TextureHandle = targetTextureHandle, BoundsBufferHandle = _ssboMinMax };
+                _accumulatedDispatchMs,
+                _accumulatedSyncMs,
+                0.0,
+                0)
+            {
+                TextureHandle = _activeTargetTexture,
+                BoundsBufferHandle = _ssboMinMax,
+                IsComplete = true,
+                Progress = 1f
+            };
         }
-        finally
+
+        long stepStart = Stopwatch.GetTimestamp();
+
+        _gl.BindBufferBase(BufferTargetARB.ShaderStorageBuffer, 1, _ssboMinMax);
+        _gl.BindImageTexture(0, _activeTargetTexture, 0, false, 0, GLEnum.WriteOnly, GLEnum.R32f);
+
+        _gl.UseProgram(_activeBinding.Handle);
+        _gl.Uniform1(_activeBinding.UWidth, Width);
+        _gl.Uniform1(_activeBinding.UHeight, Height);
+        _gl.Uniform1(_activeBinding.UMaxIterations, MaxIterations);
+
+        if (_activePlan.UseF32)
         {
+            _gl.Uniform1(_activeBinding.UXMin, (float)_activeXMin);
+            _gl.Uniform1(_activeBinding.UYMin, (float)_activeYMin);
+            _gl.Uniform1(_activeBinding.UXMax, (float)_activeXMax);
+            _gl.Uniform1(_activeBinding.UYMax, (float)_activeYMax);
+            if (_activeBinding.UJuliaC >= 0)
+                _gl.Uniform2(_activeBinding.UJuliaC, (float)JuliaConstantX, (float)JuliaConstantY);
+        }
+        else
+        {
+            _gl.Uniform1(_activeBinding.UXMin, _activeXMin);
+            _gl.Uniform1(_activeBinding.UYMin, _activeYMin);
+            _gl.Uniform1(_activeBinding.UXMax, _activeXMax);
+            _gl.Uniform1(_activeBinding.UYMax, _activeYMax);
+            if (_activeBinding.UJuliaC >= 0)
+                _gl.Uniform2(_activeBinding.UJuliaC, JuliaConstantX, JuliaConstantY);
+        }
+
+        while (_activeNextTileY < Height)
+        {
+            int tileH = Math.Min(_activePlan.TileSize, Height - _activeNextTileY);
+            int tileW = Math.Min(_activePlan.TileSize, Width - _activeNextTileX);
+
+            _gl.Uniform2(_activeBinding.UTileOffset, _activeNextTileX, _activeNextTileY);
+            _gl.Uniform2(_activeBinding.UTileMax, _activeNextTileX + tileW, _activeNextTileY + tileH);
+
+            uint numGroupsX = (uint)((tileW + WorkgroupSize - 1) / WorkgroupSize);
+            uint numGroupsY = (uint)((tileH + WorkgroupSize - 1) / WorkgroupSize);
+
+            _gl.DispatchCompute(numGroupsX, numGroupsY, 1);
+            if (_activePlan.TileCount > 1)
+                _gl.Finish();
+
+            _activeCompletedTiles++;
+            _activeNextTileX += _activePlan.TileSize;
+            if (_activeNextTileX >= Width)
+            {
+                _activeNextTileX = 0;
+                _activeNextTileY += _activePlan.TileSize;
+            }
+
+            if (_activePlan.TileCount > 1 &&
+                _activeCompletedTiles < _activePlan.TileCount &&
+                Stopwatch.GetElapsedTime(stepStart).TotalMilliseconds >= frameBudgetMs)
+            {
+                break;
+            }
+        }
+
+        long syncStart = Stopwatch.GetTimestamp();
+
+        // Ensure completed tiles are visible to subsequent vertex/fragment shader reads.
+        _gl.MemoryBarrier(
+            MemoryBarrierMask.ShaderImageAccessBarrierBit |
+            MemoryBarrierMask.TextureFetchBarrierBit |
+            MemoryBarrierMask.ShaderStorageBarrierBit);
+
+        long stepEnd = Stopwatch.GetTimestamp();
+
+        _accumulatedDispatchMs += Stopwatch.GetElapsedTime(stepStart, syncStart).TotalMilliseconds;
+        _accumulatedSyncMs += Stopwatch.GetElapsedTime(syncStart, stepEnd).TotalMilliseconds;
+
+        bool isComplete = _activeCompletedTiles >= _activePlan.TileCount;
+        float progress = isComplete ? 1f : (float)_activeCompletedTiles / _activePlan.TileCount;
+        ComputeProgress = progress;
+
+        if (isComplete)
+        {
+            HasPendingCompute = false;
             IsComputing = false;
         }
+
+        return new HeightFieldFrame(
+            null,
+            Width,
+            Height,
+            PrecisionStatus,
+            _accumulatedDispatchMs,
+            _accumulatedSyncMs,
+            0.0,
+            GC.GetTotalAllocatedBytes(false) - _activeAllocatedBefore)
+        {
+            TextureHandle = _activeTargetTexture,
+            BoundsBufferHandle = _ssboMinMax,
+            IsComplete = isComplete,
+            Progress = progress
+        };
+    }
+
+    /// <summary>
+    /// Computes the entire current fractal synchronously (used on initial load).
+    /// </summary>
+    public HeightFieldFrame Compute(uint targetTextureHandle)
+    {
+        BeginCompute(targetTextureHandle);
+        HeightFieldFrame frame;
+        do
+        {
+            frame = StepCompute(double.MaxValue);
+        }
+        while (!frame.IsComplete);
+
+        return frame;
     }
 
     public void Resize(int width, int height)
     {
         Width = width;
         Height = height;
+        HasPendingCompute = false;
+        IsComputing = false;
+        ComputeProgress = 1f;
     }
 
     public void Dispose()

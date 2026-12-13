@@ -5,7 +5,6 @@ namespace MandelbrotGpu;
 
 public sealed class StatusHUD : HudWindowBase
 {
-    private readonly MandelbrotCompute _compute;
     private readonly DispatcherTimer _timer;
 
     private readonly TextBlock _centerXValue;
@@ -17,6 +16,7 @@ public sealed class StatusHUD : HudWindowBase
     private readonly TextBlock _fpsValue;
     private readonly TextBlock _precisionValue;
     private readonly TextBlock _iterationsValue;
+    private readonly TextBlock _autoIterationsValue;
     private readonly TextBlock _paletteValue;
     private readonly TextBlock _heightScaleValue;
 
@@ -30,6 +30,7 @@ public sealed class StatusHUD : HudWindowBase
     private readonly TextBlock _vsyncValue;
     private readonly TextBlock _msaaValue;
 
+    private readonly TextBlock _computeStatusValue;
     private readonly TextBlock _kernelValue;
     private readonly TextBlock _gpuSyncValue;
     private readonly TextBlock _readbackValue;
@@ -39,11 +40,9 @@ public sealed class StatusHUD : HudWindowBase
     private readonly TextBlock _latencyValue;
     private readonly TextBlock _allocValue;
 
-    public StatusHUD(MandelbrotApp app, MandelbrotCompute compute)
+    public StatusHUD(MandelbrotApp app)
         : base(app, "Live Status HUD", 36, 36, 440, 760)
     {
-        _compute = compute;
-
         var root = CreateRootPanel();
 
         Grid statusGrid = CreateTableGrid();
@@ -58,6 +57,7 @@ public sealed class StatusHUD : HudWindowBase
         _fpsValue = AddValueRow(statusGrid, ref statusRow, "FPS", monospaceValue: true);
         _precisionValue = AddValueRow(statusGrid, ref statusRow, "Active precision");
         _iterationsValue = AddValueRow(statusGrid, ref statusRow, "Iterations", monospaceValue: true);
+        _autoIterationsValue = AddValueRow(statusGrid, ref statusRow, "Auto iterations");
         _paletteValue = AddValueRow(statusGrid, ref statusRow, "Palette");
         _heightScaleValue = AddValueRow(statusGrid, ref statusRow, "Height scale", monospaceValue: true);
         root.Children.Add(CreateCard("Fractal Status", statusGrid));
@@ -79,6 +79,7 @@ public sealed class StatusHUD : HudWindowBase
         Grid performanceGrid = CreateTableGrid();
         int performanceRow = 0;
         AddHeaderRow(performanceGrid, ref performanceRow, "METRIC", "LATEST SAMPLE", "");
+        _computeStatusValue = AddValueRow(performanceGrid, ref performanceRow, "Compute status");
         _kernelValue = AddValueRow(performanceGrid, ref performanceRow, "Kernel dispatch", monospaceValue: true);
         _gpuSyncValue = AddValueRow(performanceGrid, ref performanceRow, "GPU synchronize", monospaceValue: true);
         _readbackValue = AddValueRow(performanceGrid, ref performanceRow, "Readback", monospaceValue: true);
@@ -104,31 +105,36 @@ public sealed class StatusHUD : HudWindowBase
 
     private void UpdateData(object? sender, EventArgs e)
     {
-        PerformanceSettings settings = App.CurrentPerformanceSettings;
-        PerformanceMetrics metrics = App.LatestPerformanceMetrics;
+        HudSnapshot snapshot = App.GetHudSnapshot();
+        PerformanceSettings settings = snapshot.PerformanceSettings;
+        PerformanceMetrics metrics = snapshot.Metrics;
 
-        _centerXValue.Text = _compute.CenterX.ToString("G17");
-        _centerYValue.Text = _compute.CenterY.ToString("G17");
-        _zoomValue.Text = $"{_compute.Zoom:0.###e+0}x";
-        _fractalValue.Text = App.CurrentFractalName;
-        _presetValue.Text = App.CurrentPresetName;
-        _parameterValue.Text = App.CurrentFractalParameterSummary;
-        _fpsValue.Text = $"{App.FPS:F0}";
-        _precisionValue.Text = App.CurrentPrecisionStatus;
-        _iterationsValue.Text = _compute.MaxIterations.ToString("N0");
-        _paletteValue.Text = App.CurrentPaletteName;
-        _heightScaleValue.Text = App.HeightScale.ToString("F2");
+        _centerXValue.Text = snapshot.CenterX.ToString("G17");
+        _centerYValue.Text = snapshot.CenterY.ToString("G17");
+        _zoomValue.Text = $"{snapshot.Zoom:0.###e+0}x";
+        _fractalValue.Text = snapshot.FractalName;
+        _presetValue.Text = snapshot.PresetName;
+        _parameterValue.Text = snapshot.FractalParameterSummary;
+        _fpsValue.Text = $"{snapshot.FPS:F0}";
+        _precisionValue.Text = snapshot.PrecisionStatus;
+        _iterationsValue.Text = snapshot.MaxIterations.ToString("N0");
+        _autoIterationsValue.Text = snapshot.AutoIterationsEnabled ? "ON" : "OFF";
+        _paletteValue.Text = snapshot.PaletteName;
+        _heightScaleValue.Text = snapshot.HeightScale.ToString("F2");
 
         _profileValue.Text = settings.Profile.ToString();
-        _computeGridValue.Text = $"{App.ComputeResolution} x {App.ComputeResolution}";
-        _renderMeshValue.Text = $"{App.RenderMeshResolution} x {App.RenderMeshResolution}";
-        _adaptiveValue.Text = App.AdaptiveResolutionEnabled ? "ON" : "OFF";
+        _computeGridValue.Text = $"{snapshot.ComputeResolution} x {snapshot.ComputeResolution}";
+        _renderMeshValue.Text = $"{snapshot.RenderMeshResolution} x {snapshot.RenderMeshResolution}";
+        _adaptiveValue.Text = snapshot.AdaptiveResolutionEnabled ? "ON" : "OFF";
         _shadingValue.Text = settings.ShadingMode.ToString();
-        _wireframeValue.Text = App.WireframeMode ? "ON" : "OFF";
-        _gridValue.Text = App.GridVisible ? "ON" : "OFF";
+        _wireframeValue.Text = snapshot.WireframeMode ? "ON" : "OFF";
+        _gridValue.Text = snapshot.GridVisible ? "ON" : "OFF";
         _vsyncValue.Text = settings.VSyncEnabled ? "ON" : "OFF";
         _msaaValue.Text = settings.MsaaSamples > 0 ? $"{settings.MsaaSamples}x" : "OFF";
 
+        _computeStatusValue.Text = snapshot.IsComputing
+            ? $"Computing {snapshot.ComputeProgress * 100f:F0}%"
+            : "Ready";
         _kernelValue.Text = $"{metrics.KernelDispatchMs:F2} ms";
         _gpuSyncValue.Text = $"{metrics.GpuSynchronizeMs:F2} ms";
         _readbackValue.Text = $"{metrics.ReadbackMs:F2} ms";

@@ -6,6 +6,13 @@ namespace MandelbrotGpu;
 
 public sealed unsafe class HeightFieldRenderer : IDisposable
 {
+    private readonly record struct MeshBuffers(
+        uint Vao,
+        uint Vbo,
+        uint Ebo,
+        int IndexCount,
+        Vector2 GridStep);
+
     private readonly GL _gl;
     private readonly uint _shaderProgram;
 
@@ -20,16 +27,13 @@ public sealed unsafe class HeightFieldRenderer : IDisposable
     private readonly int _paletteCyclesLocation;
     private readonly int _shadingModeLocation;
 
-    private readonly uint _vao;
-    private readonly uint _vbo;
-    private readonly uint _ebo;
+    private readonly Dictionary<int, MeshBuffers> _meshCache = new();
     private readonly uint _heightTexture;
     private readonly uint _paletteTexture;
 
+    private MeshBuffers _activeMesh;
     private int _heightTextureWidth;
     private int _heightTextureHeight;
-    private Vector2 _gridStep;
-    private int _indexCount;
     private bool _disposed;
 
     public HeightFieldRenderer(GL gl, uint shaderProgram)
@@ -48,9 +52,6 @@ public sealed unsafe class HeightFieldRenderer : IDisposable
         _paletteCyclesLocation = _gl.GetUniformLocation(_shaderProgram, "uPaletteCycles");
         _shadingModeLocation = _gl.GetUniformLocation(_shaderProgram, "uShadingMode");
 
-        _vao = _gl.GenVertexArray();
-        _vbo = _gl.GenBuffer();
-        _ebo = _gl.GenBuffer();
         _heightTexture = _gl.GenTexture();
         _paletteTexture = _gl.GenTexture();
 
@@ -80,17 +81,25 @@ public sealed unsafe class HeightFieldRenderer : IDisposable
             return;
         }
 
+        if (_meshCache.TryGetValue(resolution, out MeshBuffers cached))
+        {
+            _activeMesh = cached;
+            RenderMeshResolution = resolution;
+            LastGridBuildMs = 0;
+            return;
+        }
+
         long buildStart = Stopwatch.GetTimestamp();
         TerrainGridMesh mesh = TerrainGridCache.Build(resolution);
         LastGridBuildMs = Stopwatch.GetElapsedTime(buildStart).TotalMilliseconds;
 
-        RenderMeshResolution = resolution;
-        _gridStep = mesh.GridStep;
-        _indexCount = mesh.Indices.Length;
+        uint vao = _gl.GenVertexArray();
+        uint vbo = _gl.GenBuffer();
+        uint ebo = _gl.GenBuffer();
 
-        _gl.BindVertexArray(_vao);
+        _gl.BindVertexArray(vao);
 
-        _gl.BindBuffer(BufferTargetARB.ArrayBuffer, _vbo);
+        _gl.BindBuffer(BufferTargetARB.ArrayBuffer, vbo);
         fixed (float* vertices = mesh.Vertices)
         {
             _gl.BufferData(
@@ -100,7 +109,7 @@ public sealed unsafe class HeightFieldRenderer : IDisposable
                 BufferUsageARB.StaticDraw);
         }
 
-        _gl.BindBuffer(BufferTargetARB.ElementArrayBuffer, _ebo);
+        _gl.BindBuffer(BufferTargetARB.ElementArrayBuffer, ebo);
         fixed (uint* indices = mesh.Indices)
         {
             _gl.BufferData(
@@ -117,6 +126,11 @@ public sealed unsafe class HeightFieldRenderer : IDisposable
         _gl.VertexAttribPointer(1, 2, VertexAttribPointerType.Float, false, (uint)stride, (void*)(2 * sizeof(float)));
 
         _gl.BindVertexArray(0);
+
+        var buffers = new MeshBuffers(vao, vbo, ebo, mesh.Indices.Length, mesh.GridStep);
+        _meshCache[resolution] = buffers;
+        _activeMesh = buffers;
+        RenderMeshResolution = resolution;
     }
 
     public void UploadPalette(float[] palette)
@@ -174,6 +188,9 @@ public sealed unsafe class HeightFieldRenderer : IDisposable
         ShadingMode shadingMode,
         bool wireframeMode)
     {
+        if (_activeMesh.Vao == 0 || _activeMesh.IndexCount == 0)
+            return;
+
         _gl.UseProgram(_shaderProgram);
         SetUniformMatrix4(_modelLocation, model);
         SetUniformMatrix4(_viewLocation, view);
@@ -188,7 +205,7 @@ public sealed unsafe class HeightFieldRenderer : IDisposable
         if (_texelSizeLocation >= 0)
             _gl.Uniform2(_texelSizeLocation, 1f / frame.Width, 1f / frame.Height);
         if (_gridStepLocation >= 0)
-            _gl.Uniform2(_gridStepLocation, _gridStep.X, _gridStep.Y);
+            _gl.Uniform2(_gridStepLocation, _activeMesh.GridStep.X, _activeMesh.GridStep.Y);
         if (_paletteCyclesLocation >= 0)
             _gl.Uniform1(_paletteCyclesLocation, paletteCycles);
         if (_shadingModeLocation >= 0)
@@ -204,8 +221,8 @@ public sealed unsafe class HeightFieldRenderer : IDisposable
         if (wireframeMode)
             _gl.PolygonMode(TriangleFace.FrontAndBack, PolygonMode.Line);
 
-        _gl.BindVertexArray(_vao);
-        _gl.DrawElements(PrimitiveType.Triangles, (uint)_indexCount, DrawElementsType.UnsignedInt, null);
+        _gl.BindVertexArray(_activeMesh.Vao);
+        _gl.DrawElements(PrimitiveType.Triangles, (uint)_activeMesh.IndexCount, DrawElementsType.UnsignedInt, null);
 
         if (wireframeMode)
             _gl.PolygonMode(TriangleFace.FrontAndBack, PolygonMode.Fill);
@@ -219,9 +236,16 @@ public sealed unsafe class HeightFieldRenderer : IDisposable
         _disposed = true;
         _gl.DeleteTexture(_heightTexture);
         _gl.DeleteTexture(_paletteTexture);
-        _gl.DeleteVertexArray(_vao);
-        _gl.DeleteBuffer(_vbo);
-        _gl.DeleteBuffer(_ebo);
+
+        foreach (MeshBuffers mesh in _meshCache.Values)
+        {
+            _gl.DeleteVertexArray(mesh.Vao);
+            _gl.DeleteBuffer(mesh.Vbo);
+            _gl.DeleteBuffer(mesh.Ebo);
+        }
+
+        _meshCache.Clear();
+        _activeMesh = default;
     }
 
     private void ConfigureHeightTexture()

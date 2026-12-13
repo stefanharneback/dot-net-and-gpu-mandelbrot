@@ -43,4 +43,8 @@ public sealed class HeightFieldFrame
     public uint BoundsBufferHandle { get; internal set; }
 
     public double TextureUploadMs { get; internal set; }
+
+    public bool IsComplete { get; init; } = true;
+
+    public float Progress { get; init; } = 1f;
 }

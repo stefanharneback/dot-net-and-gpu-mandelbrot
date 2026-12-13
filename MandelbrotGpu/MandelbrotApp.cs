@@ -102,11 +102,16 @@ public sealed class MandelbrotApp : IDisposable
     private string _lastGraphicsResetStatus = "NotChecked";
     private bool _wroteDispatchBreadcrumb;
     private bool _checkedInitialGlHealth;
+    private HudSnapshot _hudSnapshot;
+    private long _lastActivityTimestamp = Stopwatch.GetTimestamp();
+    private long _recomputeJobStartTimestamp;
+    private bool _activeRecomputeHeavy;
 
     public MandelbrotApp()
     {
         _performanceSettings = PerformanceSettings.Create(PerformanceProfile.Latency);
         _resolutionTierIndex = GetDefaultTierIndex(_performanceSettings.Profile);
+        _hudSnapshot = BuildHudSnapshot();
     }
 
     public PerformanceSettings CurrentPerformanceSettings => _performanceSettings;
@@ -146,6 +151,45 @@ public sealed class MandelbrotApp : IDisposable
     public PrecisionMode CurrentPrecisionMode => _compute?.CurrentPrecisionMode ?? PrecisionMode.Auto;
 
     public string CurrentPrecisionStatus => _currentFrame?.PrecisionMode ?? _compute?.PrecisionStatus ?? PrecisionMode.Auto.ToString();
+
+    public HudSnapshot GetHudSnapshot() => Volatile.Read(ref _hudSnapshot);
+
+    private void PublishHudSnapshot()
+    {
+        Volatile.Write(ref _hudSnapshot, BuildHudSnapshot());
+    }
+
+    private HudSnapshot BuildHudSnapshot()
+    {
+        return new HudSnapshot(
+            _compute?.CenterX ?? CurrentFractal.DefaultCenterX,
+            _compute?.CenterY ?? CurrentFractal.DefaultCenterY,
+            _compute?.Zoom ?? CurrentFractal.DefaultZoom,
+            CurrentFractalName,
+            CurrentPresetName,
+            CurrentFractalParameterSummary,
+            _fps,
+            CurrentPrecisionStatus,
+            CurrentPrecisionMode,
+            _compute?.MaxIterations ?? CurrentFractal.DefaultIterations,
+            _autoIterationsEnabled,
+            CurrentPaletteName,
+            _heightScale,
+            _performanceSettings,
+            ComputeResolution,
+            RenderMeshResolution,
+            AdaptiveResolutionEnabled,
+            _wireframeMode,
+            GridVisible,
+            _latestMetrics,
+            _compute?.HasPendingCompute ?? false,
+            _compute?.ComputeProgress ?? 1f);
+    }
+
+    private void MarkInteractionActivity()
+    {
+        Volatile.Write(ref _lastActivityTimestamp, Stopwatch.GetTimestamp());
+    }
 
     public string BuildDiagnosticSnapshot()
     {
@@ -249,7 +293,8 @@ public sealed class MandelbrotApp : IDisposable
         CreateGridOverlay();
         SetupInput();
         ApplyRuntimePerformanceSettings(logToConsole: false);
-        RecomputeFractal();
+        BeginRecomputeFractal(synchronous: true);
+        PublishHudSnapshot();
         UpdateHudVisibility();
 
         PrintControls();
@@ -271,6 +316,8 @@ public sealed class MandelbrotApp : IDisposable
 
     private void OnMouseDown(IMouse mouse, MouseButton button)
     {
+        MarkInteractionActivity();
+
         if (button == MouseButton.Left)
             _leftMouseDown = true;
 
@@ -282,6 +329,8 @@ public sealed class MandelbrotApp : IDisposable
 
     private void OnMouseUp(IMouse mouse, MouseButton button)
     {
+        MarkInteractionActivity();
+
         if (button == MouseButton.Left)
             _leftMouseDown = false;
 
@@ -295,13 +344,20 @@ public sealed class MandelbrotApp : IDisposable
         _lastMousePos = position;
 
         if (_leftMouseDown)
+        {
+            MarkInteractionActivity();
             _camera.Orbit(delta.X, -delta.Y);
+        }
         else if (_middleMouseDown)
+        {
+            MarkInteractionActivity();
             _camera.Pan(delta.X, delta.Y);
+        }
     }
 
     private void OnMouseScroll(IMouse mouse, ScrollWheel scroll)
     {
+        MarkInteractionActivity();
         _camera.Zoom(scroll.Y);
     }
 
@@ -324,6 +380,7 @@ public sealed class MandelbrotApp : IDisposable
         if (_isClosing)
             return;
 
+        MarkInteractionActivity();
         _lastInputSource = command.Source;
         _lastCommandKey = command.Key.ToString();
 
@@ -478,6 +535,8 @@ public sealed class MandelbrotApp : IDisposable
                 _window.Close();
                 break;
         }
+
+        PublishHudSnapshot();
     }
 
     private void ApplyPreset(int presetIndex, bool logToConsole = true)
@@ -505,31 +564,55 @@ public sealed class MandelbrotApp : IDisposable
 
     private void OnUpdate(double deltaTime)
     {
-        DrainPendingCommands();
+        bool hadCommands = DrainPendingCommands();
+        bool stateChanged = hadCommands;
 
         _frameCount++;
         _fpsTimer += deltaTime;
         if (_fpsTimer >= 1.0)
         {
             _fps = (float)(_frameCount / _fpsTimer);
-            _window.Title =
-                $"{CurrentFractalName} 3D | {_fps:F0} FPS | {_performanceSettings.Profile} | Compute {_compute.Width} | Render {RenderMeshResolution} | " +
-                $"{(_currentFrame?.PrecisionMode ?? _compute.PrecisionStatus)} | Latency {_latestMetrics.InteractionLatencyMs:F1} ms";
+            UpdateWindowTitle();
             _frameCount = 0;
             _fpsTimer = 0;
+            stateChanged = true;
         }
 
         if (_paletteDirty)
         {
             _terrainRenderer.UploadPalette(_palette);
             _paletteDirty = false;
+            stateChanged = true;
         }
 
         if (_performanceSettings.AdaptiveResolutionEnabled)
             UpdateAdaptiveResolution();
 
         if (_needsRecompute)
-            RecomputeFractal();
+        {
+            BeginRecomputeFractal();
+            stateChanged = true;
+        }
+        else if (_compute.HasPendingCompute)
+        {
+            StepRecomputeFractal();
+            UpdateWindowTitle();
+            stateChanged = true;
+        }
+
+        if (stateChanged)
+            PublishHudSnapshot();
+    }
+
+    private void UpdateWindowTitle()
+    {
+        string computeStatus = _compute.HasPendingCompute
+            ? $" | Computing {_compute.ComputeProgress * 100f:F0}%"
+            : string.Empty;
+
+        _window.Title =
+            $"{CurrentFractalName} 3D | {_fps:F0} FPS | {_performanceSettings.Profile} | Compute {_compute.Width} | Render {RenderMeshResolution} | " +
+            $"{(_currentFrame?.PrecisionMode ?? _compute.PrecisionStatus)} | Latency {_latestMetrics.InteractionLatencyMs:F1} ms{computeStatus}";
     }
 
     private void OnRender(double deltaTime)
@@ -575,33 +658,60 @@ public sealed class MandelbrotApp : IDisposable
         {
             DrawMs = Stopwatch.GetElapsedTime(drawStart).TotalMilliseconds
         };
+
+        if (!_performanceSettings.VSyncEnabled &&
+            !_needsRecompute &&
+            !(_compute?.HasPendingCompute ?? false) &&
+            Stopwatch.GetElapsedTime(Volatile.Read(ref _lastActivityTimestamp)).TotalMilliseconds > 250.0)
+        {
+            Thread.Sleep(12);
+        }
     }
 
-    private void RecomputeFractal()
+    private void BeginRecomputeFractal(bool synchronous = false)
     {
-        long recomputeStart = Stopwatch.GetTimestamp();
-        long allocatedBefore = GC.GetTotalAllocatedBytes(false);
+        MarkInteractionActivity();
+        _recomputeJobStartTimestamp = Stopwatch.GetTimestamp();
 
         DispatchPlan plan = _compute.PlanDispatch();
-        bool recordBreadcrumb = plan.TileCount > 1 || !plan.UseF32;
-        if (recordBreadcrumb)
+        _activeRecomputeHeavy = plan.TileCount > 1 || !plan.UseF32;
+        if (_activeRecomputeHeavy)
         {
             AppDiagnostics.TryWriteDispatchBreadcrumb("InProgress", BuildDiagnosticSnapshot());
             _wroteDispatchBreadcrumb = true;
         }
 
         _terrainRenderer.EnsureTextureSize(_compute.Width, _compute.Height);
-        HeightFieldFrame frame = _compute.Compute(_terrainRenderer.HeightTexture);
+        _compute.BeginCompute(_terrainRenderer.HeightTexture);
+        _needsRecompute = false;
+
+        if (synchronous)
+        {
+            while (_compute.HasPendingCompute)
+                StepRecomputeFractal(double.MaxValue);
+        }
+        else
+        {
+            StepRecomputeFractal();
+        }
+    }
+
+    private void StepRecomputeFractal(double frameBudgetMs = 12.0)
+    {
+        HeightFieldFrame frame = _compute.StepCompute(frameBudgetMs);
         _currentFrame = frame;
 
-        if (recordBreadcrumb || !_checkedInitialGlHealth)
+        if (frame.IsComplete)
         {
-            CaptureGlHealth();
-            _checkedInitialGlHealth = true;
-        }
+            if (_activeRecomputeHeavy || !_checkedInitialGlHealth)
+            {
+                CaptureGlHealth();
+                _checkedInitialGlHealth = true;
+            }
 
-        if (recordBreadcrumb)
-            AppDiagnostics.TryWriteDispatchBreadcrumb("Completed", BuildDiagnosticSnapshot());
+            if (_activeRecomputeHeavy)
+                AppDiagnostics.TryWriteDispatchBreadcrumb("Completed", BuildDiagnosticSnapshot());
+        }
 
         _latestMetrics = _latestMetrics with
         {
@@ -610,11 +720,11 @@ public sealed class MandelbrotApp : IDisposable
             ReadbackMs = frame.ReadbackMs,
             TextureUploadMs = frame.TextureUploadMs,
             GridBuildMs = _terrainRenderer.LastGridBuildMs,
-            InteractionLatencyMs = Stopwatch.GetElapsedTime(recomputeStart).TotalMilliseconds,
-            ManagedAllocatedBytes = GC.GetTotalAllocatedBytes(false) - allocatedBefore
+            InteractionLatencyMs = frame.IsComplete
+                ? Stopwatch.GetElapsedTime(_recomputeJobStartTimestamp).TotalMilliseconds
+                : _latestMetrics.InteractionLatencyMs,
+            ManagedAllocatedBytes = frame.ManagedAllocatedBytes
         };
-
-        _needsRecompute = false;
     }
 
     private void CaptureGlHealth()
@@ -743,6 +853,8 @@ public sealed class MandelbrotApp : IDisposable
         Console.WriteLine(
             $"Profile: {profile} | Compute: {_performanceSettings.ComputeResolution} | Render: {_performanceSettings.RenderMeshResolution} | " +
             $"Shading: {_performanceSettings.ShadingMode} | HUD: {(_performanceSettings.HudEnabled ? "ON" : "OFF")}");
+
+        PublishHudSnapshot();
     }
 
     private void CycleResolutionTier()
@@ -924,8 +1036,8 @@ public sealed class MandelbrotApp : IDisposable
                         ShutdownMode = ShutdownMode.OnExplicitShutdown
                     };
 
-                    var statusHud = new StatusHUD(this, _compute);
-                    var settingsHud = new SettingsHUD(this, _compute);
+                    var statusHud = new StatusHUD(this);
+                    var settingsHud = new SettingsHUD(this);
                     ApplyHudLayout(statusHud, settingsHud);
 
                     void HandleWindowClosed()
@@ -1060,6 +1172,7 @@ public sealed class MandelbrotApp : IDisposable
         if (_isClosing || size.X <= 0 || size.Y <= 0)
             return;
 
+        MarkInteractionActivity();
         _gl.Viewport(size);
     }
 
@@ -1128,10 +1241,16 @@ public sealed class MandelbrotApp : IDisposable
             _gl.UniformMatrix4(location, 1, false, (float*)&matrix);
     }
 
-    private void DrainPendingCommands()
+    private bool DrainPendingCommands()
     {
+        bool drained = false;
         while (!_isClosing && _pendingCommands.TryDequeue(out AppCommand command))
+        {
             HandleCommand(command);
+            drained = true;
+        }
+
+        return drained;
     }
 
     private void CaptureGraphicsInfo()
