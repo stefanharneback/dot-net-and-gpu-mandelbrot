@@ -24,9 +24,6 @@ public sealed class MandelbrotApp : IDisposable
     private const int RequiredOpenGlMajorVersion = 4;
     private const int RequiredOpenGlMinorVersion = 3;
     private const int RequiredVertexShaderStorageBlocks = 1;
-    private const int LargeIterationThreshold = 1000;
-    private const int IterationLinearStep = 128;
-    private const int MaxIterationLimit = 50_000_000;
     private const int MinimumHudWidth = 360;
     private const int PreferredHudWidth = 520;
     private const int FallbackHudWidth = 300;
@@ -43,6 +40,7 @@ public sealed class MandelbrotApp : IDisposable
     ];
 
     private readonly FractalDefinition[] _fractalDefinitions = FractalCatalog.Definitions;
+    private readonly IterationController _iterationController;
     private readonly Camera _camera = new();
     private readonly ConcurrentQueue<AppCommand> _pendingCommands = new();
     private readonly string[] _paletteNames = ["Vibrant", "Fire", "Ocean", "Neon"];
@@ -63,19 +61,15 @@ public sealed class MandelbrotApp : IDisposable
 
     private PerformanceSettings _performanceSettings;
     private int _resolutionTierIndex;
-    private int _currentFractalIndex;
-    private int? _currentPresetIndex = 0;
     private PerformanceMetrics _latestMetrics = PerformanceMetrics.Empty;
     private HeightFieldFrame? _currentFrame;
 
     private float[] _palette = null!;
     private int _currentPalette;
     private float _paletteCycles = ColorPalette.GetPaletteCycles(0);
-    private float _heightScale = 0.6f;
     private bool _needsRecompute = true;
     private bool _paletteDirty = true;
     private bool _wireframeMode;
-    private bool _autoIterationsEnabled;
 
     private bool _leftMouseDown;
     private bool _middleMouseDown;
@@ -111,6 +105,7 @@ public sealed class MandelbrotApp : IDisposable
 
     public MandelbrotApp()
     {
+        _iterationController = new IterationController(_fractalDefinitions);
         _performanceSettings = PerformanceSettings.Create(PerformanceProfile.Latency);
         _resolutionTierIndex = GetDefaultTierIndex(_performanceSettings.Profile);
         _hudSnapshot = BuildHudSnapshot();
@@ -122,13 +117,13 @@ public sealed class MandelbrotApp : IDisposable
 
     public bool AdaptiveResolutionEnabled => _performanceSettings.AdaptiveResolutionEnabled;
 
-    public FractalDefinition CurrentFractal => _fractalDefinitions[_currentFractalIndex];
+    public FractalDefinition CurrentFractal => _iterationController.CurrentFractal;
 
     public string CurrentFractalName => CurrentFractal.DisplayName;
 
     public string CurrentFractalParameterSummary => CurrentFractal.ParameterSummary;
 
-    public string CurrentPresetName => _currentPresetIndex is int presetIndex &&
+    public string CurrentPresetName => _iterationController.PresetIndex is int presetIndex &&
         presetIndex >= 0 &&
         presetIndex < CurrentFractal.Presets.Count
         ? GetPresetLabel(presetIndex)
@@ -138,7 +133,7 @@ public sealed class MandelbrotApp : IDisposable
 
     public int ComputeResolution => _compute?.Width ?? _performanceSettings.ComputeResolution;
 
-    public float HeightScale => _heightScale;
+    public float HeightScale => _iterationController.HeightScale;
 
     public float FPS => _fps;
 
@@ -148,7 +143,7 @@ public sealed class MandelbrotApp : IDisposable
 
     public bool WireframeMode => _wireframeMode;
 
-    public bool AutoIterationsEnabled => _autoIterationsEnabled;
+    public bool AutoIterationsEnabled => _iterationController.AutoIterationsEnabled;
 
     public PrecisionMode CurrentPrecisionMode => _compute?.CurrentPrecisionMode ?? PrecisionMode.Auto;
 
@@ -164,19 +159,19 @@ public sealed class MandelbrotApp : IDisposable
     private HudSnapshot BuildHudSnapshot()
     {
         return new HudSnapshot(
-            _compute?.CenterX ?? CurrentFractal.DefaultCenterX,
-            _compute?.CenterY ?? CurrentFractal.DefaultCenterY,
-            _compute?.Zoom ?? CurrentFractal.DefaultZoom,
+            _compute?.CenterX ?? _iterationController.CenterX,
+            _compute?.CenterY ?? _iterationController.CenterY,
+            _compute?.Zoom ?? _iterationController.Zoom,
             CurrentFractalName,
             CurrentPresetName,
             CurrentFractalParameterSummary,
             _fps,
             CurrentPrecisionStatus,
             CurrentPrecisionMode,
-            _compute?.MaxIterations ?? CurrentFractal.DefaultIterations,
-            _autoIterationsEnabled,
+            _compute?.MaxIterations ?? _iterationController.MaxIterations,
+            _iterationController.AutoIterationsEnabled,
             CurrentPaletteName,
-            _heightScale,
+            _iterationController.HeightScale,
             _performanceSettings,
             ComputeResolution,
             RenderMeshResolution,
@@ -206,13 +201,13 @@ public sealed class MandelbrotApp : IDisposable
         builder.AppendLine($"Fractal parameter: {CurrentFractalParameterSummary}");
         builder.AppendLine($"Performance profile: {_performanceSettings.Profile}");
         builder.AppendLine($"Palette: {CurrentPaletteName}");
-        builder.AppendLine($"Height scale: {_heightScale:F2}");
+        builder.AppendLine($"Height scale: {HeightScale:F2}");
         builder.AppendLine($"Precision mode: {CurrentPrecisionMode}");
         builder.AppendLine($"Precision status: {CurrentPrecisionStatus}");
         builder.AppendLine($"Compute resolution: {(_compute != null ? $"{_compute.Width} x {_compute.Height}" : "not initialized")}");
         builder.AppendLine($"Render resolution: {RenderMeshResolution} x {RenderMeshResolution}");
         builder.AppendLine($"Iterations: {(_compute != null ? _compute.MaxIterations.ToString("N0") : "not initialized")}");
-        builder.AppendLine($"Auto iterations: {(_autoIterationsEnabled ? "ON" : "OFF")}");
+        builder.AppendLine($"Auto iterations: {(AutoIterationsEnabled ? "ON" : "OFF")}");
         builder.AppendLine($"Zoom: {(_compute != null ? _compute.Zoom.ToString("G17") : "not initialized")}");
         builder.AppendLine($"Center: {(_compute != null ? $"{_compute.CenterX:G17}, {_compute.CenterY:G17}" : "not initialized")}");
         if (_compute != null && _compute.LastTileCount > 0)
@@ -280,7 +275,7 @@ public sealed class MandelbrotApp : IDisposable
         _gl.ClearColor(0.02f, 0.02f, 0.05f, 1.0f);
 
         _compute = new MandelbrotCompute(_gl, _performanceSettings.ComputeResolution, _performanceSettings.ComputeResolution);
-        ApplyFractalDefinition(_currentFractalIndex, logToConsole: false);
+        ApplyFractalDefinition(0, logToConsole: false);
         _palette = ColorPalette.GeneratePalette(_currentPalette);
         _paletteCycles = ColorPalette.GetPaletteCycles(_currentPalette);
 
@@ -387,77 +382,56 @@ public sealed class MandelbrotApp : IDisposable
         _lastInputSource = command.Source;
         _lastCommandKey = command.Key.ToString();
 
-        Key key = command.Key;
-        bool shift = command.Shift;
-        double panAmount = shift ? 0.005 : 0.05;
-        double zoomFactor = shift ? 1.05 : 1.3;
-
-        switch (key)
+        if (_iterationController.TryApplyFractalCommand(command, out bool requiresRecompute))
         {
-            case Key.Left:
-            case Key.A:
-                _compute.CenterX -= panAmount / _compute.Zoom;
-                MarkDirty(preservePreset: false);
-                break;
-            case Key.Right:
-            case Key.D:
-                _compute.CenterX += panAmount / _compute.Zoom;
-                MarkDirty(preservePreset: false);
-                break;
-            case Key.Up:
-            case Key.W:
-                _compute.CenterY += panAmount / _compute.Zoom;
-                MarkDirty(preservePreset: false);
-                break;
-            case Key.Down:
-            case Key.S:
-                _compute.CenterY -= panAmount / _compute.Zoom;
-                MarkDirty(preservePreset: false);
-                break;
+            SyncComputeFromController();
+            if (requiresRecompute)
+                _needsRecompute = true;
 
-            case Key.Equal:
-            case Key.KeypadAdd:
-                _compute.Zoom *= zoomFactor;
-                if (_autoIterationsEnabled)
-                    _compute.MaxIterations = CalculateAutoIterations(_compute.Zoom, CurrentFractal.DefaultIterations);
-                MarkDirty(preservePreset: false);
-                break;
-            case Key.Minus:
-            case Key.KeypadSubtract:
-                _compute.Zoom /= zoomFactor;
-                if (_autoIterationsEnabled)
-                    _compute.MaxIterations = CalculateAutoIterations(_compute.Zoom, CurrentFractal.DefaultIterations);
-                MarkDirty(preservePreset: false);
-                break;
+            switch (command.Key)
+            {
+                case Key.PageUp:
+                case Key.PageDown:
+                    Console.WriteLine($"Height scale: {HeightScale:F2}");
+                    break;
+                case Key.I:
+                case Key.K:
+                    Console.WriteLine($"Max iterations: {_compute.MaxIterations:N0}");
+                    break;
+                case Key.U:
+                    Console.WriteLine($"Auto iterations: {(AutoIterationsEnabled ? $"ON ({_compute.MaxIterations:N0})" : "OFF")}");
+                    break;
+                case Key.T:
+                    Console.WriteLine($"Fractal set: {CurrentFractalName} | {CurrentPresetName} | {CurrentFractalParameterSummary}");
+                    break;
+                case Key.Number1:
+                case Key.Number2:
+                case Key.Number3:
+                case Key.Number4:
+                case Key.Number5:
+                case Key.Number6:
+                    if (_iterationController.PresetIndex is int idx)
+                    {
+                        FractalPreset preset = CurrentFractal.Presets[idx];
+                        Console.WriteLine(
+                            $"Preset {idx + 1}: {preset.Name} -> {CurrentFractalName} | " +
+                            $"X: {_compute.CenterX}, Y: {_compute.CenterY} | Zoom: {_compute.Zoom}x | " +
+                            $"Iter: {_compute.MaxIterations:N0} | Height: {HeightScale:F2}");
+                    }
+                    break;
+                case Key.R:
+                    Console.WriteLine(
+                        $"View reset -> {CurrentFractalName} | {CurrentPresetName} | X: {_compute.CenterX}, Y: {_compute.CenterY} | " +
+                        $"Zoom: {_compute.Zoom}x | Iter: {_compute.MaxIterations:N0} | Height: {HeightScale:F2}");
+                    break;
+            }
 
-            case Key.PageUp:
-                MarkPresetCustom();
-                _heightScale = Math.Min(_heightScale + 0.1f, 3.0f);
-                Console.WriteLine($"Height scale: {_heightScale:F2}");
-                break;
-            case Key.PageDown:
-                MarkPresetCustom();
-                _heightScale = Math.Max(_heightScale - 0.1f, 0.05f);
-                Console.WriteLine($"Height scale: {_heightScale:F2}");
-                break;
+            PublishHudSnapshot();
+            return;
+        }
 
-            case Key.I:
-                _autoIterationsEnabled = false;
-                _compute.MaxIterations = _compute.MaxIterations < LargeIterationThreshold
-                    ? Math.Min(_compute.MaxIterations + IterationLinearStep, MaxIterationLimit)
-                    : Math.Min(_compute.MaxIterations * 2, MaxIterationLimit);
-                MarkDirty(preservePreset: false);
-                Console.WriteLine($"Max iterations: {_compute.MaxIterations:N0}");
-                break;
-            case Key.K:
-                _autoIterationsEnabled = false;
-                _compute.MaxIterations = _compute.MaxIterations <= LargeIterationThreshold
-                    ? Math.Max(32, _compute.MaxIterations - IterationLinearStep)
-                    : Math.Max(LargeIterationThreshold, _compute.MaxIterations / 2);
-                MarkDirty(preservePreset: false);
-                Console.WriteLine($"Max iterations: {_compute.MaxIterations:N0}");
-                break;
-
+        switch (command.Key)
+        {
             case Key.C:
                 _currentPalette = (_currentPalette + 1) % _paletteNames.Length;
                 _palette = ColorPalette.GeneratePalette(_currentPalette);
@@ -499,39 +473,8 @@ public sealed class MandelbrotApp : IDisposable
                 PrintRuntimeState();
                 break;
 
-            case Key.T:
-                CycleFractalSet();
-                break;
-
-            case Key.U:
-                ToggleAutoIterations();
-                break;
-
             case Key.V:
                 SetVSyncEnabled(!_performanceSettings.VSyncEnabled);
-                break;
-
-            case Key.Number1:
-                ApplyPreset(0);
-                break;
-            case Key.Number2:
-                ApplyPreset(1);
-                break;
-            case Key.Number3:
-                ApplyPreset(2);
-                break;
-            case Key.Number4:
-                ApplyPreset(3);
-                break;
-            case Key.Number5:
-                ApplyPreset(4);
-                break;
-            case Key.Number6:
-                ApplyPreset(5);
-                break;
-
-            case Key.R:
-                ResetCurrentFractalView();
                 break;
 
             case Key.Escape:
@@ -542,27 +485,19 @@ public sealed class MandelbrotApp : IDisposable
         PublishHudSnapshot();
     }
 
-    private void ApplyPreset(int presetIndex, bool logToConsole = true)
+    private void SyncComputeFromController()
     {
-        if ((uint)presetIndex >= (uint)CurrentFractal.Presets.Count)
+        if (_compute == null)
             return;
 
-        FractalPreset preset = CurrentFractal.Presets[presetIndex];
-        _currentPresetIndex = presetIndex;
-        _compute.CenterX = preset.CenterX;
-        _compute.CenterY = preset.CenterY;
-        _compute.Zoom = preset.Zoom;
-        _compute.MaxIterations = preset.Iterations;
-        _heightScale = preset.HeightScale;
-        MarkDirty();
-
-        if (logToConsole)
-        {
-            Console.WriteLine(
-                $"Preset {presetIndex + 1}: {preset.Name} -> {CurrentFractalName} | " +
-                $"X: {_compute.CenterX}, Y: {_compute.CenterY} | Zoom: {_compute.Zoom}x | " +
-                $"Iter: {_compute.MaxIterations:N0} | Height: {_heightScale:F2}");
-        }
+        FractalDefinition definition = _iterationController.CurrentFractal;
+        _compute.FractalType = definition.Kind;
+        _compute.JuliaConstantX = definition.JuliaConstantX;
+        _compute.JuliaConstantY = definition.JuliaConstantY;
+        _compute.CenterX = _iterationController.CenterX;
+        _compute.CenterY = _iterationController.CenterY;
+        _compute.Zoom = _iterationController.Zoom;
+        _compute.MaxIterations = _iterationController.MaxIterations;
     }
 
     private void OnUpdate(double deltaTime)
@@ -642,7 +577,7 @@ public sealed class MandelbrotApp : IDisposable
             Vector3.Normalize(new Vector3(0.5f, 1.0f, 0.3f)),
             _camera.Position,
             _currentFrame,
-            _heightScale,
+            HeightScale,
             _paletteCycles,
             _performanceSettings.ShadingMode,
             _wireframeMode);
@@ -768,32 +703,8 @@ public sealed class MandelbrotApp : IDisposable
         }
     }
 
-    private void CycleFractalSet()
-    {
-        int nextIndex = (_currentFractalIndex + 1) % _fractalDefinitions.Length;
-        ApplyFractalDefinition(nextIndex);
-    }
-
-    private void ToggleAutoIterations()
-    {
-        _autoIterationsEnabled = !_autoIterationsEnabled;
-        if (_autoIterationsEnabled)
-        {
-            _compute.MaxIterations = CalculateAutoIterations(_compute.Zoom, CurrentFractal.DefaultIterations);
-            MarkDirty();
-        }
-
-        Console.WriteLine($"Auto iterations: {(_autoIterationsEnabled ? $"ON ({_compute.MaxIterations:N0})" : "OFF")}");
-    }
-
-    internal static int CalculateAutoIterations(double zoom, int baseIterations)
-    {
-        int minIterations = Math.Clamp(baseIterations, 64, MaxIterationLimit);
-        double logZoom = Math.Max(0.0, Math.Log10(Math.Max(1.0, zoom)));
-        int scaled = baseIterations + (int)Math.Round(180.0 * Math.Pow(logZoom, 1.85));
-        int rounded = ((scaled + 31) / 32) * 32;
-        return Math.Clamp(rounded, minIterations, MaxIterationLimit);
-    }
+    internal static int CalculateAutoIterations(double zoom, int baseIterations) =>
+        IterationController.CalculateAutoIterations(zoom, baseIterations);
 
     private void CyclePerformanceProfile()
     {
@@ -823,29 +734,12 @@ public sealed class MandelbrotApp : IDisposable
 
     private void ApplyFractalDefinition(int fractalIndex, bool logToConsole = true)
     {
-        _currentFractalIndex = fractalIndex;
-        FractalDefinition definition = CurrentFractal;
-
-        _compute.FractalType = definition.Kind;
-        _compute.JuliaConstantX = definition.JuliaConstantX;
-        _compute.JuliaConstantY = definition.JuliaConstantY;
-
-        ApplyPreset(0, logToConsole: false);
+        _iterationController.SwitchFractal(fractalIndex);
+        SyncComputeFromController();
+        _needsRecompute = true;
 
         if (logToConsole)
-            Console.WriteLine($"Fractal set: {definition.DisplayName} | {CurrentPresetName} | {definition.ParameterSummary}");
-    }
-
-    private void ResetCurrentFractalView(bool logToConsole = true)
-    {
-        ApplyPreset(0, logToConsole: false);
-
-        if (logToConsole)
-        {
-            Console.WriteLine(
-                $"View reset -> {CurrentFractalName} | {CurrentPresetName} | X: {_compute.CenterX}, Y: {_compute.CenterY} | " +
-                $"Zoom: {_compute.Zoom}x | Iter: {_compute.MaxIterations:N0} | Height: {_heightScale:F2}");
-        }
+            Console.WriteLine($"Fractal set: {CurrentFractalName} | {CurrentPresetName} | {CurrentFractalParameterSummary}");
     }
 
     private void ApplyPerformanceProfile(PerformanceProfile profile)
@@ -1348,7 +1242,7 @@ public sealed class MandelbrotApp : IDisposable
 
     private void MarkPresetCustom()
     {
-        _currentPresetIndex = null;
+        _iterationController.MarkCustom();
     }
 
     private void MarkDirty(bool preservePreset = true)

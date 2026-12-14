@@ -1,0 +1,228 @@
+using Silk.NET.Input;
+
+namespace MandelbrotGpu;
+
+/// <summary>
+/// Centralizes fractal view, preset, zoom, and Auto-Iterations state transitions
+/// so MainWindow and HUD input paths enforce identical iteration rules.
+/// </summary>
+internal sealed class IterationController
+{
+    public const int LargeIterationThreshold = 1000;
+    public const int IterationLinearStep = 128;
+    public const int MinIterationLimit = 32;
+    public const int MaxIterationLimit = 50_000_000;
+
+    private readonly FractalDefinition[] _definitions;
+
+    public IterationController(FractalDefinition[] definitions)
+    {
+        if (definitions.Length == 0)
+            throw new ArgumentException("At least one fractal definition is required.", nameof(definitions));
+
+        _definitions = definitions;
+        ApplyPreset(0);
+    }
+
+    public int FractalIndex { get; private set; }
+
+    public int? PresetIndex { get; private set; } = 0;
+
+    public FractalDefinition CurrentFractal => _definitions[FractalIndex];
+
+    public double CenterX { get; set; }
+
+    public double CenterY { get; set; }
+
+    public double Zoom { get; set; }
+
+    public int MaxIterations { get; private set; }
+
+    public float HeightScale { get; set; }
+
+    public bool AutoIterationsEnabled { get; private set; }
+
+    public static int CalculateAutoIterations(double zoom, int baseIterations)
+    {
+        int minIterations = Math.Clamp(baseIterations, 64, MaxIterationLimit);
+        double logZoom = Math.Max(0.0, Math.Log10(Math.Max(1.0, zoom)));
+        int scaled = baseIterations + (int)Math.Round(180.0 * Math.Pow(logZoom, 1.85));
+        int rounded = ((scaled + 31) / 32) * 32;
+        return Math.Clamp(rounded, minIterations, MaxIterationLimit);
+    }
+
+    public bool ApplyPreset(int presetIndex)
+    {
+        if ((uint)presetIndex >= (uint)CurrentFractal.Presets.Count)
+            return false;
+
+        FractalPreset preset = CurrentFractal.Presets[presetIndex];
+        PresetIndex = presetIndex;
+        CenterX = preset.CenterX;
+        CenterY = preset.CenterY;
+        Zoom = preset.Zoom;
+        HeightScale = preset.HeightScale;
+        MaxIterations = AutoIterationsEnabled
+            ? CalculateAutoIterations(preset.Zoom, CurrentFractal.DefaultIterations)
+            : preset.Iterations;
+        return true;
+    }
+
+    public void ResetView() => ApplyPreset(0);
+
+    public void SwitchFractal(int fractalIndex)
+    {
+        FractalIndex = ((fractalIndex % _definitions.Length) + _definitions.Length) % _definitions.Length;
+        ApplyPreset(0);
+    }
+
+    public void CycleFractal() => SwitchFractal(FractalIndex + 1);
+
+    public void Pan(double deltaX, double deltaY)
+    {
+        CenterX += deltaX / Zoom;
+        CenterY += deltaY / Zoom;
+        PresetIndex = null;
+    }
+
+    public void ZoomBy(double factor)
+    {
+        Zoom *= factor;
+        PresetIndex = null;
+        if (AutoIterationsEnabled)
+            MaxIterations = CalculateAutoIterations(Zoom, CurrentFractal.DefaultIterations);
+    }
+
+    public void ToggleAutoIterations()
+    {
+        AutoIterationsEnabled = !AutoIterationsEnabled;
+        if (AutoIterationsEnabled)
+            MaxIterations = CalculateAutoIterations(Zoom, CurrentFractal.DefaultIterations);
+    }
+
+    public void AdjustManualIterations(bool increase)
+    {
+        AutoIterationsEnabled = false;
+        PresetIndex = null;
+        if (increase)
+        {
+            MaxIterations = MaxIterations < LargeIterationThreshold
+                ? Math.Min(MaxIterations + IterationLinearStep, MaxIterationLimit)
+                : Math.Min(MaxIterations * 2, MaxIterationLimit);
+        }
+        else
+        {
+            MaxIterations = MaxIterations <= LargeIterationThreshold
+                ? Math.Max(MinIterationLimit, MaxIterations - IterationLinearStep)
+                : Math.Max(LargeIterationThreshold, MaxIterations / 2);
+        }
+    }
+
+    public void AdjustHeightScale(float delta)
+    {
+        PresetIndex = null;
+        HeightScale = Math.Clamp(HeightScale + delta, 0.05f, 3.0f);
+    }
+
+    public void MarkCustom() => PresetIndex = null;
+
+    /// <summary>
+    /// Applies navigation, preset, fractal-cycle, or iteration commands from any input source.
+    /// Returns true if the command was handled and requires recompute (or height update).
+    /// </summary>
+    public bool TryApplyFractalCommand(AppCommand command, out bool requiresRecompute)
+    {
+        requiresRecompute = false;
+        double panAmount = command.Shift ? 0.005 : 0.05;
+        double zoomFactor = command.Shift ? 1.05 : 1.3;
+
+        switch (command.Key)
+        {
+            case Key.Left:
+            case Key.A:
+                Pan(-panAmount, 0.0);
+                requiresRecompute = true;
+                return true;
+            case Key.Right:
+            case Key.D:
+                Pan(panAmount, 0.0);
+                requiresRecompute = true;
+                return true;
+            case Key.Up:
+            case Key.W:
+                Pan(0.0, panAmount);
+                requiresRecompute = true;
+                return true;
+            case Key.Down:
+            case Key.S:
+                Pan(0.0, -panAmount);
+                requiresRecompute = true;
+                return true;
+
+            case Key.Equal:
+            case Key.KeypadAdd:
+                ZoomBy(zoomFactor);
+                requiresRecompute = true;
+                return true;
+            case Key.Minus:
+            case Key.KeypadSubtract:
+                ZoomBy(1.0 / zoomFactor);
+                requiresRecompute = true;
+                return true;
+
+            case Key.PageUp:
+                AdjustHeightScale(0.1f);
+                return true;
+            case Key.PageDown:
+                AdjustHeightScale(-0.1f);
+                return true;
+
+            case Key.I:
+                AdjustManualIterations(increase: true);
+                requiresRecompute = true;
+                return true;
+            case Key.K:
+                AdjustManualIterations(increase: false);
+                requiresRecompute = true;
+                return true;
+
+            case Key.U:
+                bool wasEnabled = AutoIterationsEnabled;
+                ToggleAutoIterations();
+                requiresRecompute = !wasEnabled && AutoIterationsEnabled;
+                return true;
+
+            case Key.T:
+                CycleFractal();
+                requiresRecompute = true;
+                return true;
+
+            case Key.Number1:
+                requiresRecompute = ApplyPreset(0);
+                return true;
+            case Key.Number2:
+                requiresRecompute = ApplyPreset(1);
+                return true;
+            case Key.Number3:
+                requiresRecompute = ApplyPreset(2);
+                return true;
+            case Key.Number4:
+                requiresRecompute = ApplyPreset(3);
+                return true;
+            case Key.Number5:
+                requiresRecompute = ApplyPreset(4);
+                return true;
+            case Key.Number6:
+                requiresRecompute = ApplyPreset(5);
+                return true;
+
+            case Key.R:
+                ResetView();
+                requiresRecompute = true;
+                return true;
+
+            default:
+                return false;
+        }
+    }
+}

@@ -32,9 +32,6 @@ public sealed class MandelbrotCompute : IDisposable
     private const int OrbitStateStrideBytes = 48; // Covers both FP32 (32B) and FP64 (48B) std430 OrbitState structs.
     private const int MaxPooledFreeSurfaces = 2;
 
-    // Zoom threshold: below this, float is accurate enough (fast), above we need double
-    public const double FloatPrecisionZoomLimit = 500_000.0;
-
     private readonly record struct ComputeProgramBinding(
         uint Handle,
         int UWidth,
@@ -172,13 +169,63 @@ public sealed class MandelbrotCompute : IDisposable
     public double JuliaConstantY { get; set; } = 0.156;
     public int Width { get; private set; }
     public int Height { get; private set; }
+    internal long MaxPassWorkUnits { get; set; } = DefaultMaxPassWorkUnits;
 
     public string PrecisionStatus => CurrentPrecisionMode switch
     {
         PrecisionMode.ForceFP32 => "FORCED FP32 (Fast)",
         PrecisionMode.ForceFP64 => "FORCED FP64 (Precise)",
-        _ => Zoom < FloatPrecisionZoomLimit ? "AUTO: FP32 (Fast)" : "AUTO: FP64 (Precise)"
+        _ => ShouldUseF32(Width, Height, CenterX, CenterY, Zoom, CurrentPrecisionMode)
+            ? "AUTO: FP32 (Fast)"
+            : "AUTO: FP64 (Precise)"
     };
+
+    internal static bool ShouldUseF32(
+        int width,
+        int height,
+        double centerX,
+        double centerY,
+        double zoom,
+        PrecisionMode precisionMode)
+    {
+        if (precisionMode == PrecisionMode.ForceFP32)
+            return true;
+        if (precisionMode == PrecisionMode.ForceFP64)
+            return false;
+
+        if (!double.IsFinite(zoom) || zoom <= 0.0 || !double.IsFinite(centerX) || !double.IsFinite(centerY))
+            return false;
+
+        int safeWidth = Math.Max(width, 1);
+        int safeHeight = Math.Max(height, 1);
+        double aspectRatio = (double)safeWidth / safeHeight;
+        double rangeY = 2.0 / zoom;
+        double rangeX = rangeY * aspectRatio;
+
+        double xMin = centerX - rangeX;
+        double xMax = centerX + rangeX;
+        double yMin = centerY - rangeY;
+        double yMax = centerY + rangeY;
+
+        double stepX = safeWidth > 1 ? (xMax - xMin) / (safeWidth - 1) : (xMax - xMin);
+        double stepY = safeHeight > 1 ? (yMax - yMin) / (safeHeight - 1) : (yMax - yMin);
+
+        return CanAxisStepUseF32(xMin, xMax, stepX) && CanAxisStepUseF32(yMin, yMax, stepY);
+    }
+
+    private static bool CanAxisStepUseF32(double min, double max, double step)
+    {
+        double maxAbs = Math.Max(Math.Abs(min), Math.Abs(max));
+        if (!double.IsFinite(maxAbs) || maxAbs > 1e30 || !double.IsFinite(step) || step <= 0.0)
+            return false;
+
+        float fMax = (float)maxAbs;
+        if (!float.IsFinite(fMax))
+            return false;
+
+        double ulp = Math.Max(MathF.BitIncrement(fMax) - (double)fMax, float.Epsilon);
+        return step > ulp * 4.0;
+    }
 
     internal int LiveSurfaceCount =>
         (_publishedSurface is { Disposed: false } ? 1 : 0) +
@@ -281,7 +328,7 @@ public sealed class MandelbrotCompute : IDisposable
     /// Computes a TDR-safe dispatch plan, bounding work per pass in both space (tiles) and iterations (passes).
     /// </summary>
     public DispatchPlan PlanDispatch() =>
-        CalculateDispatchPlan(Width, Height, MaxIterations, Zoom, CurrentPrecisionMode);
+        CalculateDispatchPlan(Width, Height, MaxIterations, CenterX, CenterY, Zoom, CurrentPrecisionMode, MaxPassWorkUnits);
 
     internal static DispatchPlan CalculateDispatchPlan(
         int width,
@@ -289,14 +336,20 @@ public sealed class MandelbrotCompute : IDisposable
         int maxIterations,
         double zoom,
         PrecisionMode precisionMode,
+        long maxPassWorkUnits = DefaultMaxPassWorkUnits) =>
+        CalculateDispatchPlan(width, height, maxIterations, 0.0, 0.0, zoom, precisionMode, maxPassWorkUnits);
+
+    internal static DispatchPlan CalculateDispatchPlan(
+        int width,
+        int height,
+        int maxIterations,
+        double centerX,
+        double centerY,
+        double zoom,
+        PrecisionMode precisionMode,
         long maxPassWorkUnits = DefaultMaxPassWorkUnits)
     {
-        bool useF32 = precisionMode switch
-        {
-            PrecisionMode.ForceFP32 => true,
-            PrecisionMode.ForceFP64 => false,
-            _ => zoom < FloatPrecisionZoomLimit
-        };
+        bool useF32 = ShouldUseF32(width, height, centerX, centerY, zoom, precisionMode);
 
         long precisionWeight = useF32 ? 1L : 64L;
         int iterations = Math.Max(maxIterations, 1);
@@ -490,6 +543,9 @@ public sealed class MandelbrotCompute : IDisposable
                 _gl.DispatchCompute(numGroupsX, numGroupsY, 1);
 
                 bool isMultiPass = job.Plan.PassesPerTile > 1;
+                if (isMultiPass)
+                    _gl.MemoryBarrier(MemoryBarrierMask.ShaderStorageBarrierBit | MemoryBarrierMask.BufferUpdateBarrierBit);
+
                 if (job.Plan.TotalPasses > 1)
                 {
                     nint fence = _gl.FenceSync(SyncCondition.SyncGpuCommandsComplete, (SyncBehaviorFlags)0);
