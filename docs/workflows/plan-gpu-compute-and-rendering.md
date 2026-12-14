@@ -2,9 +2,39 @@
 
 ## Current status and next action
 
-Follow-up tasks **F1–F4** from Codex's review of `88240b3` (building on [`9e5f033`](https://github.com/stefanharneback/dot-net-and-gpu-mandelbrot/commit/9e5f033)) are implemented, verified, and committed through [revision `ac87a4e`](https://github.com/stefanharneback/dot-net-and-gpu-mandelbrot/commit/ac87a4e) (with documentation finalized in the follow-up docs commit).
+Performance and image quality tasks **P1–P5** (building on `F1–F4` and baseline [`fe06509`](https://github.com/stefanharneback/dot-net-and-gpu-mandelbrot/commit/fe06509)) are implemented, verified, and committed through [revision `531b16e`](https://github.com/stefanharneback/dot-net-and-gpu-mandelbrot/commit/531b16e) (with documentation finalized in the follow-up docs commit).
 
-### Follow-up summary (F1–F4)
+### Performance & image quality summary (P1–P5)
+
+- **P1 ([`d1bdbe1`](https://github.com/stefanharneback/dot-net-and-gpu-mandelbrot/commit/d1bdbe1)) — Textured 2-triangle 2D plane:** Added `TopDownVertexShader` / `TopDownFragmentShader` in [`Shaders.cs`](../../MandelbrotGpu/Shaders.cs) and a persistent 2-triangle quad mesh in [`HeightFieldRenderer.cs`](../../MandelbrotGpu/HeightFieldRenderer.cs) so filled `2D Top-Down` rendering submits 2 triangles independent of compute resolution (keeping wireframe `F` on the mesh path and preserving 3D camera state on `Space`). Verified by `P1_TopDownPlane_MatchesCoordinatesColorsPickingAndSubmitsTwoTriangles` in [`GpuHardwareTests.cs`](../../MandelbrotGpu.Tests/GpuHardwareTests.cs).
+- **P2 ([`d1bdbe1`](https://github.com/stefanharneback/dot-net-and-gpu-mandelbrot/commit/d1bdbe1)) — Cached `384 × 384` 3D preview mesh & consistent normals:** Added `HeightFieldRenderer.ResolveEffectiveMeshResolution` (`384 × 384` = `293,378` triangles for coarse previews vs. `1536 × 1536` = `4,712,450` triangles on completion) with a 4-mesh LRU cache and mesh-independent tangent distances `(uvR.x - uvL.x) * 2.0` / `(uvU.y - uvD.y) * 2.0` in `TerrainVertexShader` so normal brightness and depth picking stay continuous across mesh switches. Verified by `ResolveEffectiveMeshResolution_Uses384ForPreviewsAndRestoresFullMesh` in [`CoreDomainTests.cs`](../../MandelbrotGpu.Tests/CoreDomainTests.cs) and `P2_PreviewMesh384_PreservesLightingPickingAndBoundedBufferReuse` in [`GpuHardwareTests.cs`](../../MandelbrotGpu.Tests/GpuHardwareTests.cs).
+- **P3 ([`37c3d2e`](https://github.com/stefanharneback/dot-net-and-gpu-mandelbrot/commit/37c3d2e)) — Optional soft height-field ambient occlusion:** Added `ShadingMode.SoftAO` (default for `Quality` and `Screenshot`, cycling `Simplified -> Full -> SoftAO` via `L`) using an 8-direction × 2-ring height-field horizon pass in `TerrainFragmentShader` while keeping 4× MSAA intact. Verified by `P3_SoftTerrainAO_ImprovesReliefPreservesDetailAndMeasuresIndependentCost` in [`GpuHardwareTests.cs`](../../MandelbrotGpu.Tests/GpuHardwareTests.cs).
+- **P4 ([`562bc10`](https://github.com/stefanharneback/dot-net-and-gpu-mandelbrot/commit/562bc10)) — 2× supersampled linear-color PNG export:** Added [`SupersampledCaptureTarget.cs`](../../MandelbrotGpu/SupersampledCaptureTarget.cs) with bounded `Rgba16f` + `DepthComponent24` capture and `DownsampleVertexShader` / `DownsampleFragmentShader` linear-space downsampling on `Shift+F12` (keeping quick `F12` capture unchanged and saving `-ss2x` PNG + companion JSON). Verified by `SupersampledCaptureTarget_CalculateDimensions_DoublesOrdinarySizesAndBoundsHugeTargets` in [`CoreDomainTests.cs`](../../MandelbrotGpu.Tests/CoreDomainTests.cs) and `P4_SupersampledF12Export_LinearDownsamplesAndRestoresInteractiveState` in [`GpuHardwareTests.cs`](../../MandelbrotGpu.Tests/GpuHardwareTests.cs).
+- **P5 ([`531b16e`](https://github.com/stefanharneback/dot-net-and-gpu-mandelbrot/commit/531b16e)) — Bounded single-pass tile batching (triggered by matched telemetry):** Baseline `1280 × 720` profiling showed `maxInFlight = 2` capped GPU utilization at `30.7%` (DF64 uncapped) / `13.2%` (60 Hz) and `30.0%` (FP64 uncapped) / `13.0%` (60 Hz). Updated [`MandelbrotCompute.cs`](../../MandelbrotGpu/MandelbrotCompute.cs) to batch up to 6 independent single-pass tiles per step (max 12 in flight, reduced to max 2 while `_retiredSurfaces` await GPU retirement), leaving single-dispatch jobs (`F3`), multi-pass `OrbitState` continuation (`PassesPerTile > 1`, `4096² @ 50M`), and `StepCompute(0)` unchanged.
+
+### Verification & matched benchmark results on `531b16e`
+
+- **Environment:** NVIDIA GeForce RTX 4060/PCIe/SSE2, OpenGL `4.3.0 NVIDIA 621.47` (Windows, .NET 10), matched benchmark window `1280 × 720`, actual framebuffer `1280 × 720`, `4× MSAA`, `VSync = OFF` (plus 60 Hz paced Quality cadence).
+- **Build & test counts:**
+  - `dotnet build MandelbrotGpu.slnx -c Release --no-restore -m:1` — `0` warnings, `0` errors.
+  - `dotnet test MandelbrotGpu.slnx -c Release --no-build --verbosity normal -m:1` — **55/55 passed** (`0` failed, `0` skipped, `24.43 s`), covering 33 unit tests and 22 OpenGL hardware tests (including `F1–F4`, 4× MSAA picking/capture, and `P1–P4` + `PerfProposal_MatchedBaselineBenchmark`).
+  - `MANDELBROTGPU_SKIP_GPU_TESTS=1` — **33 passed, 22 skipped, 0 failed** (`1.54 s`).
+  - `dotnet publish MandelbrotGpu/MandelbrotGpu.csproj -c Release -o bin --self-contained false --no-restore` — succeeded (`MandelbrotGpu -> bin/`).
+- **Matched BEFORE (`fe06509`) vs. AFTER (`531b16e`) (`1280 × 720`, `4× MSAA`):**
+  - **Overview (`Latency 768 × 768`, Auto `FP32`):**
+    - 2D settled `DrawGpuMs`: `0.168 ms` (`P95 = 0.172 ms`) -> **`0.016 ms`** (`P95 = 0.025 ms`, **`10.5×` faster**).
+    - 3D settled `DrawGpuMs`: `0.127 ms` (`P95 = 0.460 ms`) -> **`0.127 ms`** (`P95 = 0.128 ms`).
+  - **Quality Preset 6 (`2048 × 2048`, `1536 × 1536` full mesh, `Shading=Full` matched draw parity):**
+    - 2D settled `DrawGpuMs`: `1.252 ms` (`P95 = 2.043 ms`, 4.71M tris) -> **`0.019 ms`** (`P95 = 0.020 ms`, `2` tris, **`65.9×` faster**); 2D nav `DrawGpuMs`: `1.444 ms -> 0.019 ms`; 2D nav `FrameP95`: `22.61 ms -> 15.68 ms` (`11.85 ms` in `task-1175`).
+    - 3D preview (`384 × 384`, 293k tris) vs. full (`1536 × 1536`, 4.71M tris): preview `DrawGpuMs = 0.104 ms` (`P95 = 0.105 ms`) vs. full `1.455 ms` (`P95 = 2.833 ms`, **`14.0×` faster** preview draw).
+    - `Auto (DF64)` (`81×1` tiles): `ColdUncapped` `657.7 ms (44 steps) -> 287.4 ms (17 steps)`; `WarmUncapped` `320.5 ms (30.7% util) -> 133.4 ms (68.4% util, 2.40× faster)`; `Warm60HzPaced` `748.5 ms -> 279.8 ms` (**`2.68×` faster**).
+    - `Forced FP64` (`676×1` tiles): `ColdUncapped` `2511.4 ms (341 steps) -> 890.4 ms (116 steps)`; `WarmUncapped` `2387.3 ms (30.0% util) -> 854.1 ms (66.9% util, 2.80× faster)`; `Warm60HzPaced` `5808.0 ms -> 1935.8 ms` (**`3.00×` faster**).
+  - **Independent P3 height-field AO cost (`1280 × 720`, `4× MSAA`):** Overview `Full = 0.265 ms` vs. `SoftAO = 0.338 ms` (`+0.073 ms`); Quality Preset 6 `Full = 1.382 ms` vs. `SoftAO = 1.388 ms` (`+0.005 ms`).
+  - **Independent P4 2× supersampled export (`640 × 360 -> 512 × 384`):** `Shift+F12` capture + PNG write `26.46 ms` (`InitialGpuMem = 11.43 MB`, `FBO` reused cleanly on identical dimensions).
+  - **`4096 × 4096 @ 50M` `FP64` Probe:** `TileSize = 32`, `ItersPerPass = 22888`, `PassesPerTile = 2185`, `Sample3StepsMax = 2.31 ms`.
+- **Remaining verification gaps & next action:** Visual interactive desktop check with both WPF HUD windows (`StatusHUD`, `SettingsHUD`) open (`Shift+F12` supersampled export, `L` shading cycle, `384 -> 1536` preview transition, and camera/picking feel), OpenGL 4.3+ testing on AMD/Intel drivers, and a live `v*` GitHub Actions release tag run remain open for human/multi-GPU confirmation.
+
+### Previous follow-up summary (F1–F4 on `ac87a4e`)
 
 - **F1 ([`a8cc7ad`](https://github.com/stefanharneback/dot-net-and-gpu-mandelbrot/commit/a8cc7ad)) — Active SSBO bindings on every compute path:** Extracted shared `BindComputeResources` across regular and `StepCoarsePreview` dispatches, pre-bound sized small fallback storage for `OrbitStateBuffer` (96 B) and zeroed `ActiveCountBuffer` (4 B) on single-pass/preview dispatches, and preserved full-sized orbit buffers for continuation passes. Verified by `F1_ActiveShaderStorageBlocks_BoundWithSufficientStorage_AcrossAllPrecisionsAndPaths` in [`GpuHardwareTests.cs`](../../MandelbrotGpu.Tests/GpuHardwareTests.cs).
 - **F2 ([`33146cc`](https://github.com/stefanharneback/dot-net-and-gpu-mandelbrot/commit/33146cc)) — Coalesced continuous navigation previews:** Separated hard invalidations (fractal/preset/resolution switches) from continuous navigation/Julia updates so in-flight coarse previews publish at cadence during held movement before refining the latest requested center/zoom cleanly on release. Verified by `F2_ContinuousNavigation_PublishesMultiplePreviewsAndHandlesZoomAndSwitches` in [`GpuHardwareTests.cs`](../../MandelbrotGpu.Tests/GpuHardwareTests.cs).
@@ -26,7 +56,7 @@ Follow-up tasks **F1–F4** from Codex's review of `88240b3` (building on [`9e5f
   - Preset 6 `1024 × 1024` Auto (`DF64`): Cold `FirstFrame = 185.62 ms`, `Completion = 185.56 ms`, `ComputeGPU = 31.00 ms`, `DrawGPU = 0.31 ms`; Warm `FirstFrame = 41.35 ms`, `Completion = 41.27 ms`, `ComputeGPU = 30.02 ms`, `DrawGPU = 0.32 ms`.
   - Preset 6 `1024 × 1024` Warm Precision Comparison: `FP64 = 178.78 ms` vs. `DF64 = 25.02 ms` (**`7.14×` speedup**).
   - `4096 × 4096 @ 50M` `FP64` Probe: `TileSize = 32`, `ItersPerPass = 22888`, `PassesPerTile = 2185`, `Sample3StepsMax = 1.86 ms`.
-- **Remaining verification gaps & next action:** Interactive visual check of live WPF `StatusHUD` / `SettingsHUD` windows during continuous navigation and `"Pending..."` -> `DrawGpuMs` transitions after F1–F4, testing on non-NVIDIA OpenGL 4.3+ drivers (AMD/Intel), and executing a live `v*` GitHub Actions release tag build remain open for human/multi-GPU verification.
+- **Remaining verification gaps & next action:** Replaced by the P1–P5 verification and next action above.
 
 ## Original handoff status
 
@@ -179,3 +209,51 @@ Restore the stored target for the active view. Keep the 2D pan and the saved 3D 
 ### Verification for the follow-up
 
 Run the [repository verification commands](#verification-and-return-handoff), including the hardware suite and the 4× MSAA depth-picking and PNG test from `9e5f033`. Exercise continuous input, preview replacement and both HUD windows in the interactive app if available. Record the tested commit, test counts, GPU and driver, Quality timings with Auto and forced FP64, and any remaining gaps. Update the current status at the top of this file with the outcome for F1–F4.
+
+## Performance and image quality proposal
+
+Improve navigation and 3D image quality on the RTX 4060 within the existing OpenGL renderer. Keep final fractal sampling and precision, bounded GPU submissions, non-blocking fence polling, cancellation, and matching texture and normalization bounds as established in F1–F4. Use the existing Latency, Balanced, Quality and Screenshot profiles to control the cost of rendering.
+
+### Baseline and comparison
+
+Start from the F1–F4 baseline. The handoff records 48 passing tests on `ac87a4e`, including 17 OpenGL hardware tests on an RTX 4060 with driver 621.47. For this round, capture a matched before-and-after baseline at the same actual framebuffer size, profile, precision, VSync setting and input sequence. The historical hidden-window and simulated 60-update runs use different pacing. [F1–F4 verification](#follow-up-verification-on-ac87a4e)
+
+Use the existing timer queries and application tests. Measure GPU draw time and the 95th-percentile frame interval while navigating in 2D and 3D. For the default overview and Quality preset 6, record time to preview and confirmed full completion, with cold shader setup and warm runs reported separately. Use Auto for the normal case and repeat the deep preset with forced FP64 for the heavier case. A representative framebuffer size matters for draw timing. [GPU tests](../../MandelbrotGpu.Tests/GpuHardwareTests.cs) · [HUD metrics](../../MandelbrotGpu/PerformanceMetrics.cs)
+
+### P1. Draw the 2D fractal as a textured plane
+
+Top-down mode currently draws the 3D mesh with zero height. Replace that filled draw with a plane made of two triangles, using the existing orthographic camera. Sample the published height texture and apply the existing normalization and palette per fragment. Reuse the published frame's texture, bounds and coordinates. Preserve the existing wireframe behavior, using the mesh path for that mode if appropriate. [Application rendering](../../MandelbrotGpu/MandelbrotApp.cs) · [Terrain shaders](../../MandelbrotGpu/Shaders.cs)
+
+**Acceptance.** Compare sample colors and coordinates in preview and full views. Exercise pan, zoom, click-to-center, resize, 2D bookmarks, mode switching and F12 through the app. Confirm that filled top-down rendering submits two triangles independent of compute resolution, reduces GPU draw time in Quality, and preserves the 3D view when switching back.
+
+### P2. Draw 3D previews with a smaller cached mesh
+
+Choose the render mesh from the displayed frame as well as the profile. Start with a cached 384 × 384 mesh for coarse previews. That submits about 293,000 triangles, compared with about 4.7 million for the 1536 × 1536 mesh used by the deep Quality tier. Restore the selected full mesh for the completed frame. Consider reducing the mesh during camera movement only after measuring the preview change. [Resolution tiers](../../MandelbrotGpu/MandelbrotApp.cs) · [Mesh cache](../../MandelbrotGpu/HeightFieldRenderer.cs)
+
+**Acceptance.** During held pan and zoom, measure draw time and verify that previews continue to publish. After release, confirm that the latest requested view uses the full mesh and matches the established compute result. Check depth picking and lighting across mesh changes. Keep the normal's sampling distance consistent with its height samples so a mesh change does not cause a lighting jump. Verify that repeated preview switches and resizes reuse buffers and keep resource use bounded.
+
+### P3. Add optional soft shading to the 3D terrain
+
+Try a small, bounded height-field ambient occlusion pass to give valleys and ridges more depth. Use the published frame's height and normalization data. Expose the effect in Quality and Screenshot with the existing lighting available as a fallback. Keep the current 4× multisampling setup and measure the shading cost independently. [Terrain lighting](../../MandelbrotGpu/Shaders.cs) · [Performance profiles](../../MandelbrotGpu/PerformanceProfile.cs)
+
+**Acceptance.** Capture the same camera and palette with the effect on and off at the overview and a deep preset. Check that the added shading improves relief without flattening fine color detail. Exercise camera orbit and switching rapidly between frames. Record the extra GPU draw or compute time, and verify that the effect stays associated with the matching height texture.
+
+### P4. Offer a supersampled F12 export
+
+Add a higher-quality export option that renders the completed view into a separate framebuffer at a larger resolution and downsamples in linear color before encoding the PNG. Start with twice the width and height at ordinary window sizes, subject to a bounded allocation. Keep the existing quick capture available. Use the same view metadata, aspect ratio and camera as the rendered image, and release or reuse the export resources safely. [Framebuffer capture](../../MandelbrotGpu/MandelbrotApp.cs) · [PNG exporter](../../MandelbrotGpu/ScreenshotExporter.cs)
+
+**Acceptance.** Compare standard and supersampled PNGs of the same view and output size. Check orientation, aspect, fine edges and matching JSON. Exercise export after pending compute, resize and repeated captures. Confirm that the viewport and depth picking work on the next interactive frame and record the time and memory cost of export.
+
+### P5. Tune dispatch pacing if measured GPU idle time limits completion
+
+Use this task if the matched benchmark shows that queued tiles drain early and the next update leaves the GPU idle. Try modest batching of independent tile dispatches within a measured time budget. Keep the per-pass work cap, a hard limit on outstanding work across restarts and the existing dependencies between continuation passes that share orbit state. [Compute scheduler](../../MandelbrotGpu/MandelbrotCompute.cs)
+
+**Acceptance.** Show an improvement in confirmed completion latency while preserving the previous tail frame time, preview cadence and cancellation behavior. Compare split and unsplit output and exercise sustained pan, zoom, resize and shutdown. Treat the 4096² at 50 million iterations case as a bounded-work and cancellation check.
+
+### NVIDIA display options and later experiments
+
+G-SYNC is an optional user-side check for a compatible monitor in windowed mode. NVIDIA Image Scaling can be evaluated for sharpening, with driver upscaling primarily applicable to fullscreen presentation. Keep these out of the matched render benchmarks unless evaluating them specifically. DLSS and RT-core rendering belong to a separate integration proposal. DLSS needs a supported graphics integration and motion vectors. [G-SYNC setup](https://www.nvidia.com/content/Control-Panel-Help/vLatest/en-us/mergedProjects/Display/To_use_variable_refresh_rates.htm) · [NVIDIA Image Scaling](https://nvidia.custhelp.com/app/answers/detail/a_id/5280) · [DLSS integration](https://github.com/NVIDIA-RTX/Streamline/blob/main/docs/ProgrammingGuideDLSS.md) · [NVIDIA ray tracing APIs](https://developer.nvidia.com/blog/?p=15903)
+
+### Verification and return handoff
+
+Run the [repository checks](#verification-and-return-handoff), including the F1–F4 and 4× MSAA regressions. Use the interactive app with HUD enabled to check camera movement, picking, preview replacement and export. Record the tested revision, GPU and driver, framebuffer size, settings, test counts, before-and-after measurements and remaining gaps. Add the P1–P5 outcomes to the current status at the top of this file.
