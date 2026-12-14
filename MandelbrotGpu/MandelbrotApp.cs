@@ -1476,9 +1476,12 @@ public sealed class MandelbrotApp : IDisposable
 
     private void CycleShadingMode()
     {
-        ShadingMode nextMode = _performanceSettings.ShadingMode == ShadingMode.Full
-            ? ShadingMode.Simplified
-            : ShadingMode.Full;
+        ShadingMode nextMode = _performanceSettings.ShadingMode switch
+        {
+            ShadingMode.Simplified => ShadingMode.Full,
+            ShadingMode.Full => ShadingMode.SoftAO,
+            _ => ShadingMode.Simplified
+        };
 
         _performanceSettings = _performanceSettings with { ShadingMode = nextMode };
         Console.WriteLine($"Shading: {nextMode}");

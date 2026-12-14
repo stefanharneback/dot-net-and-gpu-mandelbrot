@@ -428,6 +428,11 @@ public sealed class CoreDomainTests
             Assert.IsTrue(settings.ComputeResolution > 0);
             Assert.IsTrue(settings.RenderMeshResolution > 0);
         }
+
+        Assert.AreEqual(ShadingMode.Simplified, PerformanceSettings.Create(PerformanceProfile.Latency).ShadingMode);
+        Assert.AreEqual(ShadingMode.Full, PerformanceSettings.Create(PerformanceProfile.Balanced).ShadingMode);
+        Assert.AreEqual(ShadingMode.SoftAO, PerformanceSettings.Create(PerformanceProfile.Quality).ShadingMode);
+        Assert.AreEqual(ShadingMode.SoftAO, PerformanceSettings.Create(PerformanceProfile.Screenshot).ShadingMode);
     }
 
     [TestMethod]

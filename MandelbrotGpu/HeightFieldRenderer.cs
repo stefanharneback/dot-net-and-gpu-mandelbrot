@@ -28,6 +28,7 @@ public sealed unsafe class HeightFieldRenderer : IDisposable
     private readonly int _texelSizeLocation;
     private readonly int _paletteCyclesLocation;
     private readonly int _shadingModeLocation;
+    private readonly int _linearOutputLocation;
 
     private readonly int _tdModelLocation;
     private readonly int _tdViewLocation;
@@ -59,6 +60,7 @@ public sealed unsafe class HeightFieldRenderer : IDisposable
         _texelSizeLocation = _gl.GetUniformLocation(_shaderProgram, "uTexelSize");
         _paletteCyclesLocation = _gl.GetUniformLocation(_shaderProgram, "uPaletteCycles");
         _shadingModeLocation = _gl.GetUniformLocation(_shaderProgram, "uShadingMode");
+        _linearOutputLocation = _gl.GetUniformLocation(_shaderProgram, "uLinearOutput");
 
         _paletteTexture = _gl.GenTexture();
         ConfigurePaletteTexture();
@@ -307,7 +309,9 @@ public sealed unsafe class HeightFieldRenderer : IDisposable
         if (_paletteCyclesLocation >= 0)
             _gl.Uniform1(_paletteCyclesLocation, paletteCycles);
         if (_shadingModeLocation >= 0)
-            _gl.Uniform1(_shadingModeLocation, shadingMode == ShadingMode.Full ? 1 : 0);
+            _gl.Uniform1(_shadingModeLocation, (int)shadingMode);
+        if (_linearOutputLocation >= 0)
+            _gl.Uniform1(_linearOutputLocation, linearOutput ? 1 : 0);
 
         if (wireframeMode)
             _gl.PolygonMode(TriangleFace.FrontAndBack, PolygonMode.Line);

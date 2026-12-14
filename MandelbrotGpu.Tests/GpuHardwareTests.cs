@@ -2201,6 +2201,150 @@ public sealed class GpuHardwareTests
         }, samples: 4, width: 640, height: 480);
     }
 
+    [TestMethod]
+    public unsafe void P3_SoftTerrainAO_ImprovesReliefPreservesDetailAndMeasuresIndependentCost()
+    {
+        GpuTestRunner.Run((gl, window, _) =>
+        {
+            using var app = new MandelbrotApp();
+            app.InitializeHeadless(gl, window);
+            if (app.CurrentPerformanceSettings.VSyncEnabled)
+                app.DispatchTestCommand(SilkKey.V);
+
+            int fbW = window.FramebufferSize.X > 0 ? window.FramebufferSize.X : window.Size.X;
+            int fbH = window.FramebufferSize.Y > 0 ? window.FramebufferSize.Y : window.Size.Y;
+
+            static void WaitSettled(MandelbrotApp appInstance, IWindow hostWindow)
+            {
+                for (int i = 0; i < 800; i++)
+                {
+                    appInstance.StepHeadlessFrame(1.0 / 60.0);
+                    hostWindow.SwapBuffers();
+                    if (!appInstance.GetHudSnapshot().IsComputing && appInstance.CurrentDisplayedFrame is { IsComplete: true })
+                        return;
+                    Thread.Sleep(2);
+                }
+                Assert.Fail("Timed out waiting for P3 test compute settlement.");
+            }
+
+            static (double MedianDrawMs, byte[] BgraPixels) MeasureDrawAndCapture(
+                MandelbrotApp appInstance,
+                GL glContext,
+                int w,
+                int h,
+                ShadingMode targetMode)
+            {
+                while (appInstance.CurrentPerformanceSettings.ShadingMode != targetMode)
+                    appInstance.DispatchTestCommand(SilkKey.L);
+
+                for (int i = 0; i < 6; i++)
+                {
+                    appInstance.RenderHeadlessOnly(1.0 / 60.0);
+                    glContext.Finish();
+                    appInstance.PollHeadlessTimersOnly();
+                }
+
+                var times = new List<double>(20);
+                for (int i = 0; i < 20; i++)
+                {
+                    appInstance.RenderHeadlessOnly(1.0 / 60.0);
+                    glContext.Finish();
+                    appInstance.PollHeadlessTimersOnly();
+                    PerformanceMetrics m = appInstance.LatestPerformanceMetrics;
+                    if (!m.DrawGpuMsPending && m.DrawGpuMs > 0.0)
+                        times.Add(m.DrawGpuMs);
+                }
+
+                double[] sorted = times.ToArray();
+                Array.Sort(sorted);
+                double median = sorted.Length > 0 ? sorted[sorted.Length / 2] : 0.0;
+
+                byte[] pixels = new byte[w * h * 4];
+                glContext.PixelStore(PixelStoreParameter.PackAlignment, 1);
+                glContext.ReadBuffer(ReadBufferMode.Back);
+                fixed (byte* p = pixels)
+                {
+                    glContext.ReadPixels(0, 0, (uint)w, (uint)h, Silk.NET.OpenGL.PixelFormat.Bgra, PixelType.UnsignedByte, p);
+                }
+
+                return (median, pixels);
+            }
+
+            static void AssertAoImprovesReliefWithoutCrushingDetail(string label, byte[] fullPixels, byte[] softAoPixels)
+            {
+                int terrainCount = 0;
+                int darkerInValleysCount = 0;
+                double sumFullLuma = 0.0;
+                double sumAoLuma = 0.0;
+                double maxFullLuma = 0.0;
+                double maxAoLuma = 0.0;
+
+                for (int i = 0; i < fullPixels.Length; i += 4)
+                {
+                    double lf = (0.114 * fullPixels[i] + 0.587 * fullPixels[i + 1] + 0.299 * fullPixels[i + 2]) / 255.0;
+                    double la = (0.114 * softAoPixels[i] + 0.587 * softAoPixels[i + 1] + 0.299 * softAoPixels[i + 2]) / 255.0;
+                    if (lf <= 0.06 && la <= 0.06)
+                        continue;
+
+                    terrainCount++;
+                    sumFullLuma += lf;
+                    sumAoLuma += la;
+                    if (lf > maxFullLuma) maxFullLuma = lf;
+                    if (la > maxAoLuma) maxAoLuma = la;
+                    if (lf - la > 0.008)
+                        darkerInValleysCount++;
+                }
+
+                Assert.IsTrue(terrainCount > 5000, $"{label}: expected sufficient terrain coverage, got {terrainCount}.");
+                double darkenedRatio = (double)darkerInValleysCount / terrainCount;
+                double meanFull = sumFullLuma / terrainCount;
+                double meanAo = sumAoLuma / terrainCount;
+
+                Assert.IsTrue(darkenedRatio > 0.05, $"{label}: expected SoftAO valley darkening (>5% terrain pixels), got {darkenedRatio:P1}.");
+                Assert.IsTrue(meanAo >= meanFull * 0.65 && maxAoLuma >= maxFullLuma * 0.85,
+                    $"{label}: SoftAO compressed detail too aggressively (mean Full={meanFull:F3} AO={meanAo:F3}, max Full={maxFullLuma:F3} AO={maxAoLuma:F3}).");
+            }
+
+            // 1. Overview (Balanced -> Full vs SoftAO)
+            app.DispatchTestCommand(SilkKey.N); // Latency -> Balanced
+            WaitSettled(app, window);
+            app.ActiveCamera.Orbit(18f, -8f);
+            (double ovFullMs, byte[] ovFullPx) = MeasureDrawAndCapture(app, gl, fbW, fbH, ShadingMode.Full);
+            (double ovAoMs, byte[] ovAoPx) = MeasureDrawAndCapture(app, gl, fbW, fbH, ShadingMode.SoftAO);
+            AssertAoImprovesReliefWithoutCrushingDetail("Overview", ovFullPx, ovAoPx);
+
+            // 2. Quality Preset 6 (default SoftAO, compare Full vs SoftAO)
+            app.DispatchTestCommand(SilkKey.N); // Balanced -> Quality
+            if (app.CurrentPerformanceSettings.VSyncEnabled)
+                app.DispatchTestCommand(SilkKey.V);
+            Assert.AreEqual(ShadingMode.SoftAO, app.CurrentPerformanceSettings.ShadingMode);
+            app.DispatchTestCommand(SilkKey.Number6);
+            WaitSettled(app, window);
+
+            (double p6FullMs, byte[] p6FullPx) = MeasureDrawAndCapture(app, gl, fbW, fbH, ShadingMode.Full);
+            (double p6AoMs, byte[] p6AoPx) = MeasureDrawAndCapture(app, gl, fbW, fbH, ShadingMode.SoftAO);
+            AssertAoImprovesReliefWithoutCrushingDetail("QualityPreset6", p6FullPx, p6AoPx);
+
+            Console.WriteLine(
+                $"[P3 AO Benchmark] ActualFB={fbW}x{fbH} 4xMSAA | Overview: Full={ovFullMs:F3} ms SoftAO={ovAoMs:F3} ms (delta={ovAoMs - ovFullMs:+0.000;-0.000;0.000} ms) | " +
+                $"QualityPreset6: Full={p6FullMs:F3} ms SoftAO={p6AoMs:F3} ms (delta={p6AoMs - p6FullMs:+0.000;-0.000;0.000} ms)");
+
+            // 3. Rapid camera orbit + rapid switching between fractals/frames under SoftAO
+            for (int step = 0; step < 30; step++)
+            {
+                app.ActiveCamera.Orbit(6f, step % 2 == 0 ? 1.5f : -1.5f);
+                if (step == 5) app.DispatchTestCommand(SilkKey.T); // Julia
+                if (step == 15) app.DispatchTestCommand(SilkKey.T); // Burning Ship
+                if (step == 22) app.DispatchTestCommand(SilkKey.T); // Tricorn
+                app.StepHeadlessFrame(1.0 / 60.0);
+                window.SwapBuffers();
+            }
+            WaitSettled(app, window);
+            Assert.AreEqual(FractalKind.Tricorn, app.CurrentDisplayedFrame!.FractalType);
+            Assert.AreEqual(GLEnum.NoError, gl.GetError());
+        }, samples: 4, width: 1280, height: 720);
+    }
+
     private static void AssertMatchesCpuReference(
         string label,
         CpuFractalResult cpu,

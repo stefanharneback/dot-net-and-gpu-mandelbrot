@@ -72,6 +72,9 @@ public sealed class ShaderInvariantTests
 
         string fragment = Shaders.TerrainFragmentShader;
         Assert.IsTrue(fragment.Contains("vValue <= 0.0", StringComparison.Ordinal));
+        Assert.IsTrue(fragment.Contains("computeHeightFieldAO(", StringComparison.Ordinal));
+        Assert.IsTrue(fragment.Contains("uShadingMode >= 2", StringComparison.Ordinal));
+        Assert.IsTrue(fragment.Contains("uLinearOutput", StringComparison.Ordinal));
 
         string topDownVs = Shaders.TopDownVertexShader;
         string topDownFs = Shaders.TopDownFragmentShader;

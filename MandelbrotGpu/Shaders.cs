@@ -94,13 +94,71 @@ layout(std430, binding = 1) readonly buffer MinMaxBuffer {
     uint bMaxVal;
 };
 
+uniform sampler2D uHeightField;
 uniform sampler2D uPalette;
+uniform vec2 uTexelSize;
+uniform float uHeightScale;
 uniform vec3 uLightDir;
 uniform vec3 uViewPos;
 uniform float uPaletteCycles;
 uniform int uShadingMode;
+uniform int uLinearOutput;
 
 out vec4 FragColor;
+
+float sampleFragRawHeight(vec2 uv)
+{
+    vec2 halfTexel = uTexelSize * 0.5;
+    vec2 clampedUv = clamp(uv, halfTexel, vec2(1.0) - halfTexel);
+    return texture(uHeightField, clampedUv).r;
+}
+
+float normalizeFragHeight(float rawValue)
+{
+    if (rawValue <= 0.0 || bMinVal == 0xFFFFFFFFu || bMaxVal == 0u)
+        return 0.0;
+
+    float minVal = uintBitsToFloat(bMinVal);
+    float maxVal = uintBitsToFloat(bMaxVal);
+    float range = max(0.000001, maxVal - minVal);
+    return clamp((rawValue - minVal) / range, 0.0, 1.0);
+}
+
+float computeHeightFieldAO(vec2 uv, float centerHeight)
+{
+    vec2 r1 = max(uTexelSize * 1.5, vec2(0.004));
+    vec2 r2 = max(uTexelSize * 3.5, vec2(0.012));
+    const vec2 dirs[8] = vec2[8](
+        vec2(1.0, 0.0),
+        vec2(0.70710678, 0.70710678),
+        vec2(0.0, 1.0),
+        vec2(-0.70710678, 0.70710678),
+        vec2(-1.0, 0.0),
+        vec2(-0.70710678, -0.70710678),
+        vec2(0.0, -1.0),
+        vec2(0.70710678, -0.70710678)
+    );
+
+    float occSum = 0.0;
+    for (int i = 0; i < 8; i++)
+    {
+        vec2 off1 = dirs[i] * r1;
+        vec2 off2 = dirs[i] * r2;
+        float h1 = normalizeFragHeight(sampleFragRawHeight(uv + off1)) * uHeightScale;
+        float h2 = normalizeFragHeight(sampleFragRawHeight(uv + off2)) * uHeightScale;
+        float dh1 = max(h1 - centerHeight, 0.0);
+        float dh2 = max(h2 - centerHeight, 0.0);
+        float dWorld1 = max(length(off1 * 2.0), 0.0001);
+        float dWorld2 = max(length(off2 * 2.0), 0.0001);
+
+        float s1 = clamp(dh1 / sqrt(dh1 * dh1 + dWorld1 * dWorld1 + 1e-6), 0.0, 1.0);
+        float s2 = clamp(dh2 / sqrt(dh2 * dh2 + dWorld2 * dWorld2 + 1e-6), 0.0, 1.0) * 0.75;
+        occSum += max(s1, s2);
+    }
+
+    float occlusion = occSum * 0.125;
+    return clamp(1.0 - occlusion * 0.58, 0.42, 1.0);
+}
 
 vec3 samplePalette(float value)
 {
@@ -139,17 +197,21 @@ void main()
     vec3 lightDir = normalize(uLightDir);
     vec3 viewDir = normalize(uViewPos - vFragPos);
 
-    vec3 ambient = 0.18 * baseColor;
+    float ao = 1.0;
+    if (uShadingMode >= 2 && uHeightScale > 0.0001)
+        ao = computeHeightFieldAO(vUv, vHeight);
+
+    vec3 ambient = 0.18 * ao * baseColor;
     float diff = max(dot(norm, lightDir), 0.0);
-    vec3 diffuse = diff * baseColor * 0.85;
+    vec3 diffuse = diff * baseColor * 0.85 * mix(1.0, ao, 0.50);
 
     vec3 result = ambient + diffuse;
 
-    if (uShadingMode == 1)
+    if (uShadingMode >= 1)
     {
         vec3 halfDir = normalize(lightDir + viewDir);
         float spec = pow(max(dot(norm, halfDir), 0.0), 64.0);
-        vec3 specular = 0.4 * spec * vec3(1.0, 0.95, 0.9);
+        vec3 specular = 0.4 * spec * vec3(1.0, 0.95, 0.9) * ao;
 
         float rim = 1.0 - max(dot(viewDir, norm), 0.0);
         rim = pow(rim, 3.0) * 0.15;
@@ -163,7 +225,8 @@ void main()
     }
 
     result = result / (result + vec3(1.0));
-    result = pow(result, vec3(1.0 / 2.2));
+    if (uLinearOutput == 0)
+        result = pow(result, vec3(1.0 / 2.2));
 
     FragColor = vec4(result, 1.0);
 }
