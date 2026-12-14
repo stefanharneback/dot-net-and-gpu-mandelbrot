@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using SilkKey = Silk.NET.Input.Key;
 using WpfKey = System.Windows.Input.Key;
@@ -232,5 +233,43 @@ public sealed class ComputeAndIterationTests
             Send(WpfKey.K, SilkKey.K);
             Assert.IsFalse(ctrl.AutoIterationsEnabled);
         }
+    }
+
+    [TestMethod]
+    public void AsyncMetricsTracker_IgnoresDelayedAndCancelledJobQueriesAndTracksLatencies()
+    {
+        var tracker = new AsyncMetricsTracker();
+        long freq = Stopwatch.Frequency;
+
+        // Start job 1, record partial GPU timing, then cancel with job 2 before job 1 publishes
+        tracker.RecordPendingInput(1000);
+        tracker.OnJobStarted(1, 1000);
+        tracker.ApplyGpuTiming(new CompletedGpuTiming(1, GpuTimingCategory.Compute, 42.0));
+
+        tracker.RecordPendingInput(2000);
+        tracker.OnJobStarted(2, 2000);
+        tracker.OnJobPublished(2, cpuSubmitMs: 1.5, cpuWaitMs: 0.2, gridBuildMs: 0.0, allocatedBytes: 128, nowTimestamp: 2000 + freq / 100);
+        Assert.AreEqual(2UL, tracker.Latest.ComputeJobId);
+        Assert.AreEqual(0.0, tracker.Latest.ComputeGpuMs, 1e-9);
+        Assert.IsTrue(tracker.Latest.CompletionLatencyMs >= 9.0);
+
+        // Delayed query from cancelled job 1 arrives -> MUST be ignored!
+        Assert.IsFalse(tracker.ApplyGpuTiming(new CompletedGpuTiming(1, GpuTimingCategory.Compute, 99.0)));
+        Assert.AreEqual(0.0, tracker.Latest.ComputeGpuMs, 1e-9);
+
+        // First rendered frame for job 2 records FirstFrameLatencyMs once
+        tracker.OnFrameRendered(2, drawCpuSubmitMs: 0.4, nowTimestamp: 2000 + freq / 50);
+        double firstFrameMs = tracker.Latest.FirstFrameLatencyMs;
+        Assert.IsTrue(firstFrameMs >= 19.0);
+
+        // Second render does not overwrite FirstFrameLatencyMs
+        tracker.OnFrameRendered(2, drawCpuSubmitMs: 0.3, nowTimestamp: 2000 + freq / 10);
+        Assert.AreEqual(firstFrameMs, tracker.Latest.FirstFrameLatencyMs, 1e-6);
+
+        // Delayed GPU timing for published job 2 arrives and updates ComputeGpuMs; draw query updates DrawGpuMs
+        Assert.IsTrue(tracker.ApplyGpuTiming(new CompletedGpuTiming(2, GpuTimingCategory.Compute, 6.25)));
+        Assert.IsTrue(tracker.ApplyGpuTiming(new CompletedGpuTiming(2, GpuTimingCategory.Draw, 1.75)));
+        Assert.AreEqual(6.25, tracker.Latest.ComputeGpuMs, 1e-6);
+        Assert.AreEqual(1.75, tracker.Latest.DrawGpuMs, 1e-6);
     }
 }

@@ -234,6 +234,7 @@ public sealed class MandelbrotCompute : IDisposable
         _freeSurfaces.Count;
 
     private readonly GL _gl;
+    private readonly GpuTimerQueryPool? _timerQueries;
     private readonly Dictionary<(FractalKind Kind, bool UseF32), ComputeProgramBinding> _programs = new();
     private readonly List<RetiredSurface> _retiredSurfaces = new();
     private readonly Stack<HeightFieldSurface> _freeSurfaces = new();
@@ -247,8 +248,14 @@ public sealed class MandelbrotCompute : IDisposable
     private bool _disposed;
 
     public MandelbrotCompute(GL gl, int width, int height)
+        : this(gl, width, height, null)
+    {
+    }
+
+    internal MandelbrotCompute(GL gl, int width, int height, GpuTimerQueryPool? timerQueries)
     {
         _gl = gl;
+        _timerQueries = timerQueries;
         Width = width;
         Height = height;
 
@@ -406,7 +413,7 @@ public sealed class MandelbrotCompute : IDisposable
     /// Starts (or restarts) a compute job on an isolated work surface.
     /// Any in-progress job is retired immediately without affecting the currently published display surface.
     /// </summary>
-    public void BeginCompute()
+    public ulong BeginCompute()
     {
         RetireActiveJob();
         ReclaimRetiredSurfaces();
@@ -453,6 +460,7 @@ public sealed class MandelbrotCompute : IDisposable
         HasPendingCompute = true;
         IsComputing = true;
         ComputeProgress = 0f;
+        return jobId;
     }
 
     /// <summary>
@@ -540,7 +548,10 @@ public sealed class MandelbrotCompute : IDisposable
                 uint numGroupsX = (uint)((tileW + WorkgroupSize - 1) / WorkgroupSize);
                 uint numGroupsY = (uint)((tileH + WorkgroupSize - 1) / WorkgroupSize);
 
+                bool queryStarted = _timerQueries?.Begin(job.JobId, GpuTimingCategory.Compute) ?? false;
                 _gl.DispatchCompute(numGroupsX, numGroupsY, 1);
+                if (queryStarted)
+                    _timerQueries!.End();
 
                 bool isMultiPass = job.Plan.PassesPerTile > 1;
                 if (isMultiPass)

@@ -61,7 +61,9 @@ public sealed class MandelbrotApp : IDisposable
 
     private PerformanceSettings _performanceSettings;
     private int _resolutionTierIndex;
-    private PerformanceMetrics _latestMetrics = PerformanceMetrics.Empty;
+    private readonly AsyncMetricsTracker _metricsTracker = new();
+    private readonly List<CompletedGpuTiming> _completedGpuTimings = new();
+    private GpuTimerQueryPool? _timerQueries;
     private HeightFieldFrame? _currentFrame;
 
     private float[] _palette = null!;
@@ -100,7 +102,6 @@ public sealed class MandelbrotApp : IDisposable
     private bool _checkedInitialGlHealth;
     private HudSnapshot _hudSnapshot;
     private long _lastActivityTimestamp = Stopwatch.GetTimestamp();
-    private long _recomputeJobStartTimestamp;
     private bool _activeRecomputeHeavy;
 
     public MandelbrotApp()
@@ -113,7 +114,7 @@ public sealed class MandelbrotApp : IDisposable
 
     public PerformanceSettings CurrentPerformanceSettings => _performanceSettings;
 
-    public PerformanceMetrics LatestPerformanceMetrics => _latestMetrics;
+    public PerformanceMetrics LatestPerformanceMetrics => _metricsTracker.Latest;
 
     public bool AdaptiveResolutionEnabled => _performanceSettings.AdaptiveResolutionEnabled;
 
@@ -178,7 +179,7 @@ public sealed class MandelbrotApp : IDisposable
             AdaptiveResolutionEnabled,
             _wireframeMode,
             GridVisible,
-            _latestMetrics,
+            _metricsTracker.Latest,
             _compute?.HasPendingCompute ?? false,
             _compute?.ComputeProgress ?? 1f);
     }
@@ -274,7 +275,8 @@ public sealed class MandelbrotApp : IDisposable
         _gl.BlendFunc(BlendingFactor.SrcAlpha, BlendingFactor.OneMinusSrcAlpha);
         _gl.ClearColor(0.02f, 0.02f, 0.05f, 1.0f);
 
-        _compute = new MandelbrotCompute(_gl, _performanceSettings.ComputeResolution, _performanceSettings.ComputeResolution);
+        _timerQueries = new GpuTimerQueryPool(_gl);
+        _compute = new MandelbrotCompute(_gl, _performanceSettings.ComputeResolution, _performanceSettings.ComputeResolution, _timerQueries);
         ApplyFractalDefinition(0, logToConsole: false);
         _palette = ColorPalette.GeneratePalette(_currentPalette);
         _paletteCycles = ColorPalette.GetPaletteCycles(_currentPalette);
@@ -386,7 +388,10 @@ public sealed class MandelbrotApp : IDisposable
         {
             SyncComputeFromController();
             if (requiresRecompute)
+            {
+                _metricsTracker.RecordPendingInput(Stopwatch.GetTimestamp());
                 _needsRecompute = true;
+            }
 
             switch (command.Key)
             {
@@ -505,6 +510,16 @@ public sealed class MandelbrotApp : IDisposable
         bool hadCommands = DrainPendingCommands();
         bool stateChanged = hadCommands;
 
+        if (_timerQueries != null)
+        {
+            _timerQueries.PollCompleted(_completedGpuTimings);
+            foreach (CompletedGpuTiming timing in _completedGpuTimings)
+            {
+                if (_metricsTracker.ApplyGpuTiming(timing))
+                    stateChanged = true;
+            }
+        }
+
         _frameCount++;
         _fpsTimer += deltaTime;
         if (_fpsTimer >= 1.0)
@@ -548,9 +563,10 @@ public sealed class MandelbrotApp : IDisposable
             ? $" | Computing {_compute.ComputeProgress * 100f:F0}%"
             : string.Empty;
 
+        PerformanceMetrics metrics = _metricsTracker.Latest;
         _window.Title =
             $"{CurrentFractalName} 3D | {_fps:F0} FPS | {_performanceSettings.Profile} | Compute {_compute.Width} | Render {RenderMeshResolution} | " +
-            $"{(_currentFrame?.PrecisionMode ?? _compute.PrecisionStatus)} | Latency {_latestMetrics.InteractionLatencyMs:F1} ms{computeStatus}";
+            $"{(_currentFrame?.PrecisionMode ?? _compute.PrecisionStatus)} | First {metrics.FirstFrameLatencyMs:F1} ms | Done {metrics.CompletionLatencyMs:F1} ms | GPU {metrics.ComputeGpuMs:F2} ms{computeStatus}";
     }
 
     private void OnRender(double deltaTime)
@@ -564,6 +580,7 @@ public sealed class MandelbrotApp : IDisposable
             return;
 
         long drawStart = Stopwatch.GetTimestamp();
+        bool drawQueryStarted = _timerQueries?.Begin(_currentFrame.JobId, GpuTimingCategory.Draw) ?? false;
 
         float aspect = (float)_window.Size.X / _window.Size.Y;
         Matrix4x4 view = _camera.GetViewMatrix();
@@ -592,10 +609,11 @@ public sealed class MandelbrotApp : IDisposable
             _gl.DrawArrays(PrimitiveType.Lines, 0, (uint)_gridVertexCount);
         }
 
-        _latestMetrics = _latestMetrics with
-        {
-            DrawMs = Stopwatch.GetElapsedTime(drawStart).TotalMilliseconds
-        };
+        if (drawQueryStarted)
+            _timerQueries!.End();
+
+        double drawCpuSubmitMs = Stopwatch.GetElapsedTime(drawStart).TotalMilliseconds;
+        _metricsTracker.OnFrameRendered(_currentFrame.JobId, drawCpuSubmitMs, Stopwatch.GetTimestamp());
 
         if (!_performanceSettings.VSyncEnabled &&
             !_needsRecompute &&
@@ -609,7 +627,7 @@ public sealed class MandelbrotApp : IDisposable
     private void BeginRecomputeFractal(bool synchronous = false)
     {
         MarkInteractionActivity();
-        _recomputeJobStartTimestamp = Stopwatch.GetTimestamp();
+        long now = Stopwatch.GetTimestamp();
 
         DispatchPlan plan = _compute.PlanDispatch();
         _activeRecomputeHeavy = plan.TotalPasses > 1 || !plan.UseF32;
@@ -619,7 +637,8 @@ public sealed class MandelbrotApp : IDisposable
             _wroteDispatchBreadcrumb = true;
         }
 
-        _compute.BeginCompute();
+        ulong jobId = _compute.BeginCompute();
+        _metricsTracker.OnJobStarted(jobId, now);
         _needsRecompute = false;
 
         if (synchronous)
@@ -654,16 +673,13 @@ public sealed class MandelbrotApp : IDisposable
         if (_activeRecomputeHeavy)
             AppDiagnostics.TryWriteDispatchBreadcrumb("Completed", BuildDiagnosticSnapshot());
 
-        _latestMetrics = _latestMetrics with
-        {
-            KernelDispatchMs = frame.KernelDispatchMs,
-            GpuSynchronizeMs = frame.GpuSynchronizeMs,
-            ReadbackMs = frame.ReadbackMs,
-            TextureUploadMs = frame.TextureUploadMs,
-            GridBuildMs = _terrainRenderer.LastGridBuildMs,
-            InteractionLatencyMs = Stopwatch.GetElapsedTime(_recomputeJobStartTimestamp).TotalMilliseconds,
-            ManagedAllocatedBytes = frame.ManagedAllocatedBytes
-        };
+        _metricsTracker.OnJobPublished(
+            frame.JobId,
+            frame.KernelDispatchMs,
+            frame.GpuSynchronizeMs,
+            _terrainRenderer.LastGridBuildMs,
+            frame.ManagedAllocatedBytes,
+            Stopwatch.GetTimestamp());
     }
 
     private void CaptureGlHealth()
@@ -1084,6 +1100,7 @@ public sealed class MandelbrotApp : IDisposable
             AppDiagnostics.TryWriteDispatchBreadcrumb("CleanExit", BuildDiagnosticSnapshot());
 
         _compute?.Dispose();
+        _timerQueries?.Dispose();
         _terrainRenderer?.Dispose();
 
         if (_gl != null)
@@ -1250,6 +1267,7 @@ public sealed class MandelbrotApp : IDisposable
         if (!preservePreset)
             MarkPresetCustom();
 
+        _metricsTracker.RecordPendingInput(Stopwatch.GetTimestamp());
         _needsRecompute = true;
     }
 

@@ -31,13 +31,14 @@ public sealed class StatusHUD : HudWindowBase
     private readonly TextBlock _msaaValue;
 
     private readonly TextBlock _computeStatusValue;
-    private readonly TextBlock _kernelValue;
-    private readonly TextBlock _gpuSyncValue;
-    private readonly TextBlock _readbackValue;
-    private readonly TextBlock _uploadValue;
+    private readonly TextBlock _computeCpuSubmitValue;
+    private readonly TextBlock _computeCpuWaitValue;
+    private readonly TextBlock _computeGpuValue;
+    private readonly TextBlock _drawCpuSubmitValue;
+    private readonly TextBlock _drawGpuValue;
     private readonly TextBlock _gridBuildValue;
-    private readonly TextBlock _drawValue;
-    private readonly TextBlock _latencyValue;
+    private readonly TextBlock _firstFrameLatencyValue;
+    private readonly TextBlock _completionLatencyValue;
     private readonly TextBlock _allocValue;
 
     public StatusHUD(MandelbrotApp app)
@@ -80,13 +81,14 @@ public sealed class StatusHUD : HudWindowBase
         int performanceRow = 0;
         AddHeaderRow(performanceGrid, ref performanceRow, "METRIC", "LATEST SAMPLE", "");
         _computeStatusValue = AddValueRow(performanceGrid, ref performanceRow, "Compute status");
-        _kernelValue = AddValueRow(performanceGrid, ref performanceRow, "Kernel dispatch", monospaceValue: true);
-        _gpuSyncValue = AddValueRow(performanceGrid, ref performanceRow, "GPU synchronize", monospaceValue: true);
-        _readbackValue = AddValueRow(performanceGrid, ref performanceRow, "Readback", monospaceValue: true);
-        _uploadValue = AddValueRow(performanceGrid, ref performanceRow, "Texture upload", monospaceValue: true);
+        _computeCpuSubmitValue = AddValueRow(performanceGrid, ref performanceRow, "Compute CPU submit", monospaceValue: true);
+        _computeCpuWaitValue = AddValueRow(performanceGrid, ref performanceRow, "Compute CPU wait", monospaceValue: true);
+        _computeGpuValue = AddValueRow(performanceGrid, ref performanceRow, "Compute GPU exec", monospaceValue: true);
+        _drawCpuSubmitValue = AddValueRow(performanceGrid, ref performanceRow, "Draw CPU submit", monospaceValue: true);
+        _drawGpuValue = AddValueRow(performanceGrid, ref performanceRow, "Draw GPU exec", monospaceValue: true);
         _gridBuildValue = AddValueRow(performanceGrid, ref performanceRow, "Grid rebuild", monospaceValue: true);
-        _drawValue = AddValueRow(performanceGrid, ref performanceRow, "Draw submit", monospaceValue: true);
-        _latencyValue = AddValueRow(performanceGrid, ref performanceRow, "Interaction latency", monospaceValue: true);
+        _firstFrameLatencyValue = AddValueRow(performanceGrid, ref performanceRow, "First-frame latency", monospaceValue: true);
+        _completionLatencyValue = AddValueRow(performanceGrid, ref performanceRow, "Completion latency", monospaceValue: true);
         _allocValue = AddValueRow(performanceGrid, ref performanceRow, "Managed alloc", monospaceValue: true);
         root.Children.Add(CreateCard("Performance", performanceGrid));
 
@@ -135,13 +137,14 @@ public sealed class StatusHUD : HudWindowBase
         _computeStatusValue.Text = snapshot.IsComputing
             ? $"Computing {snapshot.ComputeProgress * 100f:F0}%"
             : "Ready";
-        _kernelValue.Text = $"{metrics.KernelDispatchMs:F2} ms";
-        _gpuSyncValue.Text = $"{metrics.GpuSynchronizeMs:F2} ms";
-        _readbackValue.Text = $"{metrics.ReadbackMs:F2} ms";
-        _uploadValue.Text = $"{metrics.TextureUploadMs:F2} ms";
+        _computeCpuSubmitValue.Text = $"{metrics.ComputeCpuSubmitMs:F2} ms";
+        _computeCpuWaitValue.Text = $"{metrics.ComputeCpuWaitMs:F2} ms";
+        _computeGpuValue.Text = $"{metrics.ComputeGpuMs:F2} ms";
+        _drawCpuSubmitValue.Text = $"{metrics.DrawCpuSubmitMs:F2} ms";
+        _drawGpuValue.Text = $"{metrics.DrawGpuMs:F2} ms";
         _gridBuildValue.Text = $"{metrics.GridBuildMs:F2} ms";
-        _drawValue.Text = $"{metrics.DrawMs:F2} ms";
-        _latencyValue.Text = $"{metrics.InteractionLatencyMs:F2} ms";
+        _firstFrameLatencyValue.Text = $"{metrics.FirstFrameLatencyMs:F2} ms";
+        _completionLatencyValue.Text = $"{metrics.CompletionLatencyMs:F2} ms";
         _allocValue.Text = $"{metrics.ManagedAllocatedBytes / (1024d * 1024d):F2} MB";
     }
 }
