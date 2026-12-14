@@ -26,13 +26,16 @@ internal static class HotkeyBindings
     public const string FractalZoom = "+ / -";
     public const string StateDump = "P";
     public const string ResetView = "R";
+    public const string ToggleTopDown = "Space";
     public const string Exit = "Esc";
 
     public static readonly IReadOnlyList<ControlLegend> CameraControls =
     [
-        new("Orbit camera", "Left drag"),
+        new("Orbit camera", "Left drag", "3D mode"),
         new("Pan camera", "Middle drag"),
-        new("Zoom camera", "Mouse wheel"),
+        new("Zoom camera / 2D zoom", "Mouse wheel"),
+        new("Center / Zoom view", "Shift+Click / 2xClick", "Shift+RClick out"),
+        new("Toggle 2D / 3D", ToggleTopDown, "Top-down ortho"),
         new("Focus HUD windows", FocusHud)
     ];
 
@@ -60,6 +63,7 @@ internal static class HotkeyBindings
         $"Palette: {Palette} | Wireframe: {Wireframe} | Shading: {Shading}",
         $"Resolution tier: G | Precision: {Precision} | Profile: {PerformanceProfile}",
         $"Adaptive res: {AdaptiveResolution} | HUDs: {FocusHud} | VSync: {VSync} | Dump: {StateDump}",
+        $"2D Top-Down: {ToggleTopDown} | Center: Shift+Click / 2xClick",
         $"T switches sets and lands on preset 1 | Exit: {Exit}"
     ];
 
@@ -105,6 +109,7 @@ internal static class HotkeyBindings
         [WpfKey.D4] = SilkKey.Number4,
         [WpfKey.D5] = SilkKey.Number5,
         [WpfKey.D6] = SilkKey.Number6,
+        [WpfKey.Space] = SilkKey.Space,
         [WpfKey.Escape] = SilkKey.Escape
     };
 

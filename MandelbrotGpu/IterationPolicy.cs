@@ -126,6 +126,21 @@ internal sealed class IterationController
 
     public void MarkCustom() => PresetIndex = null;
 
+    public void CenterOn(double fractalX, double fractalY, double zoomFactor = 1.0)
+    {
+        if (!double.IsFinite(fractalX) || !double.IsFinite(fractalY))
+            return;
+
+        CenterX = fractalX;
+        CenterY = fractalY;
+        if (double.IsFinite(zoomFactor) && zoomFactor > 0.0 && Math.Abs(zoomFactor - 1.0) > 1e-12)
+            Zoom *= zoomFactor;
+
+        PresetIndex = null;
+        if (AutoIterationsEnabled)
+            MaxIterations = CalculateAutoIterations(Zoom, CurrentFractal.DefaultIterations);
+    }
+
     /// <summary>
     /// Applies navigation, preset, fractal-cycle, or iteration commands from any input source.
     /// Returns true if the command was handled and requires recompute (or height update).

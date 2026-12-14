@@ -17,6 +17,8 @@ public abstract class HudWindowBase : Window
     private static readonly SolidColorBrush LabelBrushValue = CreateFrozenBrush(166, 176, 194);
     private static readonly SolidColorBrush ValueBrushValue = CreateFrozenBrush(240, 244, 255);
     private static readonly SolidColorBrush HintBrushValue = CreateFrozenBrush(123, 187, 255);
+    private static readonly SolidColorBrush WarningBrushValue = CreateFrozenBrush(255, 196, 64);
+    private static readonly SolidColorBrush DangerBrushValue = CreateFrozenBrush(255, 107, 92);
 
     private readonly MandelbrotApp _app;
     private bool _allowClose;
@@ -53,6 +55,10 @@ public abstract class HudWindowBase : Window
     protected static Brush ValueBrush => ValueBrushValue;
 
     protected static Brush HintBrush => HintBrushValue;
+
+    protected static Brush WarningBrush => WarningBrushValue;
+
+    protected static Brush DangerBrush => DangerBrushValue;
 
     public void BeginClose()
     {

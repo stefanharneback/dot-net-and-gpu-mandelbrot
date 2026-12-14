@@ -15,6 +15,7 @@ public sealed class StatusHUD : HudWindowBase
     private readonly TextBlock _parameterValue;
     private readonly TextBlock _fpsValue;
     private readonly TextBlock _precisionValue;
+    private readonly TextBlock _precisionHeadroomValue;
     private readonly TextBlock _iterationsValue;
     private readonly TextBlock _autoIterationsValue;
     private readonly TextBlock _paletteValue;
@@ -27,6 +28,7 @@ public sealed class StatusHUD : HudWindowBase
     private readonly TextBlock _shadingValue;
     private readonly TextBlock _wireframeValue;
     private readonly TextBlock _gridValue;
+    private readonly TextBlock _viewModeValue;
     private readonly TextBlock _vsyncValue;
     private readonly TextBlock _msaaValue;
 
@@ -57,6 +59,7 @@ public sealed class StatusHUD : HudWindowBase
         _parameterValue = AddValueRow(statusGrid, ref statusRow, "Set parameter", monospaceValue: true);
         _fpsValue = AddValueRow(statusGrid, ref statusRow, "FPS", monospaceValue: true);
         _precisionValue = AddValueRow(statusGrid, ref statusRow, "Active precision");
+        _precisionHeadroomValue = AddValueRow(statusGrid, ref statusRow, "Precision headroom");
         _iterationsValue = AddValueRow(statusGrid, ref statusRow, "Iterations", monospaceValue: true);
         _autoIterationsValue = AddValueRow(statusGrid, ref statusRow, "Auto iterations");
         _paletteValue = AddValueRow(statusGrid, ref statusRow, "Palette");
@@ -73,6 +76,7 @@ public sealed class StatusHUD : HudWindowBase
         _shadingValue = AddValueRow(renderStateGrid, ref renderStateRow, "Shading");
         _wireframeValue = AddValueRow(renderStateGrid, ref renderStateRow, "Wireframe");
         _gridValue = AddValueRow(renderStateGrid, ref renderStateRow, "Grid overlay");
+        _viewModeValue = AddValueRow(renderStateGrid, ref renderStateRow, "View mode");
         _vsyncValue = AddValueRow(renderStateGrid, ref renderStateRow, "VSync");
         _msaaValue = AddValueRow(renderStateGrid, ref renderStateRow, "MSAA");
         root.Children.Add(CreateCard("Render State", renderStateGrid));
@@ -119,6 +123,13 @@ public sealed class StatusHUD : HudWindowBase
         _parameterValue.Text = snapshot.FractalParameterSummary;
         _fpsValue.Text = $"{snapshot.FPS:F0}";
         _precisionValue.Text = snapshot.PrecisionStatus;
+        _precisionHeadroomValue.Text = snapshot.PrecisionLimit.Message;
+        _precisionHeadroomValue.Foreground = snapshot.PrecisionLimit.Level switch
+        {
+            PrecisionWarningLevel.Reached => DangerBrush,
+            PrecisionWarningLevel.Approaching => WarningBrush,
+            _ => ValueBrush
+        };
         _iterationsValue.Text = snapshot.MaxIterations.ToString("N0");
         _autoIterationsValue.Text = snapshot.AutoIterationsEnabled ? "ON" : "OFF";
         _paletteValue.Text = snapshot.PaletteName;
@@ -131,6 +142,7 @@ public sealed class StatusHUD : HudWindowBase
         _shadingValue.Text = settings.ShadingMode.ToString();
         _wireframeValue.Text = snapshot.WireframeMode ? "ON" : "OFF";
         _gridValue.Text = snapshot.GridVisible ? "ON" : "OFF";
+        _viewModeValue.Text = snapshot.CameraViewMode;
         _vsyncValue.Text = settings.VSyncEnabled ? "ON" : "OFF";
         _msaaValue.Text = settings.MsaaSamples > 0 ? $"{settings.MsaaSamples}x" : "OFF";
 

@@ -73,8 +73,18 @@ public sealed class MandelbrotApp : IDisposable
     private bool _paletteDirty = true;
     private bool _wireframeMode;
 
+    private readonly record struct PendingTerrainPick(Vector2 MousePos, double ZoomFactor);
+
     private bool _leftMouseDown;
     private bool _middleMouseDown;
+    private bool _rightMouseDown;
+    private float _leftDragDistance;
+    private float _rightDragDistance;
+    private long _lastQuickClickTimestamp;
+    private Vector2 _lastQuickClickPos;
+    private PendingTerrainPick? _pendingTerrainPick;
+    private readonly HashSet<Key> _heldNavKeys = new();
+    private readonly HashSet<Key> _pendingNavTaps = new();
     private Vector2 _lastMousePos;
 
     private float _fps;
@@ -150,6 +160,21 @@ public sealed class MandelbrotApp : IDisposable
 
     public string CurrentPrecisionStatus => _currentFrame?.PrecisionMode ?? _compute?.PrecisionStatus ?? PrecisionMode.Auto.ToString();
 
+    public PrecisionLimitStatus CurrentPrecisionLimit => _compute?.CurrentPrecisionLimit ??
+        MandelbrotCompute.EvaluatePrecisionLimit(
+            ComputeResolution,
+            ComputeResolution,
+            _iterationController.CenterX,
+            _iterationController.CenterY,
+            _iterationController.Zoom,
+            MandelbrotCompute.ResolvePrecision(
+                ComputeResolution,
+                ComputeResolution,
+                _iterationController.CenterX,
+                _iterationController.CenterY,
+                _iterationController.Zoom,
+                CurrentPrecisionMode));
+
     public HudSnapshot GetHudSnapshot() => Volatile.Read(ref _hudSnapshot);
 
     private void PublishHudSnapshot()
@@ -169,6 +194,7 @@ public sealed class MandelbrotApp : IDisposable
             _fps,
             CurrentPrecisionStatus,
             CurrentPrecisionMode,
+            CurrentPrecisionLimit,
             _compute?.MaxIterations ?? _iterationController.MaxIterations,
             _iterationController.AutoIterationsEnabled,
             CurrentPaletteName,
@@ -179,6 +205,7 @@ public sealed class MandelbrotApp : IDisposable
             AdaptiveResolutionEnabled,
             _wireframeMode,
             GridVisible,
+            _camera.IsTopDownMode ? "2D Top-Down" : "3D Orbit",
             _metricsTracker.Latest,
             _compute?.HasPendingCompute ?? false,
             _compute?.ComputeProgress ?? 1f,
@@ -206,6 +233,8 @@ public sealed class MandelbrotApp : IDisposable
         builder.AppendLine($"Height scale: {HeightScale:F2}");
         builder.AppendLine($"Precision mode: {CurrentPrecisionMode}");
         builder.AppendLine($"Precision status: {CurrentPrecisionStatus}");
+        builder.AppendLine($"Precision headroom: {CurrentPrecisionLimit.Message} ({CurrentPrecisionLimit.Level})");
+        builder.AppendLine($"View mode: {(_camera.IsTopDownMode ? "2D Top-Down" : "3D Orbit")}");
         builder.AppendLine($"Compute resolution: {(_compute != null ? $"{_compute.Width} x {_compute.Height}" : "not initialized")}");
         builder.AppendLine($"Render resolution: {RenderMeshResolution} x {RenderMeshResolution}");
         builder.AppendLine($"Iterations: {(_compute != null ? _compute.MaxIterations.ToString("N0") : "not initialized")}");
@@ -315,7 +344,10 @@ public sealed class MandelbrotApp : IDisposable
         }
 
         foreach (var keyboard in _input.Keyboards)
+        {
             keyboard.KeyDown += OnKeyDown;
+            keyboard.KeyUp += OnKeyUp;
+        }
     }
 
     private void OnMouseDown(IMouse mouse, MouseButton button)
@@ -323,10 +355,19 @@ public sealed class MandelbrotApp : IDisposable
         MarkInteractionActivity();
 
         if (button == MouseButton.Left)
+        {
             _leftMouseDown = true;
-
-        if (button == MouseButton.Middle)
+            _leftDragDistance = 0f;
+        }
+        else if (button == MouseButton.Middle)
+        {
             _middleMouseDown = true;
+        }
+        else if (button == MouseButton.Right)
+        {
+            _rightMouseDown = true;
+            _rightDragDistance = 0f;
+        }
 
         _lastMousePos = mouse.Position;
     }
@@ -336,21 +377,63 @@ public sealed class MandelbrotApp : IDisposable
         MarkInteractionActivity();
 
         if (button == MouseButton.Left)
+        {
+            bool wasQuickClick = _leftMouseDown && _leftDragDistance < 6f;
             _leftMouseDown = false;
-
-        if (button == MouseButton.Middle)
+            if (wasQuickClick)
+            {
+                if (IsShiftPressed())
+                {
+                    _pendingTerrainPick = new PendingTerrainPick(mouse.Position, 1.0);
+                    _lastQuickClickTimestamp = 0;
+                }
+                else
+                {
+                    long now = Stopwatch.GetTimestamp();
+                    bool isDoubleClick = _lastQuickClickTimestamp != 0 &&
+                                         Stopwatch.GetElapsedTime(_lastQuickClickTimestamp, now).TotalMilliseconds <= 350.0 &&
+                                         Vector2.Distance(mouse.Position, _lastQuickClickPos) <= 8f;
+                    if (isDoubleClick)
+                    {
+                        _pendingTerrainPick = new PendingTerrainPick(mouse.Position, 2.5);
+                        _lastQuickClickTimestamp = 0;
+                    }
+                    else
+                    {
+                        _lastQuickClickTimestamp = now;
+                        _lastQuickClickPos = mouse.Position;
+                    }
+                }
+            }
+        }
+        else if (button == MouseButton.Middle)
+        {
             _middleMouseDown = false;
+        }
+        else if (button == MouseButton.Right)
+        {
+            bool wasQuickRightClick = _rightMouseDown && _rightDragDistance < 6f;
+            _rightMouseDown = false;
+            if (wasQuickRightClick && IsShiftPressed())
+                _pendingTerrainPick = new PendingTerrainPick(mouse.Position, 0.5);
+        }
     }
 
     private void OnMouseMove(IMouse mouse, Vector2 position)
     {
         Vector2 delta = position - _lastMousePos;
         _lastMousePos = position;
+        float stepDist = delta.Length();
 
         if (_leftMouseDown)
         {
+            _leftDragDistance += stepDist;
             MarkInteractionActivity();
             _camera.Orbit(delta.X, -delta.Y);
+        }
+        else if (_rightMouseDown)
+        {
+            _rightDragDistance += stepDist;
         }
         else if (_middleMouseDown)
         {
@@ -362,13 +445,71 @@ public sealed class MandelbrotApp : IDisposable
     private void OnMouseScroll(IMouse mouse, ScrollWheel scroll)
     {
         MarkInteractionActivity();
+        if (_camera.IsTopDownMode && MathF.Abs(scroll.Y) > 1e-4f)
+        {
+            double factor = Math.Pow(1.2, scroll.Y);
+            _iterationController.ZoomBy(factor);
+            SyncComputeFromController();
+            MarkDirty(preservePreset: false);
+            PublishHudSnapshot();
+            return;
+        }
+
         _camera.Zoom(scroll.Y);
     }
 
     private void OnKeyDown(IKeyboard keyboard, Key key, int scancode)
     {
+        if (IsContinuousNavKey(key))
+        {
+            if (_heldNavKeys.Add(key))
+                _pendingNavTaps.Add(key);
+            return;
+        }
+
         bool shift = keyboard.IsKeyPressed(Key.ShiftLeft) || keyboard.IsKeyPressed(Key.ShiftRight);
         HandleCommand(new AppCommand(key, shift, InputSource.MainWindow));
+    }
+
+    private void OnKeyUp(IKeyboard keyboard, Key key, int scancode)
+    {
+        _heldNavKeys.Remove(key);
+    }
+
+    private static bool IsContinuousNavKey(Key key) => key is
+        Key.W or Key.A or Key.S or Key.D or
+        Key.Up or Key.Down or Key.Left or Key.Right or
+        Key.Equal or Key.KeypadAdd or Key.Minus or Key.KeypadSubtract;
+
+    private bool IsShiftPressed()
+    {
+        if (_input == null)
+            return false;
+
+        foreach (var keyboard in _input.Keyboards)
+        {
+            if (keyboard.IsKeyPressed(Key.ShiftLeft) || keyboard.IsKeyPressed(Key.ShiftRight))
+                return true;
+        }
+
+        return false;
+    }
+
+    private bool IsNavKeyActive(Key key)
+    {
+        if (_pendingNavTaps.Contains(key))
+            return true;
+
+        if (_input == null)
+            return false;
+
+        foreach (var keyboard in _input.Keyboards)
+        {
+            if (keyboard.IsKeyPressed(key))
+                return true;
+        }
+
+        return false;
     }
 
     public void HandleExternalKeyDown(Key key, bool shiftPressed)
@@ -482,6 +623,11 @@ public sealed class MandelbrotApp : IDisposable
                 PrintRuntimeState();
                 break;
 
+            case Key.Space:
+                _camera.ToggleTopDownMode();
+                Console.WriteLine($"View mode: {(_camera.IsTopDownMode ? "2D Top-Down" : "3D Orbit")}");
+                break;
+
             case Key.V:
                 SetVSyncEnabled(!_performanceSettings.VSyncEnabled);
                 break;
@@ -512,7 +658,8 @@ public sealed class MandelbrotApp : IDisposable
     private void OnUpdate(double deltaTime)
     {
         bool hadCommands = DrainPendingCommands();
-        bool stateChanged = hadCommands;
+        bool hadContinuousMove = ApplyContinuousNavigation(deltaTime);
+        bool stateChanged = hadCommands || hadContinuousMove;
 
         if (_timerQueries != null)
         {
@@ -561,6 +708,56 @@ public sealed class MandelbrotApp : IDisposable
             PublishHudSnapshot();
     }
 
+    private bool ApplyContinuousNavigation(double deltaTime)
+    {
+        if (_isClosing)
+        {
+            _pendingNavTaps.Clear();
+            return false;
+        }
+
+        double moveX = 0.0;
+        double moveY = 0.0;
+        int zoomDir = 0;
+
+        if (IsNavKeyActive(Key.A) || IsNavKeyActive(Key.Left))
+            moveX -= 1.0;
+        if (IsNavKeyActive(Key.D) || IsNavKeyActive(Key.Right))
+            moveX += 1.0;
+        if (IsNavKeyActive(Key.W) || IsNavKeyActive(Key.Up))
+            moveY += 1.0;
+        if (IsNavKeyActive(Key.S) || IsNavKeyActive(Key.Down))
+            moveY -= 1.0;
+
+        if (IsNavKeyActive(Key.Equal) || IsNavKeyActive(Key.KeypadAdd))
+            zoomDir += 1;
+        if (IsNavKeyActive(Key.Minus) || IsNavKeyActive(Key.KeypadSubtract))
+            zoomDir -= 1;
+
+        _pendingNavTaps.Clear();
+
+        if (moveX == 0.0 && moveY == 0.0 && zoomDir == 0)
+            return false;
+
+        double dt = Math.Clamp(deltaTime, 0.008, 0.05);
+        bool shift = IsShiftPressed();
+        double panSpeed = shift ? 0.12 : 0.65;
+        double zoomRate = shift ? 1.45 : 3.2;
+
+        MarkInteractionActivity();
+
+        if (moveX != 0.0 || moveY != 0.0)
+            _iterationController.Pan(moveX * panSpeed * dt, moveY * panSpeed * dt);
+
+        if (zoomDir != 0)
+            _iterationController.ZoomBy(Math.Pow(zoomRate, zoomDir * dt));
+
+        SyncComputeFromController();
+        _metricsTracker.RecordPendingInput(Stopwatch.GetTimestamp());
+        _needsRecompute = true;
+        return true;
+    }
+
     private void UpdateWindowTitle()
     {
         string computeStatus = _compute.HasPendingCompute
@@ -590,22 +787,32 @@ public sealed class MandelbrotApp : IDisposable
 
         float aspect = (float)_window.Size.X / _window.Size.Y;
         Matrix4x4 view = _camera.GetViewMatrix();
-        Matrix4x4 projection = Camera.GetProjectionMatrix(aspect);
+        Matrix4x4 projection = _camera.GetActiveProjectionMatrix(aspect);
         Matrix4x4 model = Matrix4x4.Identity;
+        float effectiveHeightScale = _camera.IsTopDownMode ? 0f : HeightScale;
+        Vector3 lightDir = _camera.IsTopDownMode
+            ? Vector3.UnitY
+            : Vector3.Normalize(new Vector3(0.5f, 1.0f, 0.3f));
 
         _terrainRenderer.Render(
             model,
             view,
             projection,
-            Vector3.Normalize(new Vector3(0.5f, 1.0f, 0.3f)),
+            lightDir,
             _camera.Position,
             _currentFrame,
-            HeightScale,
+            effectiveHeightScale,
             _paletteCycles,
             _performanceSettings.ShadingMode,
             _wireframeMode);
 
-        if (_performanceSettings.ShowGrid)
+        if (_pendingTerrainPick is { } pick)
+        {
+            _pendingTerrainPick = null;
+            ResolveTerrainPick(pick, view * projection);
+        }
+
+        if (_performanceSettings.ShowGrid && !_camera.IsTopDownMode)
         {
             _gl.UseProgram(_gridShaderProgram);
             Matrix4x4 viewProjection = view * projection;
@@ -624,10 +831,66 @@ public sealed class MandelbrotApp : IDisposable
         if (!_performanceSettings.VSyncEnabled &&
             !_needsRecompute &&
             !(_compute?.HasPendingCompute ?? false) &&
+            _heldNavKeys.Count == 0 &&
             Stopwatch.GetElapsedTime(Volatile.Read(ref _lastActivityTimestamp)).TotalMilliseconds > 250.0)
         {
             Thread.Sleep(12);
         }
+    }
+
+    private unsafe void ResolveTerrainPick(PendingTerrainPick pick, Matrix4x4 viewProjection)
+    {
+        if (_currentFrame == null || _window.Size.X <= 0 || _window.Size.Y <= 0)
+            return;
+
+        float winW = _window.Size.X;
+        float winH = _window.Size.Y;
+        float mouseX = pick.MousePos.X;
+        float mouseY = pick.MousePos.Y;
+
+        Vector3 hitWorld = default;
+        bool hasHit = false;
+
+        int fbW = _window.FramebufferSize.X;
+        int fbH = _window.FramebufferSize.Y;
+        if (fbW > 0 && fbH > 0)
+        {
+            int fbX = Math.Clamp((int)MathF.Round(mouseX * (fbW / winW)), 0, fbW - 1);
+            int fbY = Math.Clamp(fbH - 1 - (int)MathF.Round(mouseY * (fbH / winH)), 0, fbH - 1);
+
+            while (_gl.GetError() != GLEnum.NoError) { }
+            float depth = 1.0f;
+            _gl.ReadPixels(fbX, fbY, 1, 1, Silk.NET.OpenGL.PixelFormat.DepthComponent, PixelType.Float, &depth);
+            if (_gl.GetError() == GLEnum.NoError && depth > 0f && depth < 0.99999f)
+            {
+                float ndcX = (2f * mouseX / winW) - 1f;
+                float ndcY = 1f - (2f * mouseY / winH);
+                float ndcZ = (depth * 2f) - 1f;
+                hasHit = TerrainRayPicker.TryUnprojectNdc(ndcX, ndcY, ndcZ, viewProjection, out hitWorld);
+            }
+        }
+
+        if (!hasHit)
+            hasHit = TerrainRayPicker.TryIntersectBasePlane(mouseX, mouseY, winW, winH, viewProjection, out hitWorld);
+
+        if (!hasHit || !TerrainRayPicker.TryMapWorldXZToFractal(
+                hitWorld,
+                _currentFrame.Width,
+                _currentFrame.Height,
+                _currentFrame.CenterX,
+                _currentFrame.CenterY,
+                _currentFrame.Zoom,
+                out double fractalX,
+                out double fractalY))
+        {
+            return;
+        }
+
+        _iterationController.CenterOn(fractalX, fractalY, pick.ZoomFactor);
+        SyncComputeFromController();
+        MarkDirty(preservePreset: false);
+        PublishHudSnapshot();
+        Console.WriteLine($"Centered on ({fractalX:G17}, {fractalY:G17}) | Zoom: {_compute.Zoom:0.###e+0}x");
     }
 
     private void BeginRecomputeFractal(bool synchronous = false)

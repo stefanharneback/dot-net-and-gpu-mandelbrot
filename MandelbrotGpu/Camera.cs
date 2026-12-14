@@ -13,8 +13,22 @@ public class Camera
     private float _elevation = 45f;   // Vertical angle (degrees)
     private float _distance = 3.5f;   // Distance from target
 
+    // Saved 3D orbital state for restoring from 2D Top-Down view
+    private float _savedAzimuth = -90f;
+    private float _savedElevation = 45f;
+    private float _savedDistance = 3.5f;
+    private Vector3 _savedTarget = Vector3.Zero;
+
     // Target point the camera looks at
     public Vector3 Target { get; set; } = Vector3.Zero;
+
+    public float Azimuth => _azimuth;
+
+    public float Elevation => _elevation;
+
+    public float Distance => _distance;
+
+    public bool IsTopDownMode { get; private set; }
 
     // Camera constraints
     private const float MinElevation = 5f;
@@ -31,6 +45,9 @@ public class Camera
     {
         get
         {
+            if (IsTopDownMode)
+                return new Vector3(Target.X, 5f, Target.Z);
+
             float azRad = MathF.PI / 180f * _azimuth;
             float elRad = MathF.PI / 180f * _elevation;
 
@@ -42,13 +59,55 @@ public class Camera
         }
     }
 
-    public Vector3 Up => Vector3.UnitY;
+    public Vector3 Up => IsTopDownMode ? Vector3.UnitZ : Vector3.UnitY;
+
+    public void ToggleTopDownMode() => SetTopDownMode(!IsTopDownMode);
+
+    public void SetTopDownMode(bool enabled)
+    {
+        if (enabled == IsTopDownMode)
+            return;
+
+        if (enabled)
+        {
+            _savedAzimuth = _azimuth;
+            _savedElevation = _elevation;
+            _savedDistance = _distance;
+            _savedTarget = Target;
+            IsTopDownMode = true;
+            Target = Vector3.Zero;
+        }
+        else
+        {
+            IsTopDownMode = false;
+            _azimuth = _savedAzimuth;
+            _elevation = _savedElevation;
+            _distance = _savedDistance;
+            Target = _savedTarget;
+        }
+    }
+
+    public void RestoreState(float azimuth, float elevation, float distance, Vector3 target, bool topDownMode)
+    {
+        _azimuth = azimuth;
+        _elevation = Math.Clamp(elevation, MinElevation, MaxElevation);
+        _distance = Math.Clamp(distance, MinDistance, MaxDistance);
+        _savedAzimuth = _azimuth;
+        _savedElevation = _elevation;
+        _savedDistance = _distance;
+        _savedTarget = target;
+        IsTopDownMode = topDownMode;
+        Target = topDownMode ? Vector3.Zero : target;
+    }
 
     /// <summary>
-    /// Rotate the camera around the target.
+    /// Rotate the camera around the target (ignored while 2D Top-Down mode is active).
     /// </summary>
     public void Orbit(float deltaX, float deltaY)
     {
+        if (IsTopDownMode)
+            return;
+
         _azimuth += deltaX * RotationSensitivity;
         _elevation += deltaY * RotationSensitivity;
         _elevation = Math.Clamp(_elevation, MinElevation, MaxElevation);
@@ -59,6 +118,9 @@ public class Camera
     /// </summary>
     public void Zoom(float delta)
     {
+        if (IsTopDownMode)
+            return;
+
         _distance *= 1f - delta * ZoomSensitivity;
         _distance = Math.Clamp(_distance, MinDistance, MaxDistance);
     }
@@ -82,6 +144,23 @@ public class Camera
     public Matrix4x4 GetViewMatrix()
     {
         return Matrix4x4.CreateLookAt(Position, Target, Up);
+    }
+
+    /// <summary>
+    /// Build a perspective or orthographic projection matrix matching the current camera mode.
+    /// </summary>
+    public Matrix4x4 GetActiveProjectionMatrix(float aspectRatio)
+    {
+        if (IsTopDownMode)
+        {
+            float safeAspect = aspectRatio > 0.01f ? aspectRatio : 1f;
+            const float orthoSpan = 2.1f;
+            float orthoWidth = safeAspect >= 1f ? orthoSpan * safeAspect : orthoSpan;
+            float orthoHeight = safeAspect >= 1f ? orthoSpan : orthoSpan / safeAspect;
+            return Matrix4x4.CreateOrthographic(orthoWidth, orthoHeight, 0.1f, 20f);
+        }
+
+        return GetProjectionMatrix(aspectRatio);
     }
 
     /// <summary>

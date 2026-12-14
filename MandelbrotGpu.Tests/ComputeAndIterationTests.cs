@@ -403,4 +403,28 @@ public sealed class ComputeAndIterationTests
         Assert.AreEqual(previewFirstFrameMs, tracker.Latest.FirstFrameLatencyMs, 1e-6);
         Assert.IsTrue(tracker.Latest.CompletionLatencyMs >= 119.0);
     }
+
+    [TestMethod]
+    public void IterationController_CenterOn_UpdatesCoordinatesZoomAndAutoIterations()
+    {
+        var ctrl = new IterationController(FractalCatalog.Definitions);
+        Assert.AreEqual(0, ctrl.PresetIndex);
+
+        ctrl.CenterOn(-0.745, 0.105, 180.0);
+        Assert.IsNull(ctrl.PresetIndex);
+        Assert.AreEqual(-0.745, ctrl.CenterX, 1e-12);
+        Assert.AreEqual(0.105, ctrl.CenterY, 1e-12);
+        Assert.AreEqual(180.0, ctrl.Zoom, 1e-9);
+        Assert.AreEqual(256, ctrl.MaxIterations);
+
+        ctrl.ToggleAutoIterations();
+        Assert.IsTrue(ctrl.AutoIterationsEnabled);
+        ctrl.CenterOn(-0.743643887, 0.131825904, 100.0);
+        Assert.AreEqual(18_000.0, ctrl.Zoom, 1e-6);
+        Assert.AreEqual(IterationController.CalculateAutoIterations(18_000.0, ctrl.CurrentFractal.DefaultIterations), ctrl.MaxIterations);
+
+        // Space maps through HUD key table to SilkKey.Space
+        Assert.IsTrue(HotkeyBindings.TryMapHudKey(WpfKey.Space, out SilkKey spaceKey));
+        Assert.AreEqual(SilkKey.Space, spaceKey);
+    }
 }

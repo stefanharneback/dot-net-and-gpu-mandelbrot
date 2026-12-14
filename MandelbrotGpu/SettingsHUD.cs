@@ -19,6 +19,7 @@ public sealed class SettingsHUD : HudWindowBase
     private readonly TextBlock _resolutionValue;
     private readonly TextBlock _adaptiveValue;
     private readonly TextBlock _shadingValue;
+    private readonly TextBlock _viewModeValue;
     private readonly TextBlock _vsyncValue;
 
     public SettingsHUD(MandelbrotApp app)
@@ -41,6 +42,7 @@ public sealed class SettingsHUD : HudWindowBase
         _resolutionValue = AddValueRow(settingsGrid, ref settingsRow, "Resolution path", HotkeyBindings.ResolutionPath, monospaceValue: true);
         _adaptiveValue = AddValueRow(settingsGrid, ref settingsRow, "Adaptive resolution", HotkeyBindings.AdaptiveResolution);
         _shadingValue = AddValueRow(settingsGrid, ref settingsRow, "Shading", HotkeyBindings.Shading);
+        _viewModeValue = AddValueRow(settingsGrid, ref settingsRow, "2D / 3D view", HotkeyBindings.ToggleTopDown);
         _vsyncValue = AddValueRow(settingsGrid, ref settingsRow, "VSync", HotkeyBindings.VSync);
 
         var settingsPanel = new StackPanel { Orientation = Orientation.Vertical };
@@ -99,6 +101,7 @@ public sealed class SettingsHUD : HudWindowBase
         _resolutionValue.Text = $"{snapshot.ComputeResolution} -> {snapshot.RenderMeshResolution}";
         _adaptiveValue.Text = snapshot.AdaptiveResolutionEnabled ? "ON" : "OFF";
         _shadingValue.Text = settings.ShadingMode.ToString();
+        _viewModeValue.Text = snapshot.CameraViewMode;
         _vsyncValue.Text = settings.VSyncEnabled ? "ON" : "OFF";
     }
 }
