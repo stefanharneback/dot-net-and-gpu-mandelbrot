@@ -22,12 +22,12 @@ uniform mat4 uView;
 uniform mat4 uProjection;
 uniform float uHeightScale;
 uniform vec2 uTexelSize;
-uniform vec2 uGridStep;
 
 out vec3 vNormal;
 out vec3 vFragPos;
 out float vValue;
 out float vHeight;
+out vec2 vUv;
 
 float sampleRawHeight(vec2 uv)
 {
@@ -48,16 +48,25 @@ float normalizeHeight(float rawValue)
 
 void main()
 {
-    float rawValue = sampleRawHeight(aUv);
+    vec2 halfTexel = uTexelSize * 0.5;
+    vec2 clampedCenterUv = clamp(aUv, halfTexel, vec2(1.0) - halfTexel);
+    float rawValue = texture(uHeightField, clampedCenterUv).r;
     float height = normalizeHeight(rawValue) * uHeightScale;
 
-    float leftH = normalizeHeight(sampleRawHeight(aUv - vec2(uTexelSize.x, 0.0))) * uHeightScale;
-    float rightH = normalizeHeight(sampleRawHeight(aUv + vec2(uTexelSize.x, 0.0))) * uHeightScale;
-    float downH = normalizeHeight(sampleRawHeight(aUv - vec2(0.0, uTexelSize.y))) * uHeightScale;
-    float upH = normalizeHeight(sampleRawHeight(aUv + vec2(0.0, uTexelSize.y))) * uHeightScale;
+    vec2 uvL = clamp(aUv - vec2(uTexelSize.x, 0.0), halfTexel, vec2(1.0) - halfTexel);
+    vec2 uvR = clamp(aUv + vec2(uTexelSize.x, 0.0), halfTexel, vec2(1.0) - halfTexel);
+    vec2 uvD = clamp(aUv - vec2(0.0, uTexelSize.y), halfTexel, vec2(1.0) - halfTexel);
+    vec2 uvU = clamp(aUv + vec2(0.0, uTexelSize.y), halfTexel, vec2(1.0) - halfTexel);
 
-    vec3 tangentX = vec3(uGridStep.x * 2.0, rightH - leftH, 0.0);
-    vec3 tangentZ = vec3(0.0, upH - downH, uGridStep.y * 2.0);
+    float leftH = normalizeHeight(texture(uHeightField, uvL).r) * uHeightScale;
+    float rightH = normalizeHeight(texture(uHeightField, uvR).r) * uHeightScale;
+    float downH = normalizeHeight(texture(uHeightField, uvD).r) * uHeightScale;
+    float upH = normalizeHeight(texture(uHeightField, uvU).r) * uHeightScale;
+
+    float dxWorld = max((uvR.x - uvL.x) * 2.0, 0.00001);
+    float dzWorld = max((uvU.y - uvD.y) * 2.0, 0.00001);
+    vec3 tangentX = vec3(dxWorld, rightH - leftH, 0.0);
+    vec3 tangentZ = vec3(0.0, upH - downH, dzWorld);
     vec3 localNormal = normalize(cross(tangentZ, tangentX));
 
     vec4 worldPos = uModel * vec4(aBaseXZ.x, height, aBaseXZ.y, 1.0);
@@ -67,6 +76,7 @@ void main()
     vNormal = mat3(uModel) * localNormal;
     vValue = rawValue;
     vHeight = height;
+    vUv = aUv;
 }
 ";
 
@@ -77,6 +87,7 @@ in vec3 vNormal;
 in vec3 vFragPos;
 in float vValue;
 in float vHeight;
+in vec2 vUv;
 
 layout(std430, binding = 1) readonly buffer MinMaxBuffer {
     uint bMinVal;
@@ -153,6 +164,88 @@ void main()
 
     result = result / (result + vec3(1.0));
     result = pow(result, vec3(1.0 / 2.2));
+
+    FragColor = vec4(result, 1.0);
+}
+";
+
+    public const string TopDownVertexShader = @"
+#version 430 core
+
+layout(location = 0) in vec2 aBaseXZ;
+layout(location = 1) in vec2 aUv;
+
+uniform mat4 uModel;
+uniform mat4 uView;
+uniform mat4 uProjection;
+
+out vec2 vUv;
+
+void main()
+{
+    gl_Position = uProjection * uView * uModel * vec4(aBaseXZ.x, 0.0, aBaseXZ.y, 1.0);
+    vUv = aUv;
+}
+";
+
+    public const string TopDownFragmentShader = @"
+#version 430 core
+
+in vec2 vUv;
+
+layout(std430, binding = 1) readonly buffer MinMaxBuffer {
+    uint bMinVal;
+    uint bMaxVal;
+};
+
+uniform sampler2D uHeightField;
+uniform sampler2D uPalette;
+uniform vec2 uTexelSize;
+uniform float uPaletteCycles;
+uniform int uLinearOutput;
+
+out vec4 FragColor;
+
+vec3 samplePalette(float value)
+{
+    if (value <= 0.0)
+        return vec3(0.0);
+
+    float normalizedValue = clamp(value, 0.0, 1.0);
+    float emphasizedValue = mix(normalizedValue, sqrt(normalizedValue), 0.68);
+    float primaryBand = emphasizedValue * uPaletteCycles;
+    float secondaryBand = (emphasizedValue * emphasizedValue * 0.75 + normalizedValue * 1.6) * (uPaletteCycles * 0.45);
+    float paletteT = fract(mix(fract(primaryBand), fract(secondaryBand), 0.24));
+
+    vec3 paletteColor = texture(uPalette, vec2(paletteT, 0.5)).rgb;
+    float contour = smoothstep(0.12, 0.88, fract(primaryBand * 2.1 + secondaryBand));
+    paletteColor *= 0.9 + contour * 0.16;
+
+    return clamp(paletteColor, 0.0, 1.0);
+}
+
+void main()
+{
+    vec2 clampedUv = clamp(vUv, uTexelSize * 0.5, vec2(1.0) - (uTexelSize * 0.5));
+    float rawValue = texture(uHeightField, clampedUv).r;
+
+    if (rawValue <= 0.0 || bMinVal == 0xFFFFFFFFu || bMaxVal == 0u)
+    {
+        FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
+
+    float minVal = uintBitsToFloat(bMinVal);
+    float maxVal = uintBitsToFloat(bMaxVal);
+
+    float range = max(0.000001, maxVal - minVal);
+    float normValue = max(0.0001, clamp((rawValue - minVal) / range, 0.0, 1.0));
+
+    vec3 baseColor = samplePalette(normValue);
+    vec3 result = baseColor * 1.03;
+    result = result / (result + vec3(1.0));
+    if (uLinearOutput == 0)
+        result = pow(result, vec3(1.0 / 2.2));
 
     FragColor = vec4(result, 1.0);
 }

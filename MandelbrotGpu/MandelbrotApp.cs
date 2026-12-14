@@ -54,6 +54,7 @@ public sealed class MandelbrotApp : IDisposable
     private HeightFieldRenderer _terrainRenderer = null!;
 
     private uint _terrainShaderProgram;
+    private uint _topDownShaderProgram;
     private uint _gridShaderProgram;
     private uint _gridVao;
     private uint _gridVbo;
@@ -123,6 +124,8 @@ public sealed class MandelbrotApp : IDisposable
 
     internal string? BookmarkFilePathOverride { get; set; }
 
+    internal string? ScreenshotOutputDirectoryOverride { get; set; }
+
     public MandelbrotApp()
     {
         _iterationController = new IterationController(_fractalDefinitions);
@@ -190,6 +193,12 @@ public sealed class MandelbrotApp : IDisposable
 
     internal Camera ActiveCamera => _camera;
 
+    internal int LastSubmittedTriangleCount => _terrainRenderer?.LastSubmittedTriangleCount ?? 0;
+
+    internal bool LastRenderUsed2DPlane => _terrainRenderer?.LastRenderUsed2DPlane ?? false;
+
+    internal int CachedRenderMeshCount => _terrainRenderer?.CachedMeshCount ?? 0;
+
     internal (int TileCount, int PassesPerTile) LastDispatchShape =>
         (_compute?.LastTileCount ?? 0, _compute?.LastPassesPerTile ?? 0);
 
@@ -222,6 +231,18 @@ public sealed class MandelbrotApp : IDisposable
         if (render)
             OnRender(deltaTime);
     }
+
+    internal void PollHeadlessTimersOnly()
+    {
+        if (_timerQueries == null)
+            return;
+
+        _timerQueries.PollCompleted(_completedGpuTimings);
+        foreach (CompletedGpuTiming timing in _completedGpuTimings)
+            _metricsTracker.ApplyGpuTiming(timing);
+    }
+
+    internal void RenderHeadlessOnly(double deltaTime) => OnRender(deltaTime);
 
     public HudSnapshot GetHudSnapshot() => Volatile.Read(ref _hudSnapshot);
 
@@ -383,10 +404,11 @@ public sealed class MandelbrotApp : IDisposable
         _paletteCycles = ColorPalette.GetPaletteCycles(_currentPalette);
 
         _terrainShaderProgram = CreateShaderProgram(Shaders.TerrainVertexShader, Shaders.TerrainFragmentShader);
+        _topDownShaderProgram = CreateShaderProgram(Shaders.TopDownVertexShader, Shaders.TopDownFragmentShader);
         _gridShaderProgram = CreateShaderProgram(Shaders.GridVertexShader, Shaders.GridFragmentShader);
         _gridViewProjectionLocation = _gl.GetUniformLocation(_gridShaderProgram, "uViewProjection");
 
-        _terrainRenderer = new HeightFieldRenderer(_gl, _terrainShaderProgram);
+        _terrainRenderer = new HeightFieldRenderer(_gl, _terrainShaderProgram, _topDownShaderProgram);
         _terrainRenderer.SetRenderMeshResolution(_performanceSettings.RenderMeshResolution);
         _terrainRenderer.UploadPalette(_palette);
         _paletteDirty = false;
@@ -937,6 +959,9 @@ public sealed class MandelbrotApp : IDisposable
         if (_currentFrame == null)
             return;
 
+        if (!_camera.IsTopDownMode || _wireframeMode)
+            SyncActiveRenderMesh();
+
         long drawStart = Stopwatch.GetTimestamp();
         bool drawQueryStarted = _timerQueries?.Begin(_currentFrame.JobId, GpuTimingCategory.Draw) ?? false;
 
@@ -959,7 +984,8 @@ public sealed class MandelbrotApp : IDisposable
             effectiveHeightScale,
             _paletteCycles,
             _performanceSettings.ShadingMode,
-            _wireframeMode);
+            _wireframeMode,
+            isTopDownMode: _camera.IsTopDownMode);
 
         if (_pendingTerrainPick is { } pick)
         {
@@ -1188,7 +1214,7 @@ public sealed class MandelbrotApp : IDisposable
                 return;
             }
 
-            string outputDir = Path.Combine(Environment.CurrentDirectory, "screenshots");
+            string outputDir = ScreenshotOutputDirectoryOverride ?? Path.Combine(Environment.CurrentDirectory, "screenshots");
             ViewBookmark metadata = BuildCurrentBookmark($"{CurrentFractalName} Capture");
             (string pngPath, string jsonPath) = ScreenshotExporter.SaveCaptureWithMetadata(bgraPixels, fbW, fbH, metadata, outputDir);
             _lastNotification = $"Saved PNG: {Path.GetFileName(pngPath)}";
@@ -1243,6 +1269,7 @@ public sealed class MandelbrotApp : IDisposable
             return;
 
         _currentFrame = frame;
+        SyncActiveRenderMesh();
 
         if (frame.IsPreview)
         {
@@ -1391,13 +1418,24 @@ public sealed class MandelbrotApp : IDisposable
         };
 
         if (renderChanged)
-            _terrainRenderer!.SetRenderMeshResolution(tier.RenderMeshResolution);
+            SyncActiveRenderMesh();
 
         if (computeChanged)
         {
             _compute!.Resize(tier.ComputeResolution, tier.ComputeResolution);
             MarkDirty();
         }
+    }
+
+    private void SyncActiveRenderMesh()
+    {
+        if (_terrainRenderer == null)
+            return;
+
+        int desiredMesh = HeightFieldRenderer.ResolveEffectiveMeshResolution(
+            _performanceSettings.RenderMeshResolution,
+            _currentFrame);
+        _terrainRenderer.SetRenderMeshResolution(desiredMesh);
     }
 
     private void UpdateAdaptiveResolution(bool force = false)
@@ -1702,10 +1740,12 @@ public sealed class MandelbrotApp : IDisposable
             if (_gridVao != 0) _gl.DeleteVertexArray(_gridVao);
             if (_gridVbo != 0) _gl.DeleteBuffer(_gridVbo);
             if (_terrainShaderProgram != 0) _gl.DeleteProgram(_terrainShaderProgram);
+            if (_topDownShaderProgram != 0) _gl.DeleteProgram(_topDownShaderProgram);
             if (_gridShaderProgram != 0) _gl.DeleteProgram(_gridShaderProgram);
             _gridVao = 0;
             _gridVbo = 0;
             _terrainShaderProgram = 0;
+            _topDownShaderProgram = 0;
             _gridShaderProgram = 0;
         }
     }

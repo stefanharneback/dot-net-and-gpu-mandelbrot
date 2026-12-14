@@ -1577,6 +1577,33 @@ public sealed class GpuHardwareTests
                 return (Percentile(samples, 0.5), Percentile(samples, 0.95), samples.Count > 0 ? samples.Average() : 0.0);
             }
 
+            static (double MedianDrawMs, double P95DrawMs, int ActiveMesh) MeasureFrozenFrameDrawGpuMs(
+                MandelbrotApp appInstance,
+                GL glContext,
+                int warmupFrames = 4,
+                int measuredFrames = 20)
+            {
+                for (int i = 0; i < warmupFrames; i++)
+                {
+                    appInstance.RenderHeadlessOnly(1.0 / 60.0);
+                    glContext.Finish();
+                    appInstance.PollHeadlessTimersOnly();
+                }
+
+                var samples = new List<double>(measuredFrames);
+                for (int i = 0; i < measuredFrames; i++)
+                {
+                    appInstance.RenderHeadlessOnly(1.0 / 60.0);
+                    glContext.Finish();
+                    appInstance.PollHeadlessTimersOnly();
+                    PerformanceMetrics m = appInstance.LatestPerformanceMetrics;
+                    if (!m.DrawGpuMsPending && m.DrawGpuMs > 0.0)
+                        samples.Add(m.DrawGpuMs);
+                }
+
+                return (Percentile(samples, 0.5), Percentile(samples, 0.95), appInstance.RenderMeshResolution);
+            }
+
             static (double PreviewMs, double CompleteMs, double ComputeGpuMs, int Steps, int Tiles, int PassesPerTile, double GpuUtilPct)
                 RunComputeBenchmark(MandelbrotApp appInstance, IWindow hostWindow, double paceMs)
             {
@@ -1784,6 +1811,28 @@ public sealed class GpuHardwareTests
             while (app.CurrentPerformanceSettings.ShadingMode != ShadingMode.Full)
                 app.DispatchTestCommand(SilkKey.L);
 
+            // Trigger Preset 6 preview and measure frozen 3D preview DrawGpuMs cleanly before full completion
+            PerturbCenterBeforePreset6(app);
+            app.DispatchTestCommand(SilkKey.Number6);
+            (double MedianDrawMs, double P95DrawMs, int ActiveMesh) preview3D = (0.0, 0.0, 0);
+            for (int i = 0; i < 600; i++)
+            {
+                app.StepHeadlessFrame(1.0 / 60.0);
+                window.SwapBuffers();
+                if (app.CurrentDisplayedFrame is { IsPreview: true })
+                {
+                    preview3D = MeasureFrozenFrameDrawGpuMs(app, gl);
+                    break;
+                }
+            }
+            for (int i = 0; i < 1200; i++)
+            {
+                app.StepHeadlessFrame(1.0 / 60.0);
+                window.SwapBuffers();
+                if (!app.GetHudSnapshot().IsComputing && app.CurrentDisplayedFrame is { IsComplete: true })
+                    break;
+            }
+
             var settled3D = MeasureSettledDrawGpuMs(app, gl);
             int settledMesh3D = app.RenderMeshResolution;
             var nav3D = RunNavBenchmark(app, window, orbitDuringNav: true);
@@ -1798,6 +1847,7 @@ public sealed class GpuHardwareTests
             Console.WriteLine(
                 $"[Matched Draw 3D Quality Preset6 Shading=Full] SettledMesh={settledMesh3D} | " +
                 $"SettledDrawMedian={settled3D.MedianDrawMs:F3} ms (P95={settled3D.P95DrawMs:F3} ms) | " +
+                $"PreviewMesh={preview3D.ActiveMesh} | PreviewDrawMedian={preview3D.MedianDrawMs:F3} ms (P95={preview3D.P95DrawMs:F3} ms) | " +
                 $"NavFrames={nav3D.Frames} | NavFrameP95={nav3D.FrameP95Ms:F2} ms | NavFrameMedian={nav3D.FrameMedianMs:F2} ms | " +
                 $"NavDrawMedian={nav3D.DrawMedianMs:F3} ms (P95={nav3D.DrawP95Ms:F3} ms) | " +
                 $"Previews={nav3D.Previews} | MeshRange={nav3D.MinMesh}..{nav3D.MaxMesh}");
@@ -1805,10 +1855,350 @@ public sealed class GpuHardwareTests
                 $"[Matched Draw 2D Quality Preset6] SettledDrawMedian={settled2D.MedianDrawMs:F3} ms (P95={settled2D.P95DrawMs:F3} ms) | " +
                 $"NavFrames={nav2D.Frames} | NavFrameP95={nav2D.FrameP95Ms:F2} ms | NavFrameMedian={nav2D.FrameMedianMs:F2} ms | " +
                 $"NavDrawMedian={nav2D.DrawMedianMs:F3} ms (P95={nav2D.DrawP95Ms:F3} ms) | " +
-                $"Previews={nav2D.Previews}");
+                $"Previews={nav2D.Previews} | Tris={app.LastSubmittedTriangleCount} | Used2DPlane={app.LastRenderUsed2DPlane}");
 
             Assert.AreEqual(GLEnum.NoError, gl.GetError());
         }, samples: 4, width: 1280, height: 720);
+    }
+
+    [TestMethod]
+    public unsafe void P1_TopDownPlane_MatchesCoordinatesColorsPickingAndSubmitsTwoTriangles()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"MandelbrotGpuP1-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        string bookmarkFile = Path.Combine(tempDir, "bookmarks.json");
+
+        try
+        {
+            GpuTestRunner.Run((gl, window, _) =>
+            {
+                using var app = new MandelbrotApp();
+                app.BookmarkFilePathOverride = bookmarkFile;
+                app.ScreenshotOutputDirectoryOverride = tempDir;
+                app.InitializeHeadless(gl, window);
+
+                static void PumpUntilPreviewOrDone(MandelbrotApp appInstance, IWindow hostWindow, bool waitForComplete)
+                {
+                    ulong startJob = appInstance.CurrentDisplayedFrame?.JobId ?? 0;
+                    for (int i = 0; i < 600; i++)
+                    {
+                        appInstance.StepHeadlessFrame(1.0 / 60.0);
+                        hostWindow.SwapBuffers();
+                        HeightFieldFrame? frame = appInstance.CurrentDisplayedFrame;
+                        if (waitForComplete)
+                        {
+                            if (!appInstance.GetHudSnapshot().IsComputing && frame is { IsComplete: true })
+                                return;
+                        }
+                        else if (frame != null && frame.JobId != startJob)
+                        {
+                            return;
+                        }
+                        Thread.Sleep(2);
+                    }
+                    Assert.Fail("Timed out waiting for P1 frame.");
+                }
+
+                // Record initial 3D camera state before entering 2D mode
+                app.ActiveCamera.Orbit(35f, -10f);
+                Matrix4x4 viewBefore2D = app.ActiveCamera.GetViewMatrix();
+                int fullMeshBefore2D = app.RenderMeshResolution;
+
+                // Enter 2D top-down mode -> filled draw uses 2 triangles
+                app.DispatchTestCommand(SilkKey.Space);
+                Assert.IsTrue(app.ActiveCamera.IsTopDownMode);
+                app.StepHeadlessFrame(1.0 / 60.0);
+                window.SwapBuffers();
+                Assert.IsTrue(app.LastRenderUsed2DPlane);
+                Assert.AreEqual(2, app.LastSubmittedTriangleCount);
+
+                // Independent of compute resolution changes via G (turn adaptive off, cycle G)
+                app.DispatchTestCommand(SilkKey.G);
+                PumpUntilPreviewOrDone(app, window, waitForComplete: true);
+                app.StepHeadlessFrame(1.0 / 60.0);
+                window.SwapBuffers();
+                Assert.IsTrue(app.LastRenderUsed2DPlane);
+                Assert.AreEqual(2, app.LastSubmittedTriangleCount);
+
+                // Wireframe (F) switches to mesh path (>2 triangles), toggling F back returns to 2 triangles
+                app.DispatchTestCommand(SilkKey.F);
+                app.StepHeadlessFrame(1.0 / 60.0);
+                window.SwapBuffers();
+                Assert.IsFalse(app.LastRenderUsed2DPlane);
+                Assert.IsTrue(app.LastSubmittedTriangleCount > 2);
+                app.DispatchTestCommand(SilkKey.F);
+                app.StepHeadlessFrame(1.0 / 60.0);
+                window.SwapBuffers();
+                Assert.IsTrue(app.LastRenderUsed2DPlane);
+                Assert.AreEqual(2, app.LastSubmittedTriangleCount);
+
+                // Capture rendered pixels on preview (Quality Preset 6) and settled full frame
+                while (app.CurrentPerformanceSettings.Profile != PerformanceProfile.Quality)
+                    app.DispatchTestCommand(SilkKey.N);
+                app.DispatchTestCommand(SilkKey.Number6);
+
+                // Wait for preview publication in 2D
+                bool sawPreview = false;
+                for (int i = 0; i < 400; i++)
+                {
+                    app.StepHeadlessFrame(1.0 / 60.0);
+                    window.SwapBuffers();
+                    if (app.CurrentDisplayedFrame is { IsPreview: true })
+                    {
+                        sawPreview = true;
+                        break;
+                    }
+                    Thread.Sleep(2);
+                }
+                Assert.IsTrue(sawPreview || app.CurrentDisplayedFrame is { IsComplete: true });
+                Assert.IsTrue(app.LastRenderUsed2DPlane);
+                Assert.AreEqual(2, app.LastSubmittedTriangleCount);
+
+                // Sample center pixel while preview/full is visible
+                PumpUntilPreviewOrDone(app, window, waitForComplete: true);
+                int fbW = window.FramebufferSize.X > 0 ? window.FramebufferSize.X : 512;
+                int fbH = window.FramebufferSize.Y > 0 ? window.FramebufferSize.Y : 512;
+                byte[] centerSample = new byte[4];
+                gl.Finish();
+                gl.ReadBuffer(ReadBufferMode.Back);
+                fixed (byte* ptr = centerSample)
+                {
+                    gl.ReadPixels(fbW / 2, fbH / 2, 1, 1, Silk.NET.OpenGL.PixelFormat.Bgra, PixelType.UnsignedByte, ptr);
+                }
+                // Center of Preset 6 should not match clear color (13, 5, 5)
+                Assert.IsTrue(centerSample[0] + centerSample[1] + centerSample[2] > 20, "Expected rendered 2D fractal color at center.");
+
+                // Exercise 2D pan, zoom, resize, bookmark save/load, click-to-center, and F12
+                double zoomBeforeNav = app.GetHudSnapshot().Zoom;
+                app.SetSyntheticHeldKey(SilkKey.D, true);
+                for (int i = 0; i < 12; i++)
+                {
+                    app.StepHeadlessFrame(1.0 / 60.0);
+                    window.SwapBuffers();
+                    Thread.Sleep(4);
+                }
+                app.SetSyntheticHeldKey(SilkKey.D, false);
+                app.DispatchTestCommand(SilkKey.KeypadAdd);
+                PumpUntilPreviewOrDone(app, window, waitForComplete: true);
+                double centerAfterPan = app.CurrentDisplayedFrame!.CenterX;
+                Assert.IsTrue(centerAfterPan > FractalCatalog.Definitions[0].Presets[5].CenterX);
+                Assert.IsTrue(app.CurrentDisplayedFrame.Zoom >= zoomBeforeNav);
+
+                // Pan 2D camera target and save bookmark, then reload via F9
+                app.ActiveCamera.Pan(-30f, -20f);
+                Vector3 saved2dTarget = app.ActiveCamera.Target;
+                app.DispatchTestCommand(SilkKey.B);
+
+                // Click-to-center (pick offset point on the 2D plane) + Resize + F12 capture
+                double prePickCenterX = app.CurrentDisplayedFrame.CenterX;
+                double prePickZoom = app.CurrentDisplayedFrame.Zoom;
+                app.QueueTestTerrainPick(new Vector2(window.Size.X * 0.68f, window.Size.Y * 0.42f), 2.0);
+                app.StepHeadlessFrame(1.0 / 60.0);
+                PumpUntilPreviewOrDone(app, window, waitForComplete: true);
+                Assert.AreNotEqual(prePickCenterX, app.CurrentDisplayedFrame.CenterX);
+                Assert.AreEqual(prePickZoom * 2.0, app.CurrentDisplayedFrame.Zoom, prePickZoom * 0.01);
+
+                app.TriggerTestResize(640, 480);
+                app.StepHeadlessFrame(1.0 / 60.0);
+                window.SwapBuffers();
+                Assert.AreEqual(2, app.LastSubmittedTriangleCount);
+
+                app.DispatchTestCommand(SilkKey.F12);
+                app.StepHeadlessFrame(1.0 / 60.0);
+                Assert.AreEqual(1, Directory.GetFiles(tempDir, "*.png").Length);
+                Assert.AreEqual(2, Directory.GetFiles(tempDir, "*.json").Length); // bookmarks.json + screenshot .json
+
+                // Load saved 2D bookmark -> verify 2D target restored cleanly
+                app.DispatchTestCommand(SilkKey.F9);
+                PumpUntilPreviewOrDone(app, window, waitForComplete: true);
+                Assert.IsTrue(app.ActiveCamera.IsTopDownMode);
+                Assert.AreEqual(saved2dTarget.X, app.ActiveCamera.Target.X, 1e-4f);
+                Assert.AreEqual(saved2dTarget.Z, app.ActiveCamera.Target.Z, 1e-4f);
+
+                // Switch back to 3D -> 3D view & full mesh preserved
+                app.DispatchTestCommand(SilkKey.Space);
+                Assert.IsFalse(app.ActiveCamera.IsTopDownMode);
+                app.StepHeadlessFrame(1.0 / 60.0);
+                window.SwapBuffers();
+                Assert.IsFalse(app.LastRenderUsed2DPlane);
+                Assert.IsTrue(app.LastSubmittedTriangleCount > 2);
+                Assert.AreEqual(viewBefore2D.M41, app.ActiveCamera.GetViewMatrix().M41, 1e-4f);
+                Assert.IsTrue(fullMeshBefore2D > 0);
+                Assert.AreEqual(GLEnum.NoError, gl.GetError());
+            }, samples: 4, width: 512, height: 512);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public unsafe void P2_PreviewMesh384_PreservesLightingPickingAndBoundedBufferReuse()
+    {
+        GpuTestRunner.Run((gl, window, _) =>
+        {
+            using var app = new MandelbrotApp();
+            app.InitializeHeadless(gl, window);
+
+            while (app.CurrentPerformanceSettings.Profile != PerformanceProfile.Quality)
+                app.DispatchTestCommand(SilkKey.N);
+
+            app.DispatchTestCommand(SilkKey.Number6);
+
+            bool sawPreview384 = false;
+            int expected384Tris = (384 - 1) * (384 - 1) * 2;
+            int expected1536Tris = (1536 - 1) * (1536 - 1) * 2;
+
+            // Pump until Preset 6 settles, observing 384 mesh on preview and 1536 mesh on completion
+            for (int i = 0; i < 600; i++)
+            {
+                app.StepHeadlessFrame(1.0 / 60.0);
+                window.SwapBuffers();
+                if (app.CurrentDisplayedFrame is { IsPreview: true })
+                {
+                    sawPreview384 = true;
+                    Assert.AreEqual(HeightFieldRenderer.CoarsePreviewMeshResolution, app.RenderMeshResolution);
+                    Assert.AreEqual(expected384Tris, app.LastSubmittedTriangleCount);
+                }
+                if (!app.GetHudSnapshot().IsComputing && app.CurrentDisplayedFrame is { IsComplete: true })
+                    break;
+                Thread.Sleep(2);
+            }
+
+            Assert.IsTrue(sawPreview384, "Expected Preset 6 preview to render with 384x384 mesh.");
+            Assert.AreEqual(1536, app.RenderMeshResolution);
+            Assert.AreEqual(expected1536Tris, app.LastSubmittedTriangleCount);
+
+            // Continuous held D navigation keeps previews at 384x384 and restores full 1536x1536 after release
+            app.SetSyntheticHeldKey(SilkKey.D, true);
+            int previewFrames = 0;
+            for (int i = 0; i < 100; i++)
+            {
+                app.StepHeadlessFrame(1.0 / 60.0);
+                window.SwapBuffers();
+                if (app.CurrentDisplayedFrame is { IsPreview: true })
+                {
+                    previewFrames++;
+                    Assert.AreEqual(384, app.RenderMeshResolution);
+                    Assert.AreEqual(expected384Tris, app.LastSubmittedTriangleCount);
+                }
+                Thread.Sleep(6);
+            }
+            app.SetSyntheticHeldKey(SilkKey.D, false);
+
+            HudSnapshot requested = app.GetHudSnapshot();
+            for (int i = 0; i < 1000; i++)
+            {
+                app.StepHeadlessFrame(1.0 / 60.0);
+                window.SwapBuffers();
+                if (!app.GetHudSnapshot().IsComputing &&
+                    app.CurrentDisplayedFrame is { IsComplete: true } complete &&
+                    Math.Abs(complete.CenterX - requested.CenterX) <= 1e-15)
+                {
+                    break;
+                }
+                Thread.Sleep(2);
+            }
+
+            Assert.IsTrue(previewFrames >= 2, $"Expected multiple 384x384 preview frames during movement, observed {previewFrames}.");
+            Assert.AreEqual(1536, app.RenderMeshResolution);
+            Assert.AreEqual(expected1536Tris, app.LastSubmittedTriangleCount);
+
+            // Verify lighting & depth-picking parity when drawing the exact same height field with 384 vs 1536 mesh
+            app.DispatchTestCommand(SilkKey.Number1);
+            for (int i = 0; i < 200; i++)
+            {
+                app.StepHeadlessFrame(1.0 / 60.0);
+                if (!app.GetHudSnapshot().IsComputing && app.CurrentDisplayedFrame is { IsComplete: true })
+                    break;
+                Thread.Sleep(2);
+            }
+
+            HeightFieldFrame? settledFrame = app.CurrentDisplayedFrame;
+            Assert.IsNotNull(settledFrame);
+
+            uint prog384 = CreateTerrainProgram(gl);
+            try
+            {
+                using var testRenderer = new HeightFieldRenderer(gl, prog384);
+                testRenderer.UploadPalette(ColorPalette.GeneratePalette(0));
+                int fbW = window.FramebufferSize.X > 0 ? window.FramebufferSize.X : 640;
+                int fbH = window.FramebufferSize.Y > 0 ? window.FramebufferSize.Y : 480;
+                gl.Viewport(0, 0, (uint)fbW, (uint)fbH);
+
+                var cam = new Camera();
+                cam.Orbit(25f, -5f);
+                Matrix4x4 view = cam.GetViewMatrix();
+                Matrix4x4 proj = cam.GetActiveProjectionMatrix((float)fbW / fbH);
+                Vector3 lightDir = Vector3.Normalize(new Vector3(0.5f, 1.0f, 0.3f));
+
+                byte[] SampleCenterAndReadPick(int meshRes, out double pickedX, out double pickedY)
+                {
+                    testRenderer.SetRenderMeshResolution(meshRes);
+                    gl.Clear(ClearBufferMask.ColorBufferBit | ClearBufferMask.DepthBufferBit);
+                    testRenderer.Render(
+                        Matrix4x4.Identity, view, proj, lightDir, cam.Position,
+                        settledFrame, 0.72f, ColorPalette.GetPaletteCycles(0), ShadingMode.Full, false);
+                    gl.Finish();
+
+                    byte[] sample = new byte[fbW * fbH * 4];
+                    gl.PixelStore(PixelStoreParameter.PackAlignment, 1);
+                    gl.ReadBuffer(ReadBufferMode.Back);
+                    fixed (byte* p = sample)
+                    {
+                        gl.ReadPixels(0, 0, (uint)fbW, (uint)fbH, Silk.NET.OpenGL.PixelFormat.Bgra, PixelType.UnsignedByte, p);
+                    }
+
+                    int px = (int)(fbW * 0.56);
+                    int py = (int)(fbH * 0.52);
+                    float depth = 1f;
+                    gl.ReadPixels(px, py, 1, 1, Silk.NET.OpenGL.PixelFormat.DepthComponent, PixelType.Float, &depth);
+                    float ndcX = (2f * px / fbW) - 1f;
+                    float ndcY = (2f * py / fbH) - 1f;
+                    float ndcZ = (depth * 2f) - 1f;
+                    Assert.IsTrue(TerrainRayPicker.TryUnprojectNdc(ndcX, ndcY, ndcZ, view * proj, out Vector3 worldPos));
+                    Assert.IsTrue(TerrainRayPicker.TryMapWorldXZToFractal(
+                        worldPos, settledFrame.Width, settledFrame.Height,
+                        settledFrame.CenterX, settledFrame.CenterY, settledFrame.Zoom,
+                        out pickedX, out pickedY));
+                    return sample;
+                }
+
+                byte[] img384 = SampleCenterAndReadPick(384, out double pick384X, out double pick384Y);
+                byte[] img1536 = SampleCenterAndReadPick(1536, out double pick1536X, out double pick1536Y);
+
+                Assert.AreEqual(pick1536X, pick384X, 0.02, "Depth picking diverged across preview/full mesh.");
+                Assert.AreEqual(pick1536Y, pick384Y, 0.02, "Depth picking diverged across preview/full mesh.");
+
+                double sumLumaDiff = 0.0;
+                int count = fbW * fbH;
+                for (int i = 0; i < img384.Length; i += 4)
+                {
+                    double l1 = (0.114 * img384[i] + 0.587 * img384[i + 1] + 0.299 * img384[i + 2]) / 255.0;
+                    double l2 = (0.114 * img1536[i] + 0.587 * img1536[i + 1] + 0.299 * img1536[i + 2]) / 255.0;
+                    sumLumaDiff += Math.Abs(l1 - l2);
+                }
+                double meanLumaDiff = sumLumaDiff / count;
+                Assert.IsTrue(meanLumaDiff < 0.05, $"Expected smooth lighting continuity between 384 and 1536 meshes, mean luma diff={meanLumaDiff:F4}.");
+
+                // Cycle multiple mesh resolutions & preview/full switches and verify LRU cache stays bounded
+                int[] seq = [384, 512, 768, 1024, 1536, 2048, 384, 1536, 2048];
+                foreach (int r in seq)
+                {
+                    testRenderer.SetRenderMeshResolution(r);
+                    Assert.IsTrue(testRenderer.CachedMeshCount <= 4, $"Mesh cache exceeded LRU cap: {testRenderer.CachedMeshCount}");
+                }
+            }
+            finally
+            {
+                gl.DeleteProgram(prog384);
+            }
+
+            Assert.IsTrue(app.CachedRenderMeshCount <= 4);
+            Assert.AreEqual(GLEnum.NoError, gl.GetError());
+        }, samples: 4, width: 640, height: 480);
     }
 
     private static void AssertMatchesCpuReference(

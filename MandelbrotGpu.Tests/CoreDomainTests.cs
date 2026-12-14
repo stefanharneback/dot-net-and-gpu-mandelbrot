@@ -431,6 +431,27 @@ public sealed class CoreDomainTests
     }
 
     [TestMethod]
+    public void ResolveEffectiveMeshResolution_Uses384ForPreviewsAndRestoresFullMesh()
+    {
+        var previewFrame = new HeightFieldFrame(null, 192, 192, "AUTO: DF64", 1.0, 0.2, 0.0, 0)
+        {
+            IsPreview = true,
+            IsComplete = false
+        };
+        var completeFrame = new HeightFieldFrame(null, 2048, 2048, "AUTO: DF64", 1.0, 0.2, 0.0, 0)
+        {
+            IsPreview = false,
+            IsComplete = true
+        };
+
+        Assert.AreEqual(384, HeightFieldRenderer.ResolveEffectiveMeshResolution(1536, previewFrame));
+        Assert.AreEqual(384, HeightFieldRenderer.ResolveEffectiveMeshResolution(768, previewFrame));
+        Assert.AreEqual(256, HeightFieldRenderer.ResolveEffectiveMeshResolution(256, previewFrame));
+        Assert.AreEqual(1536, HeightFieldRenderer.ResolveEffectiveMeshResolution(1536, completeFrame));
+        Assert.AreEqual(1536, HeightFieldRenderer.ResolveEffectiveMeshResolution(1536, null));
+    }
+
+    [TestMethod]
     public void ValidateGraphicsCapabilities_ChecksVertexShaderStorageBlocksAndVersion()
     {
         MandelbrotApp.ValidateGraphicsCapabilities(4, 3, 1, "4.3.0", "TestVendor", "TestGpu");

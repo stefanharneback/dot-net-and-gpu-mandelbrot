@@ -65,9 +65,20 @@ public sealed class ShaderInvariantTests
         string vertex = Shaders.TerrainVertexShader;
         Assert.IsTrue(vertex.Contains("MinMaxBuffer", StringComparison.Ordinal));
         Assert.IsTrue(vertex.Contains("normalizeHeight(", StringComparison.Ordinal));
+        Assert.IsTrue(vertex.Contains("(uvR.x - uvL.x) * 2.0", StringComparison.Ordinal));
+        Assert.IsTrue(vertex.Contains("(uvU.y - uvD.y) * 2.0", StringComparison.Ordinal));
+        Assert.IsFalse(vertex.Contains("uGridStep", StringComparison.Ordinal));
         Assert.IsFalse(vertex.Contains("inverse(uModel)", StringComparison.Ordinal));
 
         string fragment = Shaders.TerrainFragmentShader;
         Assert.IsTrue(fragment.Contains("vValue <= 0.0", StringComparison.Ordinal));
+
+        string topDownVs = Shaders.TopDownVertexShader;
+        string topDownFs = Shaders.TopDownFragmentShader;
+        Assert.IsTrue(topDownVs.TrimStart().StartsWith("#version 430 core", StringComparison.Ordinal));
+        Assert.IsTrue(topDownVs.Contains("vec4(aBaseXZ.x, 0.0, aBaseXZ.y, 1.0)", StringComparison.Ordinal));
+        Assert.IsTrue(topDownFs.TrimStart().StartsWith("#version 430 core", StringComparison.Ordinal));
+        Assert.IsTrue(topDownFs.Contains("MinMaxBuffer", StringComparison.Ordinal));
+        Assert.IsTrue(topDownFs.Contains("uLinearOutput", StringComparison.Ordinal));
     }
 }
