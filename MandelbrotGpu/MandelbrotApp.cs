@@ -114,9 +114,14 @@ public sealed class MandelbrotApp : IDisposable
     private HudSnapshot _hudSnapshot;
     private long _lastActivityTimestamp = Stopwatch.GetTimestamp();
     private bool _activeRecomputeHeavy;
+    private bool _hardInvalidationPending;
     private bool _screenshotPending;
     private int _bookmarkCycleIndex = -1;
     private string _lastNotification = "Ready";
+    private bool _ownsWindowResources = true;
+    private readonly HashSet<Key> _syntheticHeldNavKeys = new();
+
+    internal string? BookmarkFilePathOverride { get; set; }
 
     public MandelbrotApp()
     {
@@ -178,6 +183,32 @@ public sealed class MandelbrotApp : IDisposable
                 _iterationController.CenterY,
                 _iterationController.Zoom,
                 CurrentPrecisionMode));
+
+    internal HeightFieldFrame? CurrentDisplayedFrame => _currentFrame;
+
+    internal int LiveComputeSurfaceCount => _compute?.LiveSurfaceCount ?? 0;
+
+    internal Camera ActiveCamera => _camera;
+
+    internal void SetSyntheticHeldKey(Key key, bool held)
+    {
+        if (held)
+            _syntheticHeldNavKeys.Add(key);
+        else
+            _syntheticHeldNavKeys.Remove(key);
+    }
+
+    internal void ClearSyntheticHeldKeys() => _syntheticHeldNavKeys.Clear();
+
+    internal void DispatchTestCommand(Key key, bool shift = false) =>
+        HandleCommand(new AppCommand(key, shift, InputSource.MainWindow));
+
+    internal void StepHeadlessFrame(double deltaTime, bool render = true)
+    {
+        OnUpdate(deltaTime);
+        if (render)
+            OnRender(deltaTime);
+    }
 
     public HudSnapshot GetHudSnapshot() => Volatile.Read(ref _hudSnapshot);
 
@@ -265,6 +296,7 @@ public sealed class MandelbrotApp : IDisposable
 
     public void Run()
     {
+        _ownsWindowResources = true;
         _startupLayout = CalculateStartupLayout();
 
         var options = WindowOptions.Default;
@@ -290,9 +322,21 @@ public sealed class MandelbrotApp : IDisposable
         _window.Run();
     }
 
+    internal void InitializeHeadless(GL gl, IWindow window)
+    {
+        _ownsWindowResources = false;
+        _window = window;
+        InitializeGraphicsAndState(gl, enableInput: false, enableHud: false);
+    }
+
     private void OnLoad()
     {
-        _gl = _window.CreateOpenGL();
+        InitializeGraphicsAndState(_window.CreateOpenGL(), enableInput: true, enableHud: true);
+    }
+
+    private void InitializeGraphicsAndState(GL gl, bool enableInput, bool enableHud)
+    {
+        _gl = gl;
         CaptureGraphicsInfo();
         ValidateGraphicsCapabilities();
 
@@ -303,7 +347,8 @@ public sealed class MandelbrotApp : IDisposable
                 $"Details saved at: {breadcrumbPath}");
         }
 
-        _input = _window.CreateInput();
+        if (enableInput)
+            _input = _window.CreateInput();
 
         _gl.Enable(EnableCap.DepthTest);
         _gl.Enable(EnableCap.Blend);
@@ -329,13 +374,17 @@ public sealed class MandelbrotApp : IDisposable
         _paletteDirty = false;
 
         CreateGridOverlay();
-        SetupInput();
-        ApplyRuntimePerformanceSettings(logToConsole: false);
+        if (enableInput)
+            SetupInput();
+
+        ApplyRuntimePerformanceSettings(logToConsole: false, enableHud: enableHud);
         BeginRecomputeFractal(synchronous: true);
         PublishHudSnapshot();
-        UpdateHudVisibility();
-
-        PrintControls();
+        if (enableHud)
+        {
+            UpdateHudVisibility();
+            PrintControls();
+        }
     }
 
     private void SetupInput()
@@ -455,7 +504,7 @@ public sealed class MandelbrotApp : IDisposable
             double factor = Math.Pow(1.2, scroll.Y);
             _iterationController.ZoomBy(factor);
             SyncComputeFromController();
-            MarkDirty(preservePreset: false);
+            MarkDirty(preservePreset: false, hardInvalidation: false);
             PublishHudSnapshot();
             return;
         }
@@ -504,7 +553,7 @@ public sealed class MandelbrotApp : IDisposable
 
     private bool IsNavKeyActive(Key key)
     {
-        if (_pendingNavTaps.Contains(key))
+        if (_syntheticHeldNavKeys.Contains(key) || _pendingNavTaps.Contains(key))
             return true;
 
         if (_input == null)
@@ -543,6 +592,8 @@ public sealed class MandelbrotApp : IDisposable
             {
                 _metricsTracker.RecordPendingInput(Stopwatch.GetTimestamp());
                 _needsRecompute = true;
+                if (!IsContinuousNavKey(command.Key))
+                    _hardInvalidationPending = true;
             }
 
             switch (command.Key)
@@ -731,8 +782,23 @@ public sealed class MandelbrotApp : IDisposable
 
         if (_needsRecompute)
         {
-            BeginRecomputeFractal();
-            stateChanged = true;
+            bool canCoalesce = !_hardInvalidationPending &&
+                               _compute.HasPendingCompute &&
+                               _compute.IsAwaitingInitialFrame;
+            if (canCoalesce)
+            {
+                StepRecomputeFractal();
+                if (!_compute.HasPendingCompute || !_compute.IsAwaitingInitialFrame)
+                    BeginRecomputeFractal();
+
+                UpdateWindowTitle();
+                stateChanged = true;
+            }
+            else
+            {
+                BeginRecomputeFractal();
+                stateChanged = true;
+            }
         }
         else if (_compute.HasPendingCompute)
         {
@@ -1120,6 +1186,7 @@ public sealed class MandelbrotApp : IDisposable
         ulong jobId = _compute.BeginCompute();
         _metricsTracker.OnJobStarted(jobId, now);
         _needsRecompute = false;
+        _hardInvalidationPending = false;
 
         if (synchronous)
         {
@@ -1240,6 +1307,7 @@ public sealed class MandelbrotApp : IDisposable
         _iterationController.SwitchFractal(fractalIndex);
         SyncComputeFromController();
         _needsRecompute = true;
+        _hardInvalidationPending = true;
 
         if (logToConsole)
             Console.WriteLine($"Fractal set: {CurrentFractalName} | {CurrentPresetName} | {CurrentFractalParameterSummary}");
@@ -1250,7 +1318,7 @@ public sealed class MandelbrotApp : IDisposable
         _performanceSettings = PerformanceSettings.Create(profile);
         _resolutionTierIndex = GetDefaultTierIndex(profile);
         ApplyResolutionTier(_resolutionTierIndex);
-        ApplyRuntimePerformanceSettings(logToConsole: false);
+        ApplyRuntimePerformanceSettings(logToConsole: false, enableHud: _ownsWindowResources);
 
         Console.WriteLine(
             $"Profile: {profile} | Compute: {_performanceSettings.ComputeResolution} | Render: {_performanceSettings.RenderMeshResolution} | " +
@@ -1361,7 +1429,7 @@ public sealed class MandelbrotApp : IDisposable
         Console.WriteLine($"HUD: {(enabled ? "ON" : "OFF")}");
     }
 
-    private void ApplyRuntimePerformanceSettings(bool logToConsole = true)
+    private void ApplyRuntimePerformanceSettings(bool logToConsole = true, bool enableHud = true)
     {
         if (_isClosing)
             return;
@@ -1377,7 +1445,8 @@ public sealed class MandelbrotApp : IDisposable
                 _gl.Disable(EnableCap.Multisample);
         }
 
-        UpdateHudVisibility();
+        if (enableHud)
+            UpdateHudVisibility();
 
         if (logToConsole)
         {
@@ -1586,16 +1655,25 @@ public sealed class MandelbrotApp : IDisposable
         if (_wroteDispatchBreadcrumb)
             AppDiagnostics.TryWriteDispatchBreadcrumb("CleanExit", BuildDiagnosticSnapshot());
 
+        DisposeGraphicsResources();
+    }
+
+    private void DisposeGraphicsResources()
+    {
         _compute?.Dispose();
         _timerQueries?.Dispose();
         _terrainRenderer?.Dispose();
 
         if (_gl != null)
         {
-            _gl.DeleteVertexArray(_gridVao);
-            _gl.DeleteBuffer(_gridVbo);
-            _gl.DeleteProgram(_terrainShaderProgram);
-            _gl.DeleteProgram(_gridShaderProgram);
+            if (_gridVao != 0) _gl.DeleteVertexArray(_gridVao);
+            if (_gridVbo != 0) _gl.DeleteBuffer(_gridVbo);
+            if (_terrainShaderProgram != 0) _gl.DeleteProgram(_terrainShaderProgram);
+            if (_gridShaderProgram != 0) _gl.DeleteProgram(_gridShaderProgram);
+            _gridVao = 0;
+            _gridVbo = 0;
+            _terrainShaderProgram = 0;
+            _gridShaderProgram = 0;
         }
     }
 
@@ -1749,13 +1827,15 @@ public sealed class MandelbrotApp : IDisposable
         _iterationController.MarkCustom();
     }
 
-    private void MarkDirty(bool preservePreset = true)
+    private void MarkDirty(bool preservePreset = true, bool hardInvalidation = true)
     {
         if (!preservePreset)
             MarkPresetCustom();
 
         _metricsTracker.RecordPendingInput(Stopwatch.GetTimestamp());
         _needsRecompute = true;
+        if (hardInvalidation)
+            _hardInvalidationPending = true;
     }
 
     private StartupLayout CalculateStartupLayout()
@@ -1869,7 +1949,10 @@ public sealed class MandelbrotApp : IDisposable
     {
         _isClosing = true;
         CloseHudWindows();
+        if (!_ownsWindowResources)
+            DisposeGraphicsResources();
         _input?.Dispose();
-        _window?.Dispose();
+        if (_ownsWindowResources)
+            _window?.Dispose();
     }
 }

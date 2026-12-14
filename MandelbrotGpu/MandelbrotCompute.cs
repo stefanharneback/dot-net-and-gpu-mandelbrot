@@ -415,6 +415,10 @@ public sealed class MandelbrotCompute : IDisposable
     private nuint _orbitStateCapacityBytes;
 
     internal uint LastDispatchedProgramHandle { get; private set; }
+    internal ulong ActiveJobId => _activeJob?.JobId ?? 0;
+    internal bool IsAwaitingInitialFrame => _activeJob != null &&
+        ((_activeJob.PreviewPlan != null && !_activeJob.PreviewPublished) ||
+         (_activeJob.Plan.TotalPasses == 1 && !_activeJob.PreviewPublished));
 
     private HeightFieldSurface? _publishedSurface;
     private HeightFieldSurface? _cachedPreviewSurface;

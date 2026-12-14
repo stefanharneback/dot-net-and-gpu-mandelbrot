@@ -3,6 +3,7 @@ using System.IO;
 using System.Numerics;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Silk.NET.OpenGL;
+using SilkKey = Silk.NET.Input.Key;
 
 namespace MandelbrotGpu.Tests;
 
@@ -1182,6 +1183,172 @@ public sealed class GpuHardwareTests
         }
 
         Assert.AreEqual(GLEnum.NoError, gl.GetError());
+    }
+
+    [TestMethod]
+    public void F2_ContinuousNavigation_PublishesMultiplePreviewsAndHandlesZoomAndSwitches()
+    {
+        GpuTestRunner.Run((gl, window, _) =>
+        {
+            using var app = new MandelbrotApp();
+            app.InitializeHeadless(gl, window);
+
+            // Switch Latency -> Balanced -> Quality and enable Preset 6 (2048x2048)
+            while (app.CurrentPerformanceSettings.Profile != PerformanceProfile.Quality)
+                app.DispatchTestCommand(SilkKey.N);
+
+            Assert.IsTrue(app.AdaptiveResolutionEnabled);
+            app.DispatchTestCommand(SilkKey.Number6);
+
+            const double dt = 1.0 / 60.0;
+            static (double PreviewMs, double CompleteMs) PumpToCompletion(MandelbrotApp appInstance, double stepDt)
+            {
+                long startTs = Stopwatch.GetTimestamp();
+                double previewMs = -1.0;
+                ulong initialJobId = appInstance.CurrentDisplayedFrame?.JobId ?? 0;
+
+                for (int i = 0; i < 4000; i++)
+                {
+                    appInstance.StepHeadlessFrame(stepDt);
+                    HeightFieldFrame? displayed = appInstance.CurrentDisplayedFrame;
+                    if (previewMs < 0.0 && displayed != null && displayed.JobId != initialJobId && displayed.IsPreview)
+                        previewMs = Stopwatch.GetElapsedTime(startTs).TotalMilliseconds;
+
+                    HudSnapshot snap = appInstance.GetHudSnapshot();
+                    if (!snap.IsComputing && displayed is { IsComplete: true } && displayed.JobId != initialJobId)
+                    {
+                        double completeMs = Stopwatch.GetElapsedTime(startTs).TotalMilliseconds;
+                        if (previewMs < 0.0)
+                            previewMs = completeMs;
+                        return (previewMs, completeMs);
+                    }
+
+                    Thread.Sleep(4);
+                }
+
+                Assert.Fail("Timed out waiting for headless compute completion.");
+                return (0.0, 0.0);
+            }
+
+            (double autoPreviewMs, double autoCompleteMs) = PumpToCompletion(app, dt);
+            Assert.IsNotNull(app.CurrentDisplayedFrame);
+            Assert.AreEqual(2048, app.CurrentDisplayedFrame.Width);
+            Assert.IsTrue(app.CurrentDisplayedFrame.PrecisionMode.Contains("DF64", StringComparison.Ordinal),
+                $"Expected Auto Quality Preset 6 to resolve DF64, got '{app.CurrentDisplayedFrame.PrecisionMode}'.");
+            Console.WriteLine(
+                $"[Quality Benchmark] Preset6 2048x2048 {app.CurrentDisplayedFrame.PrecisionMode} | " +
+                $"Preview={autoPreviewMs:F1} ms | Complete={autoCompleteMs:F1} ms");
+
+            // Measure Forced FP64 on the same Quality Preset 6 2048x2048 view
+            while (app.CurrentPrecisionMode != PrecisionMode.ForceFP64)
+                app.DispatchTestCommand(SilkKey.M);
+            (double fp64PreviewMs, double fp64CompleteMs) = PumpToCompletion(app, dt);
+            Console.WriteLine(
+                $"[Quality Benchmark] Preset6 2048x2048 {app.CurrentDisplayedFrame!.PrecisionMode} | " +
+                $"Preview={fp64PreviewMs:F1} ms | Complete={fp64CompleteMs:F1} ms");
+
+            // Restore Auto (DF64) and let Preset 6 settle before continuous navigation checks
+            while (app.CurrentPrecisionMode != PrecisionMode.Auto)
+                app.DispatchTestCommand(SilkKey.M);
+            PumpToCompletion(app, dt);
+
+            // Hold D continuously: verify multiple distinct previews publish with advancing CenterX while moving
+            var previewCenters = new List<double>();
+            ulong lastSeenPreviewJob = app.CurrentDisplayedFrame!.JobId;
+            app.SetSyntheticHeldKey(SilkKey.D, true);
+            for (int step = 0; step < 120; step++)
+            {
+                app.StepHeadlessFrame(dt);
+                HeightFieldFrame? cur = app.CurrentDisplayedFrame;
+                if (cur != null && cur.JobId != lastSeenPreviewJob)
+                {
+                    lastSeenPreviewJob = cur.JobId;
+                    previewCenters.Add(cur.CenterX);
+                }
+                Assert.IsTrue(app.LiveComputeSurfaceCount <= 6, $"Live surface count exceeded bound: {app.LiveComputeSurfaceCount}");
+                Thread.Sleep(8);
+            }
+
+            // Release D and wait for full completion matching the latest requested coordinates
+            app.SetSyntheticHeldKey(SilkKey.D, false);
+            HudSnapshot requestedAfterRelease = app.GetHudSnapshot();
+            for (int step = 0; step < 2000; step++)
+            {
+                app.StepHeadlessFrame(dt);
+                HeightFieldFrame? cur = app.CurrentDisplayedFrame;
+                if (cur != null && cur.JobId != lastSeenPreviewJob && cur.IsPreview)
+                {
+                    lastSeenPreviewJob = cur.JobId;
+                    previewCenters.Add(cur.CenterX);
+                }
+                if (!app.GetHudSnapshot().IsComputing && cur is { IsComplete: true } && Math.Abs(cur.CenterX - requestedAfterRelease.CenterX) <= 1e-15)
+                    break;
+                Thread.Sleep(4);
+            }
+
+            Assert.IsTrue(previewCenters.Count >= 2, $"Expected multiple previews during continuous D pan, observed {previewCenters.Count}.");
+            for (int i = 1; i < previewCenters.Count; i++)
+                Assert.IsTrue(previewCenters[i] > previewCenters[i - 1], "Expected preview CenterX to advance monotonically while holding D.");
+
+            HeightFieldFrame settledAfterPan = app.CurrentDisplayedFrame!;
+            Assert.IsTrue(settledAfterPan.IsComplete);
+            Assert.AreEqual(requestedAfterRelease.CenterX, settledAfterPan.CenterX, 1e-15);
+            Assert.AreEqual(requestedAfterRelease.CenterY, settledAfterPan.CenterY, 1e-15);
+            Assert.AreEqual(requestedAfterRelease.Zoom, settledAfterPan.Zoom, 1e-9);
+
+            // Continuous zoom (+), then switch fractal (T -> Julia) and resolution tier (G) mid-movement
+            app.SetSyntheticHeldKey(SilkKey.KeypadAdd, true);
+            for (int step = 0; step < 15; step++)
+            {
+                app.StepHeadlessFrame(dt);
+                Thread.Sleep(4);
+            }
+
+            app.DispatchTestCommand(SilkKey.T); // Switch to Julia immediately (hard invalidation)
+            app.DispatchTestCommand(SilkKey.G); // Cycle resolution tier immediately (hard invalidation)
+            int expectedResolution = app.ComputeResolution;
+            bool seenJulia = false;
+
+            for (int step = 0; step < 10; step++)
+            {
+                app.StepHeadlessFrame(dt);
+                if (app.CurrentDisplayedFrame is { } displayedAfterSwitch)
+                {
+                    if (displayedAfterSwitch.FractalType == FractalKind.Julia)
+                        seenJulia = true;
+                    else if (seenJulia)
+                        Assert.Fail("Superseded Mandelbrot job replaced switched Julia view during zoom.");
+                }
+                Thread.Sleep(4);
+            }
+
+            app.SetSyntheticHeldKey(SilkKey.KeypadAdd, false);
+            for (int step = 0; step < 2000; step++)
+            {
+                app.StepHeadlessFrame(dt);
+                HeightFieldFrame? cur = app.CurrentDisplayedFrame;
+                if (cur != null)
+                {
+                    if (cur.FractalType == FractalKind.Julia)
+                        seenJulia = true;
+                    else if (seenJulia)
+                        Assert.Fail("Superseded Mandelbrot job replaced switched Julia view after release.");
+                }
+
+                if (!app.GetHudSnapshot().IsComputing && cur is { IsComplete: true, FractalType: FractalKind.Julia })
+                    break;
+                Thread.Sleep(4);
+            }
+
+            Assert.IsTrue(seenJulia, "Expected switched Julia view to publish cleanly.");
+
+            HeightFieldFrame finalFrame = app.CurrentDisplayedFrame!;
+            Assert.IsTrue(finalFrame.IsComplete);
+            Assert.AreEqual(FractalKind.Julia, finalFrame.FractalType);
+            Assert.AreEqual(expectedResolution, finalFrame.Width);
+            Assert.IsTrue(app.LiveComputeSurfaceCount <= 6, $"Live surface count did not stabilize: {app.LiveComputeSurfaceCount}");
+            Assert.AreEqual(GLEnum.NoError, gl.GetError());
+        });
     }
 
     private static void AssertMatchesCpuReference(
