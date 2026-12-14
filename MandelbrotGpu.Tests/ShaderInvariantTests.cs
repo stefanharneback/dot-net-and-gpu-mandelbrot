@@ -83,5 +83,13 @@ public sealed class ShaderInvariantTests
         Assert.IsTrue(topDownFs.TrimStart().StartsWith("#version 430 core", StringComparison.Ordinal));
         Assert.IsTrue(topDownFs.Contains("MinMaxBuffer", StringComparison.Ordinal));
         Assert.IsTrue(topDownFs.Contains("uLinearOutput", StringComparison.Ordinal));
+
+        string downVs = Shaders.DownsampleVertexShader;
+        string downFs = Shaders.DownsampleFragmentShader;
+        Assert.IsTrue(downVs.TrimStart().StartsWith("#version 430 core", StringComparison.Ordinal));
+        Assert.IsTrue(downVs.Contains("gl_VertexID", StringComparison.Ordinal));
+        Assert.IsTrue(downFs.TrimStart().StartsWith("#version 430 core", StringComparison.Ordinal));
+        Assert.IsTrue(downFs.Contains("texelFetch", StringComparison.Ordinal));
+        Assert.IsTrue(downFs.Contains("1.0 / 2.2", StringComparison.Ordinal));
     }
 }

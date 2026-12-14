@@ -338,11 +338,79 @@ void main()
 #version 330 core
 
 in vec3 vColor;
+uniform int uLinearOutput;
 out vec4 FragColor;
 
 void main()
 {
-    FragColor = vec4(vColor, 0.4);
+    vec3 col = uLinearOutput != 0 ? pow(max(vColor, vec3(0.0)), vec3(2.2)) : vColor;
+    FragColor = vec4(col, 0.4);
+}
+";
+
+    public const string DownsampleVertexShader = @"
+#version 430 core
+
+out vec2 vUv;
+
+void main()
+{
+    float x = float((gl_VertexID & 1) << 2) - 1.0;
+    float y = float((gl_VertexID & 2) << 1) - 1.0;
+    vUv = vec2(x, y) * 0.5 + 0.5;
+    gl_Position = vec4(x, y, 0.0, 1.0);
+}
+";
+
+    public const string DownsampleFragmentShader = @"
+#version 430 core
+
+in vec2 vUv;
+
+uniform sampler2D uSourceColor;
+uniform ivec2 uSrcSize;
+uniform ivec2 uDstSize;
+uniform ivec2 uScale;
+uniform int uExactBox;
+
+out vec4 FragColor;
+
+void main()
+{
+    vec3 linearAvg = vec3(0.0);
+
+    if (uExactBox != 0 && uScale.x > 0 && uScale.y > 0)
+    {
+        ivec2 dstCoord = ivec2(gl_FragCoord.xy);
+        ivec2 maxSrc = max(uSrcSize - ivec2(1), ivec2(0));
+        vec3 sum = vec3(0.0);
+        for (int sy = 0; sy < uScale.y; sy++)
+        {
+            for (int sx = 0; sx < uScale.x; sx++)
+            {
+                ivec2 sampleCoord = clamp(dstCoord * uScale + ivec2(sx, sy), ivec2(0), maxSrc);
+                sum += texelFetch(uSourceColor, sampleCoord, 0).rgb;
+            }
+        }
+        linearAvg = sum / float(uScale.x * uScale.y);
+    }
+    else
+    {
+        vec2 invSrc = 1.0 / max(vec2(uSrcSize), vec2(1.0));
+        vec2 baseUv = gl_FragCoord.xy / max(vec2(uDstSize), vec2(1.0));
+        vec2 halfStep = invSrc * 0.5;
+        vec2 minUv = halfStep;
+        vec2 maxUv = vec2(1.0) - halfStep;
+
+        vec3 c0 = texture(uSourceColor, clamp(baseUv + vec2(-halfStep.x, -halfStep.y), minUv, maxUv)).rgb;
+        vec3 c1 = texture(uSourceColor, clamp(baseUv + vec2( halfStep.x, -halfStep.y), minUv, maxUv)).rgb;
+        vec3 c2 = texture(uSourceColor, clamp(baseUv + vec2(-halfStep.x,  halfStep.y), minUv, maxUv)).rgb;
+        vec3 c3 = texture(uSourceColor, clamp(baseUv + vec2( halfStep.x,  halfStep.y), minUv, maxUv)).rgb;
+        linearAvg = 0.25 * (c0 + c1 + c2 + c3);
+    }
+
+    vec3 encoded = pow(max(linearAvg, vec3(0.0)), vec3(1.0 / 2.2));
+    FragColor = vec4(encoded, 1.0);
 }
 ";
 

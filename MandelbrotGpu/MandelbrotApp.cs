@@ -60,6 +60,8 @@ public sealed class MandelbrotApp : IDisposable
     private uint _gridVbo;
     private int _gridVertexCount;
     private int _gridViewProjectionLocation;
+    private int _gridLinearOutputLocation;
+    private SupersampledCaptureTarget? _supersampledCapture;
 
     private PerformanceSettings _performanceSettings;
     private int _resolutionTierIndex;
@@ -117,6 +119,7 @@ public sealed class MandelbrotApp : IDisposable
     private bool _activeRecomputeHeavy;
     private bool _hardInvalidationPending;
     private bool _screenshotPending;
+    private bool _screenshotSupersampled;
     private int _bookmarkCycleIndex = -1;
     private string _lastNotification = "Ready";
     private bool _ownsWindowResources = true;
@@ -125,6 +128,18 @@ public sealed class MandelbrotApp : IDisposable
     internal string? BookmarkFilePathOverride { get; set; }
 
     internal string? ScreenshotOutputDirectoryOverride { get; set; }
+
+    internal string? LastScreenshotPngPath { get; private set; }
+
+    internal string? LastScreenshotMetadataPath { get; private set; }
+
+    internal double LastScreenshotCaptureMs { get; private set; }
+
+    internal long LastScreenshotAllocatedGpuBytes { get; private set; }
+
+    internal bool LastScreenshotSupersampled { get; private set; }
+
+    internal int SupersampledAllocationGeneration => _supersampledCapture?.AllocationGeneration ?? 0;
 
     public MandelbrotApp()
     {
@@ -208,7 +223,10 @@ public sealed class MandelbrotApp : IDisposable
     internal void TriggerTestResize(int width, int height)
     {
         if (_window != null)
+        {
             _window.Size = new Vector2D<int>(width, height);
+            _window.DoEvents();
+        }
         OnResize(new Vector2D<int>(width, height));
     }
 
@@ -407,6 +425,7 @@ public sealed class MandelbrotApp : IDisposable
         _topDownShaderProgram = CreateShaderProgram(Shaders.TopDownVertexShader, Shaders.TopDownFragmentShader);
         _gridShaderProgram = CreateShaderProgram(Shaders.GridVertexShader, Shaders.GridFragmentShader);
         _gridViewProjectionLocation = _gl.GetUniformLocation(_gridShaderProgram, "uViewProjection");
+        _gridLinearOutputLocation = _gl.GetUniformLocation(_gridShaderProgram, "uLinearOutput");
 
         _terrainRenderer = new HeightFieldRenderer(_gl, _terrainShaderProgram, _topDownShaderProgram);
         _terrainRenderer.SetRenderMeshResolution(_performanceSettings.RenderMeshResolution);
@@ -738,9 +757,11 @@ public sealed class MandelbrotApp : IDisposable
 
             case Key.F12:
                 _screenshotPending = true;
+                _screenshotSupersampled = command.Shift;
+                string modeLabel = command.Shift ? "2x supersampled PNG" : "PNG screenshot";
                 _lastNotification = _compute.HasPendingCompute
-                    ? "Screenshot queued (waiting for compute)..."
-                    : "Capturing PNG screenshot...";
+                    ? $"{modeLabel} queued (waiting for compute)..."
+                    : $"Capturing {modeLabel}...";
                 Console.WriteLine(_lastNotification);
                 break;
 
@@ -959,13 +980,49 @@ public sealed class MandelbrotApp : IDisposable
         if (_currentFrame == null)
             return;
 
-        if (!_camera.IsTopDownMode || _wireframeMode)
-            SyncActiveRenderMesh();
-
         long drawStart = Stopwatch.GetTimestamp();
         bool drawQueryStarted = _timerQueries?.Begin(_currentFrame.JobId, GpuTimingCategory.Draw) ?? false;
 
         float aspect = (float)_window.Size.X / _window.Size.Y;
+        RenderScene(aspect, linearOutput: false);
+
+        if (drawQueryStarted)
+            _timerQueries!.End();
+
+        double drawCpuSubmitMs = Stopwatch.GetElapsedTime(drawStart).TotalMilliseconds;
+        _metricsTracker.OnFrameRendered(_currentFrame.JobId, drawCpuSubmitMs, Stopwatch.GetTimestamp());
+
+        if (_screenshotPending &&
+            !_needsRecompute &&
+            !(_compute?.HasPendingCompute ?? false) &&
+            _currentFrame is { IsComplete: true })
+        {
+            bool supersampled = _screenshotSupersampled;
+            _screenshotPending = false;
+            _screenshotSupersampled = false;
+            CaptureFramebufferScreenshot(supersampled);
+        }
+
+        if (_ownsWindowResources &&
+            !_performanceSettings.VSyncEnabled &&
+            !_needsRecompute &&
+            !(_compute?.HasPendingCompute ?? false) &&
+            !_iterationController.JuliaAnimationEnabled &&
+            _heldNavKeys.Count == 0 &&
+            Stopwatch.GetElapsedTime(Volatile.Read(ref _lastActivityTimestamp)).TotalMilliseconds > 250.0)
+        {
+            Thread.Sleep(12);
+        }
+    }
+
+    private void RenderScene(float aspect, bool linearOutput)
+    {
+        if (_currentFrame == null)
+            return;
+
+        if (!_camera.IsTopDownMode || _wireframeMode)
+            SyncActiveRenderMesh();
+
         Matrix4x4 view = _camera.GetViewMatrix();
         Matrix4x4 projection = _camera.GetActiveProjectionMatrix(aspect);
         Matrix4x4 model = Matrix4x4.Identity;
@@ -985,9 +1042,10 @@ public sealed class MandelbrotApp : IDisposable
             _paletteCycles,
             _performanceSettings.ShadingMode,
             _wireframeMode,
-            isTopDownMode: _camera.IsTopDownMode);
+            isTopDownMode: _camera.IsTopDownMode,
+            linearOutput: linearOutput);
 
-        if (_pendingTerrainPick is { } pick)
+        if (!linearOutput && _pendingTerrainPick is { } pick)
         {
             _pendingTerrainPick = null;
             ResolveTerrainPick(pick, view * projection);
@@ -998,35 +1056,11 @@ public sealed class MandelbrotApp : IDisposable
             _gl.UseProgram(_gridShaderProgram);
             Matrix4x4 viewProjection = view * projection;
             SetUniformMatrix4(_gridViewProjectionLocation, viewProjection);
+            if (_gridLinearOutputLocation >= 0)
+                _gl.Uniform1(_gridLinearOutputLocation, linearOutput ? 1 : 0);
 
             _gl.BindVertexArray(_gridVao);
             _gl.DrawArrays(PrimitiveType.Lines, 0, (uint)_gridVertexCount);
-        }
-
-        if (drawQueryStarted)
-            _timerQueries!.End();
-
-        double drawCpuSubmitMs = Stopwatch.GetElapsedTime(drawStart).TotalMilliseconds;
-        _metricsTracker.OnFrameRendered(_currentFrame.JobId, drawCpuSubmitMs, Stopwatch.GetTimestamp());
-
-        if (_screenshotPending &&
-            !_needsRecompute &&
-            !(_compute?.HasPendingCompute ?? false) &&
-            _currentFrame is { IsComplete: true })
-        {
-            _screenshotPending = false;
-            CaptureFramebufferScreenshot();
-        }
-
-        if (_ownsWindowResources &&
-            !_performanceSettings.VSyncEnabled &&
-            !_needsRecompute &&
-            !(_compute?.HasPendingCompute ?? false) &&
-            !_iterationController.JuliaAnimationEnabled &&
-            _heldNavKeys.Count == 0 &&
-            Stopwatch.GetElapsedTime(Volatile.Read(ref _lastActivityTimestamp)).TotalMilliseconds > 250.0)
-        {
-            Thread.Sleep(12);
         }
     }
 
@@ -1187,37 +1221,81 @@ public sealed class MandelbrotApp : IDisposable
         Console.WriteLine(_lastNotification);
     }
 
-    private unsafe void CaptureFramebufferScreenshot()
+    private unsafe void CaptureFramebufferScreenshot(bool supersampled = false)
     {
         try
         {
-            int fbW = _window.FramebufferSize.X;
-            int fbH = _window.FramebufferSize.Y;
+            int fbW = _window.FramebufferSize.X > 0 ? _window.FramebufferSize.X : _window.Size.X;
+            int fbH = _window.FramebufferSize.Y > 0 ? _window.FramebufferSize.Y : _window.Size.Y;
             if (fbW <= 0 || fbH <= 0)
                 return;
 
-            byte[] bgraPixels = new byte[fbW * fbH * 4];
-            while (_gl.GetError() != GLEnum.NoError) { }
-            _gl.PixelStore(PixelStoreParameter.PackAlignment, 1);
-            _gl.ReadBuffer(ReadBufferMode.Back);
-            fixed (byte* ptr = bgraPixels)
-            {
-                _gl.ReadPixels(0, 0, (uint)fbW, (uint)fbH, Silk.NET.OpenGL.PixelFormat.Bgra, PixelType.UnsignedByte, ptr);
-            }
+            long captureStart = Stopwatch.GetTimestamp();
+            byte[] bgraPixels;
 
-            GLEnum glErr = _gl.GetError();
-            if (glErr != GLEnum.NoError)
+            if (supersampled)
             {
-                _lastNotification = $"Screenshot GL error: {glErr}";
-                Console.Error.WriteLine(_lastNotification);
-                PublishHudSnapshot();
-                return;
+                _supersampledCapture ??= new SupersampledCaptureTarget(_gl);
+                bool ok = _supersampledCapture.Capture(
+                    fbW,
+                    fbH,
+                    aspect =>
+                    {
+                        _gl.Clear(ClearBufferMask.ColorBufferBit | ClearBufferMask.DepthBufferBit);
+                        RenderScene(aspect, linearOutput: true);
+                    },
+                    restoreMultisample: _performanceSettings.MsaaSamples > 0,
+                    out bgraPixels,
+                    out string? error);
+
+                if (!ok)
+                {
+                    _lastNotification = error ?? "Supersampled capture failed.";
+                    Console.Error.WriteLine(_lastNotification);
+                    PublishHudSnapshot();
+                    return;
+                }
+            }
+            else
+            {
+                bgraPixels = new byte[fbW * fbH * 4];
+                while (_gl.GetError() != GLEnum.NoError) { }
+                _gl.PixelStore(PixelStoreParameter.PackAlignment, 1);
+                _gl.ReadBuffer(ReadBufferMode.Back);
+                fixed (byte* ptr = bgraPixels)
+                {
+                    _gl.ReadPixels(0, 0, (uint)fbW, (uint)fbH, Silk.NET.OpenGL.PixelFormat.Bgra, PixelType.UnsignedByte, ptr);
+                }
+
+                GLEnum glErr = _gl.GetError();
+                if (glErr != GLEnum.NoError)
+                {
+                    _lastNotification = $"Screenshot GL error: {glErr}";
+                    Console.Error.WriteLine(_lastNotification);
+                    PublishHudSnapshot();
+                    return;
+                }
             }
 
             string outputDir = ScreenshotOutputDirectoryOverride ?? Path.Combine(Environment.CurrentDirectory, "screenshots");
             ViewBookmark metadata = BuildCurrentBookmark($"{CurrentFractalName} Capture");
-            (string pngPath, string jsonPath) = ScreenshotExporter.SaveCaptureWithMetadata(bgraPixels, fbW, fbH, metadata, outputDir);
-            _lastNotification = $"Saved PNG: {Path.GetFileName(pngPath)}";
+            (string pngPath, string jsonPath) = ScreenshotExporter.SaveCaptureWithMetadata(
+                bgraPixels,
+                fbW,
+                fbH,
+                metadata,
+                outputDir,
+                fileSuffix: supersampled ? "ss2x" : null);
+
+            LastScreenshotPngPath = pngPath;
+            LastScreenshotMetadataPath = jsonPath;
+            LastScreenshotCaptureMs = Stopwatch.GetElapsedTime(captureStart).TotalMilliseconds;
+            LastScreenshotAllocatedGpuBytes = supersampled ? (_supersampledCapture?.LastAllocatedGpuBytes ?? 0) : 0;
+            LastScreenshotSupersampled = supersampled;
+
+            _lastNotification = supersampled
+                ? $"Saved 2x PNG: {Path.GetFileName(pngPath)}"
+                : $"Saved PNG: {Path.GetFileName(pngPath)}";
             Console.WriteLine($"Saved screenshot -> {pngPath} (+ {jsonPath})");
             PublishHudSnapshot();
         }
@@ -1737,6 +1815,8 @@ public sealed class MandelbrotApp : IDisposable
         _compute?.Dispose();
         _timerQueries?.Dispose();
         _terrainRenderer?.Dispose();
+        _supersampledCapture?.Dispose();
+        _supersampledCapture = null;
 
         if (_gl != null)
         {

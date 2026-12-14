@@ -68,14 +68,16 @@ public static class ScreenshotExporter
         int width,
         int height,
         ViewBookmark metadata,
-        string outputDirectory)
+        string outputDirectory,
+        string? fileSuffix = null)
     {
         ArgumentNullException.ThrowIfNull(metadata);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputDirectory);
 
         Directory.CreateDirectory(outputDirectory);
         string safeFractal = SanitizeFileNameSegment(metadata.FractalKind.ToString().ToLowerInvariant());
-        string baseName = $"fractal-{DateTime.UtcNow:yyyyMMdd-HHmmss-fff}-{safeFractal}";
+        string suffixSegment = string.IsNullOrWhiteSpace(fileSuffix) ? string.Empty : $"-{SanitizeFileNameSegment(fileSuffix)}";
+        string baseName = $"fractal-{DateTime.UtcNow:yyyyMMdd-HHmmss-fff}-{safeFractal}{suffixSegment}";
 
         string pngPath = Path.Combine(outputDirectory, $"{baseName}.png");
         string metadataPath = Path.Combine(outputDirectory, $"{baseName}.json");

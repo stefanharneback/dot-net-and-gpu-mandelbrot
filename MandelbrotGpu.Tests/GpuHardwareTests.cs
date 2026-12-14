@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.IO;
 using System.Numerics;
+using System.Windows.Media.Imaging;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Silk.NET.OpenGL;
 using Silk.NET.Windowing;
@@ -2343,6 +2344,173 @@ public sealed class GpuHardwareTests
             Assert.AreEqual(FractalKind.Tricorn, app.CurrentDisplayedFrame!.FractalType);
             Assert.AreEqual(GLEnum.NoError, gl.GetError());
         }, samples: 4, width: 1280, height: 720);
+    }
+
+    [TestMethod]
+    public void P4_SupersampledF12Export_LinearDownsamplesAndRestoresInteractiveState()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"MandelbrotGpuP4-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+
+        try
+        {
+            GpuTestRunner.Run((gl, window, _) =>
+            {
+                using var app = new MandelbrotApp();
+                app.ScreenshotOutputDirectoryOverride = tempDir;
+                app.InitializeHeadless(gl, window);
+                if (app.CurrentPerformanceSettings.VSyncEnabled)
+                    app.DispatchTestCommand(SilkKey.V);
+
+                static void WaitSettled(MandelbrotApp appInstance, IWindow hostWindow)
+                {
+                    for (int i = 0; i < 800; i++)
+                    {
+                        appInstance.StepHeadlessFrame(1.0 / 60.0);
+                        hostWindow.SwapBuffers();
+                        if (!appInstance.GetHudSnapshot().IsComputing && appInstance.CurrentDisplayedFrame is { IsComplete: true })
+                            return;
+                        Thread.Sleep(2);
+                    }
+                    Assert.Fail("Timed out waiting for P4 test compute settlement.");
+                }
+
+                static (int Width, int Height, byte[] Pixels) DecodePng(string path)
+                {
+                    using FileStream stream = File.OpenRead(path);
+                    var decoder = new PngBitmapDecoder(stream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+                    BitmapFrame frame = decoder.Frames[0];
+                    int w = frame.PixelWidth;
+                    int h = frame.PixelHeight;
+                    int bpp = (frame.Format.BitsPerPixel + 7) / 8;
+                    byte[] pixels = new byte[w * h * bpp];
+                    frame.CopyPixels(pixels, w * bpp, 0);
+                    return (w, h, pixels);
+                }
+
+                while (app.CurrentPerformanceSettings.Profile != PerformanceProfile.Quality)
+                    app.DispatchTestCommand(SilkKey.N);
+                if (app.CurrentPerformanceSettings.VSyncEnabled)
+                    app.DispatchTestCommand(SilkKey.V);
+
+                app.DispatchTestCommand(SilkKey.Number2);
+                WaitSettled(app, window);
+                app.ActiveCamera.Orbit(20f, -6f);
+                app.StepHeadlessFrame(1.0 / 60.0);
+                window.SwapBuffers();
+
+                int fbW = window.FramebufferSize.X > 0 ? window.FramebufferSize.X : window.Size.X;
+                int fbH = window.FramebufferSize.Y > 0 ? window.FramebufferSize.Y : window.Size.Y;
+
+                // 1. Standard F12 capture
+                app.DispatchTestCommand(SilkKey.F12, shift: false);
+                app.StepHeadlessFrame(1.0 / 60.0);
+                window.SwapBuffers();
+                Assert.IsFalse(app.LastScreenshotSupersampled);
+                string stdPngPath = app.LastScreenshotPngPath!;
+                string stdJsonPath = app.LastScreenshotMetadataPath!;
+                double stdMs = app.LastScreenshotCaptureMs;
+
+                // 2. Supersampled Shift+F12 capture on the exact same view
+                app.DispatchTestCommand(SilkKey.F12, shift: true);
+                app.StepHeadlessFrame(1.0 / 60.0);
+                window.SwapBuffers();
+                Assert.IsTrue(app.LastScreenshotSupersampled);
+                string ssPngPath = app.LastScreenshotPngPath!;
+                string ssJsonPath = app.LastScreenshotMetadataPath!;
+                double ssMs = app.LastScreenshotCaptureMs;
+                long ssGpuBytes = app.LastScreenshotAllocatedGpuBytes;
+                int genAfterFirst = app.SupersampledAllocationGeneration;
+
+                Assert.AreNotEqual(stdPngPath, ssPngPath);
+                Assert.IsTrue(ssGpuBytes > 0);
+                Assert.AreEqual(1, genAfterFirst);
+
+                (int stdW, int stdH, byte[] stdPx) = DecodePng(stdPngPath);
+                (int ssW, int ssH, byte[] ssPx) = DecodePng(ssPngPath);
+                Assert.AreEqual((fbW, fbH), (stdW, stdH));
+                Assert.AreEqual((fbW, fbH), (ssW, ssH));
+                Assert.AreEqual(stdPx.Length, ssPx.Length);
+
+                // Orientation: top clear-sky row darker than central terrain region, and linear SS matches scene closely
+                double topRowLuma = 0.0;
+                double centerLuma = 0.0;
+                int bppStd = stdPx.Length / (stdW * stdH);
+                for (int x = 0; x < ssW; x++)
+                {
+                    int topIdx = x * bppStd;
+                    int midIdx = ((ssH / 2) * ssW + x) * bppStd;
+                    topRowLuma += ssPx[topIdx] + ssPx[topIdx + 1] + ssPx[topIdx + 2];
+                    centerLuma += ssPx[midIdx] + ssPx[midIdx + 1] + ssPx[midIdx + 2];
+                }
+                Assert.IsTrue(centerLuma > topRowLuma, "Expected vertical orientation to place terrain below top clear background.");
+
+                double sumAbsDiff = 0.0;
+                int maxDiff = 0;
+                for (int i = 0; i < stdPx.Length; i++)
+                {
+                    int d = Math.Abs(stdPx[i] - ssPx[i]);
+                    sumAbsDiff += d;
+                    if (d > maxDiff) maxDiff = d;
+                }
+                double meanDiff = sumAbsDiff / (stdPx.Length * 255.0);
+                Assert.IsTrue(meanDiff < 0.08, $"Supersampled PNG diverged excessively from standard PNG (meanDiff={meanDiff:F4}).");
+                Assert.IsTrue(maxDiff > 0, "Expected supersampled edges/filtering to differ slightly from standard MSAA resolve.");
+
+                Assert.IsTrue(BookmarkStore.TryDeserialize(File.ReadAllText(stdJsonPath), out ViewBookmark? stdMeta));
+                Assert.IsTrue(BookmarkStore.TryDeserialize(File.ReadAllText(ssJsonPath), out ViewBookmark? ssMeta));
+                Assert.IsNotNull(stdMeta);
+                Assert.IsNotNull(ssMeta);
+                Assert.AreEqual(stdMeta.FractalKind, ssMeta.FractalKind);
+                Assert.AreEqual(stdMeta.CenterX, ssMeta.CenterX, 1e-12);
+                Assert.AreEqual(stdMeta.CenterY, ssMeta.CenterY, 1e-12);
+                Assert.AreEqual(stdMeta.Zoom, ssMeta.Zoom, 1e-9);
+                Assert.AreEqual(stdMeta.IsTopDownMode, ssMeta.IsTopDownMode);
+
+                // 3. Queued Shift+F12 during pending compute waits cleanly and reuses cached FBO
+                app.DispatchTestCommand(SilkKey.Number6);
+                app.DispatchTestCommand(SilkKey.F12, shift: true);
+                app.StepHeadlessFrame(1.0 / 60.0); // starts Preset 6 preview/compute; export must wait for IsComplete
+                if (app.GetHudSnapshot().IsComputing)
+                    Assert.AreEqual(2, Directory.GetFiles(tempDir, "*.png").Length, "Export fired before pending compute finished.");
+
+                WaitSettled(app, window);
+                app.StepHeadlessFrame(1.0 / 60.0);
+                Assert.AreEqual(3, Directory.GetFiles(tempDir, "*.png").Length);
+                Assert.AreEqual(genAfterFirst, app.SupersampledAllocationGeneration, "Repeated capture at same size must reuse FBO.");
+
+                // 4. Resize reallocates once and outputs matching resized dimensions
+                app.TriggerTestResize(512, 384);
+                app.StepHeadlessFrame(1.0 / 60.0);
+                window.SwapBuffers();
+                int resizedW = window.FramebufferSize.X > 0 ? window.FramebufferSize.X : 512;
+                int resizedH = window.FramebufferSize.Y > 0 ? window.FramebufferSize.Y : 384;
+                app.DispatchTestCommand(SilkKey.F12, shift: true);
+                app.StepHeadlessFrame(1.0 / 60.0);
+                Assert.AreEqual(4, Directory.GetFiles(tempDir, "*.png").Length);
+                Assert.AreEqual(genAfterFirst + 1, app.SupersampledAllocationGeneration, "Resized capture must reallocate target once.");
+                (int rW, int rH, byte[] resizedPx) = DecodePng(app.LastScreenshotPngPath!);
+                Assert.AreEqual((resizedW, resizedH), (rW, rH));
+                Assert.IsTrue(resizedPx.Length >= rW * rH * 3);
+
+                // 5. Post-export interactive viewport & depth picking work on the very next frame
+                double zoomBeforePick = app.GetHudSnapshot().Zoom;
+                app.QueueTestTerrainPick(new Vector2(window.Size.X * 0.5f, window.Size.Y * 0.5f), 2.0);
+                app.StepHeadlessFrame(1.0 / 60.0);
+                WaitSettled(app, window);
+                Assert.AreEqual(zoomBeforePick * 2.0, app.CurrentDisplayedFrame!.Zoom, zoomBeforePick * 0.01);
+                Assert.AreEqual(GLEnum.NoError, gl.GetError());
+
+                Console.WriteLine(
+                    $"[P4 Export Benchmark] Output={fbW}x{fbH} -> {rW}x{rH} | StandardMs={stdMs:F2} ms | " +
+                    $"Supersampled2xMs={ssMs:F2} ms | InitialGpuMem={ssGpuBytes / (1024.0 * 1024.0):F2} MB");
+            }, samples: 4, width: 640, height: 360);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
     }
 
     private static void AssertMatchesCpuReference(

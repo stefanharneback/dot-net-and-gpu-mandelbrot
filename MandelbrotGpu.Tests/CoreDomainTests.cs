@@ -436,6 +436,28 @@ public sealed class CoreDomainTests
     }
 
     [TestMethod]
+    public void SupersampledCaptureTarget_CalculateDimensions_DoublesOrdinarySizesAndBoundsHugeTargets()
+    {
+        (int ssW, int ssH, int sx, int sy, bool exactBox) ordinary =
+            SupersampledCaptureTarget.CalculateSupersampledDimensions(1280, 720, 16384, 16384);
+        Assert.AreEqual((2560, 1440, 2, 2, true), ordinary);
+
+        (int ssW, int ssH, int sx, int sy, bool exactBox) huge =
+            SupersampledCaptureTarget.CalculateSupersampledDimensions(3840, 2160, 16384, 16384);
+        Assert.IsFalse(huge.exactBox);
+        Assert.IsTrue(huge.ssW <= SupersampledCaptureTarget.MaxSupersampledDimension);
+        Assert.IsTrue(huge.ssH <= SupersampledCaptureTarget.MaxSupersampledDimension);
+        Assert.IsTrue((long)huge.ssW * huge.ssH <= SupersampledCaptureTarget.MaxSupersampledPixels);
+        Assert.AreEqual(16.0 / 9.0, (double)huge.ssW / huge.ssH, 0.02);
+
+        (int ssW, int ssH, int sx, int sy, bool exactBox) smallGpu =
+            SupersampledCaptureTarget.CalculateSupersampledDimensions(1000, 1000, 1024, 1024);
+        Assert.IsFalse(smallGpu.exactBox);
+        Assert.AreEqual(1024, smallGpu.ssW);
+        Assert.AreEqual(1024, smallGpu.ssH);
+    }
+
+    [TestMethod]
     public void ResolveEffectiveMeshResolution_Uses384ForPreviewsAndRestoresFullMesh()
     {
         var previewFrame = new HeightFieldFrame(null, 192, 192, "AUTO: DF64", 1.0, 0.2, 0.0, 0)
