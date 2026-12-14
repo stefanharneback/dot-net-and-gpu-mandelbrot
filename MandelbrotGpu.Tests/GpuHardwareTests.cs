@@ -1042,6 +1042,148 @@ public sealed class GpuHardwareTests
         }
     }
 
+    [TestMethod]
+    public void F1_ActiveShaderStorageBlocks_BoundWithSufficientStorage_AcrossAllPrecisionsAndPaths()
+    {
+        GpuTestRunner.Run((gl, _, _) =>
+        {
+            using var compute = new MandelbrotCompute(gl, 64, 64) { EnableCoarsePreview = true };
+            FractalPreset overview = FractalCatalog.Definitions[0].Presets[0];
+            FractalPreset preset6 = FractalCatalog.Definitions[0].Presets[5];
+
+            // 1. Fresh context first overview dispatch (single-pass FP32)
+            compute.FractalType = FractalKind.Mandelbrot;
+            compute.CenterX = overview.CenterX;
+            compute.CenterY = overview.CenterY;
+            compute.Zoom = overview.Zoom;
+            compute.MaxIterations = 48;
+            compute.CurrentPrecisionMode = PrecisionMode.Auto;
+            compute.BeginCompute();
+            HeightFieldFrame? fp32Frame = compute.StepCompute(double.MaxValue);
+            Assert.IsNotNull(fp32Frame);
+            AssertActiveStorageBlocksBound(gl, compute.LastDispatchedProgramHandle);
+            gl.Finish();
+
+            CpuFractalResult cpuFp32 = CpuFractalReference.Compute(
+                FractalKind.Mandelbrot, 64, 64, overview.CenterX, overview.CenterY, overview.Zoom, 48, useF64: false);
+            float[] gpuFp32 = GpuTestRunner.ReadHeightTexture(gl, fp32Frame.TextureHandle, 64, 64);
+            (uint minFp32, uint maxFp32) = GpuTestRunner.ReadMinMax(gl, fp32Frame.BoundsBufferHandle);
+            AssertMatchesCpuReference("F1 Overview (FP32)", cpuFp32, gpuFp32, minFp32, maxFp32, 5e-3f, 8, 0.1f);
+
+            // 2. First preview dispatch in DF64 and FP64
+            compute.Resize(512, 512);
+            compute.CenterX = preset6.CenterX;
+            compute.CenterY = preset6.CenterY;
+            compute.Zoom = preset6.Zoom;
+            compute.MaxIterations = 4096;
+            foreach (PrecisionMode mode in new[] { PrecisionMode.ForceDF64, PrecisionMode.ForceFP64 })
+            {
+                compute.CurrentPrecisionMode = mode;
+                compute.BeginCompute();
+                compute.StepCompute(0); // Submits Stage 1 preview pass
+                AssertActiveStorageBlocksBound(gl, compute.LastDispatchedProgramHandle);
+                gl.Finish();
+            }
+
+            // 3. Multi-pass continuation dispatches across FP32, DF64, FP64
+            compute.Resize(37, 19);
+            compute.EnableCoarsePreview = false;
+            compute.CenterX = overview.CenterX;
+            compute.CenterY = overview.CenterY;
+            compute.Zoom = overview.Zoom;
+            compute.MaxIterations = 38;
+            foreach (ComputePrecision prec in new[] { ComputePrecision.FP32, ComputePrecision.DF64, ComputePrecision.FP64 })
+            {
+                compute.CurrentPrecisionMode = prec switch
+                {
+                    ComputePrecision.FP32 => PrecisionMode.ForceFP32,
+                    ComputePrecision.DF64 => PrecisionMode.ForceDF64,
+                    _ => PrecisionMode.ForceFP64
+                };
+                long weight = prec switch
+                {
+                    ComputePrecision.FP32 => 1L,
+                    ComputePrecision.DF64 => 8L,
+                    _ => 64L
+                };
+                compute.MaxPassWorkUnits = 32L * 19L * 16L * weight;
+                DispatchPlan plan = compute.PlanDispatch();
+                Assert.IsTrue(plan.PassesPerTile > 1, $"Expected continuation passes for {prec}.");
+
+                compute.BeginCompute();
+                HeightFieldFrame? frame = null;
+                while (frame == null)
+                {
+                    frame = compute.StepCompute(0);
+                    if (compute.LastDispatchedProgramHandle != 0)
+                        AssertActiveStorageBlocksBound(gl, compute.LastDispatchedProgramHandle, minOrbitBufferBytes: 32 * 19 * 48);
+                }
+
+                gl.Finish();
+                CpuFractalResult cpuRef = CpuFractalReference.Compute(
+                    FractalKind.Mandelbrot, 37, 19, overview.CenterX, overview.CenterY, overview.Zoom, 38, useF64: prec != ComputePrecision.FP32);
+                float[] gpuHeights = GpuTestRunner.ReadHeightTexture(gl, frame.TextureHandle, 37, 19);
+                (uint gMin, uint gMax) = GpuTestRunner.ReadMinMax(gl, frame.BoundsBufferHandle);
+                AssertMatchesCpuReference(
+                    $"F1 MultiPass ({prec})",
+                    cpuRef,
+                    gpuHeights,
+                    gMin,
+                    gMax,
+                    prec == ComputePrecision.FP64 ? 2e-3f : 5e-3f,
+                    prec == ComputePrecision.FP64 ? 0 : 4,
+                    prec == ComputePrecision.FP64 ? 0f : 0.1f);
+            }
+
+            // 4. Switch back to single-pass (small orbit SSBO) and confirm full orbit SSBO capacity remains usable after
+            compute.MaxPassWorkUnits = MandelbrotCompute.DefaultMaxPassWorkUnits;
+            compute.CurrentPrecisionMode = PrecisionMode.ForceFP32;
+            compute.BeginCompute();
+            HeightFieldFrame? singleAgain = compute.StepCompute(double.MaxValue);
+            Assert.IsNotNull(singleAgain);
+            AssertActiveStorageBlocksBound(gl, compute.LastDispatchedProgramHandle);
+            Assert.AreEqual(GLEnum.NoError, gl.GetError());
+        });
+    }
+
+    private static unsafe void AssertActiveStorageBlocksBound(GL gl, uint program, int minOrbitBufferBytes = 0)
+    {
+        Assert.AreNotEqual(0u, program, "Expected a valid compute program handle.");
+        gl.GetProgramInterface(program, ProgramInterface.ShaderStorageBlock, ProgramInterfacePName.ActiveResources, out int activeBlocks);
+        Assert.IsTrue(activeBlocks >= 3, $"Expected at least 3 active SSBOs, found {activeBlocks}.");
+
+        ReadOnlySpan<ProgramResourceProperty> props =
+        [
+            ProgramResourceProperty.BufferBinding,
+            ProgramResourceProperty.BufferDataSize
+        ];
+        Span<int> values = stackalloc int[2];
+
+        for (uint i = 0; i < (uint)activeBlocks; i++)
+        {
+            gl.GetProgramResource(program, ProgramInterface.ShaderStorageBlock, i, props, out _, values);
+            int bindingIndex = values[0];
+            int requiredDataSize = values[1];
+
+            gl.GetInteger(GetPName.ShaderStorageBufferBinding, (uint)bindingIndex, out int boundBuffer);
+            Assert.IsTrue(boundBuffer > 0, $"Active SSBO #{i} (binding {bindingIndex}) is unbound (0).");
+
+            gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, (uint)boundBuffer);
+            gl.GetBufferParameter(BufferTargetARB.ShaderStorageBuffer, BufferPNameARB.Size, out int actualSize);
+            gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, 0);
+
+            int minRequired = Math.Max(requiredDataSize, 4);
+            if (bindingIndex == 2 && minOrbitBufferBytes > 0)
+                minRequired = Math.Max(minRequired, minOrbitBufferBytes);
+
+            Assert.IsTrue(
+                actualSize >= minRequired,
+                $"SSBO binding {bindingIndex} size {actualSize} B is smaller than required {minRequired} B (BlockDataSize={requiredDataSize}).");
+        }
+
+        Assert.AreEqual(GLEnum.NoError, gl.GetError());
+    }
+
     private static void AssertMatchesCpuReference(
         string label,
         CpuFractalResult cpu,

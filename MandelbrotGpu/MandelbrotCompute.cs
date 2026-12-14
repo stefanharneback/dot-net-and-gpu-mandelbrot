@@ -59,6 +59,7 @@ public sealed class MandelbrotCompute : IDisposable
     internal const int MinTileSize = 32;
     internal const long DefaultMaxPassWorkUnits = 1_500_000_000L;
     private const int OrbitStateStrideBytes = 48; // Covers both FP32 (32B) and FP64 (48B) std430 OrbitState structs.
+    private const nuint SmallOrbitStateBytes = OrbitStateStrideBytes * 2;
     private const int MaxPooledFreeSurfaces = 2;
 
     private readonly record struct ComputeProgramBinding(
@@ -409,8 +410,11 @@ public sealed class MandelbrotCompute : IDisposable
     private readonly List<RetiredSurface> _retiredSurfaces = new();
     private readonly Stack<HeightFieldSurface> _freeSurfaces = new();
     private readonly uint _ssboOrbitState;
+    private readonly uint _ssboSmallOrbitState;
     private readonly uint _ssboActiveCount;
     private nuint _orbitStateCapacityBytes;
+
+    internal uint LastDispatchedProgramHandle { get; private set; }
 
     private HeightFieldSurface? _publishedSurface;
     private HeightFieldSurface? _cachedPreviewSurface;
@@ -434,11 +438,25 @@ public sealed class MandelbrotCompute : IDisposable
         GetOrCreateProgram(FractalKind.Mandelbrot, ComputePrecision.FP32);
 
         _ssboOrbitState = _gl.GenBuffer();
+        _ssboSmallOrbitState = _gl.GenBuffer();
         _ssboActiveCount = _gl.GenBuffer();
         unsafe
         {
+            Span<byte> smallZero = stackalloc byte[(int)SmallOrbitStateBytes];
+            smallZero.Clear();
+            fixed (byte* zeroPtr = smallZero)
+            {
+                _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, _ssboSmallOrbitState);
+                _gl.BufferData(BufferTargetARB.ShaderStorageBuffer, SmallOrbitStateBytes, zeroPtr, BufferUsageARB.StaticDraw);
+
+                _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, _ssboOrbitState);
+                _gl.BufferData(BufferTargetARB.ShaderStorageBuffer, SmallOrbitStateBytes, zeroPtr, BufferUsageARB.DynamicCopy);
+                _orbitStateCapacityBytes = SmallOrbitStateBytes;
+            }
+
+            uint zero = 0u;
             _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, _ssboActiveCount);
-            _gl.BufferData(BufferTargetARB.ShaderStorageBuffer, sizeof(uint), null, BufferUsageARB.DynamicRead);
+            _gl.BufferData(BufferTargetARB.ShaderStorageBuffer, sizeof(uint), &zero, BufferUsageARB.DynamicRead);
             _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, 0);
         }
 
@@ -736,25 +754,12 @@ public sealed class MandelbrotCompute : IDisposable
         {
             long submitStart = Stopwatch.GetTimestamp();
 
-            _gl.BindBufferBase(BufferTargetARB.ShaderStorageBuffer, 1, job.Surface.BoundsBuffer);
-            if (job.Plan.PassesPerTile > 1)
-            {
-                _gl.BindBufferBase(BufferTargetARB.ShaderStorageBuffer, 2, _ssboOrbitState);
-                _gl.BindBufferBase(BufferTargetARB.ShaderStorageBuffer, 3, _ssboActiveCount);
-            }
-
-            _gl.BindImageTexture(0, job.Surface.HeightTexture, 0, false, 0, GLEnum.WriteOnly, GLEnum.R32f);
-            _gl.UseProgram(job.Binding.Handle);
-            _gl.Uniform1(job.Binding.UWidth, job.Surface.Width);
-            _gl.Uniform1(job.Binding.UHeight, job.Surface.Height);
-            _gl.Uniform1(job.Binding.UMaxIterations, job.MaxIterations);
-            _gl.Uniform1(job.Binding.UPersistState, job.Plan.PassesPerTile > 1 ? 1 : 0);
-
-            BindPrecisionUniforms(
+            BindComputeResources(
                 job.Binding,
+                job.Surface,
+                persistOrbitState: job.Plan.PassesPerTile > 1,
+                job.MaxIterations,
                 job.Plan.Precision,
-                job.Surface.Width,
-                job.Surface.Height,
                 job.XMin,
                 job.XMax,
                 job.YMin,
@@ -883,19 +888,12 @@ public sealed class MandelbrotCompute : IDisposable
             previewSurface.ClearBounds();
             job.PreviewSurface = previewSurface;
 
-            _gl.BindBufferBase(BufferTargetARB.ShaderStorageBuffer, 1, previewSurface.BoundsBuffer);
-            _gl.BindImageTexture(0, previewSurface.HeightTexture, 0, false, 0, GLEnum.WriteOnly, GLEnum.R32f);
-            _gl.UseProgram(previewBinding.Handle);
-            _gl.Uniform1(previewBinding.UWidth, previewPlan.Width);
-            _gl.Uniform1(previewBinding.UHeight, previewPlan.Height);
-            _gl.Uniform1(previewBinding.UMaxIterations, previewPlan.MaxIterations);
-            _gl.Uniform1(previewBinding.UPersistState, 0);
-
-            BindPrecisionUniforms(
+            BindComputeResources(
                 previewBinding,
+                previewSurface,
+                persistOrbitState: false,
+                previewPlan.MaxIterations,
                 previewPlan.Dispatch.Precision,
-                previewPlan.Width,
-                previewPlan.Height,
                 job.XMin,
                 job.XMax,
                 job.YMin,
@@ -981,6 +979,44 @@ public sealed class MandelbrotCompute : IDisposable
 
         PublishedFrame = previewFrame;
         return previewFrame;
+    }
+
+    private void BindComputeResources(
+        ComputeProgramBinding binding,
+        HeightFieldSurface surface,
+        bool persistOrbitState,
+        int maxIterations,
+        ComputePrecision precision,
+        double xMin,
+        double xMax,
+        double yMin,
+        double yMax,
+        double juliaX,
+        double juliaY)
+    {
+        _gl.BindBufferBase(BufferTargetARB.ShaderStorageBuffer, 1, surface.BoundsBuffer);
+        _gl.BindBufferBase(BufferTargetARB.ShaderStorageBuffer, 2, persistOrbitState ? _ssboOrbitState : _ssboSmallOrbitState);
+        _gl.BindBufferBase(BufferTargetARB.ShaderStorageBuffer, 3, _ssboActiveCount);
+        _gl.BindImageTexture(0, surface.HeightTexture, 0, false, 0, GLEnum.WriteOnly, GLEnum.R32f);
+        _gl.UseProgram(binding.Handle);
+        LastDispatchedProgramHandle = binding.Handle;
+
+        _gl.Uniform1(binding.UWidth, surface.Width);
+        _gl.Uniform1(binding.UHeight, surface.Height);
+        _gl.Uniform1(binding.UMaxIterations, maxIterations);
+        _gl.Uniform1(binding.UPersistState, persistOrbitState ? 1 : 0);
+
+        BindPrecisionUniforms(
+            binding,
+            precision,
+            surface.Width,
+            surface.Height,
+            xMin,
+            xMax,
+            yMin,
+            yMax,
+            juliaX,
+            juliaY);
     }
 
     private void BindPrecisionUniforms(
@@ -1302,6 +1338,7 @@ public sealed class MandelbrotCompute : IDisposable
 
         _programs.Clear();
         _gl.DeleteBuffer(_ssboOrbitState);
+        _gl.DeleteBuffer(_ssboSmallOrbitState);
         _gl.DeleteBuffer(_ssboActiveCount);
     }
 }
