@@ -1043,6 +1043,7 @@ public sealed class MandelbrotApp : IDisposable
     private ViewBookmark BuildCurrentBookmark(string name)
     {
         Vector3 target = _camera.Target;
+        Vector3 orbitTarget = _camera.OrbitTarget;
         return new ViewBookmark(
             Version: 1,
             Name: name,
@@ -1064,14 +1065,20 @@ public sealed class MandelbrotApp : IDisposable
             CameraTargetX: target.X,
             CameraTargetY: target.Y,
             CameraTargetZ: target.Z,
-            IsTopDownMode: _camera.IsTopDownMode);
+            IsTopDownMode: _camera.IsTopDownMode,
+            OrbitTargetX: orbitTarget.X,
+            OrbitTargetY: orbitTarget.Y,
+            OrbitTargetZ: orbitTarget.Z);
     }
+
+    private string GetBookmarkFilePath() =>
+        BookmarkFilePathOverride ?? Path.Combine(Environment.CurrentDirectory, "bookmarks.json");
 
     private void SaveCurrentBookmark()
     {
         try
         {
-            string bookmarkPath = Path.Combine(Environment.CurrentDirectory, "bookmarks.json");
+            string bookmarkPath = GetBookmarkFilePath();
             string name = $"{CurrentFractalName} @ {_iterationController.Zoom:0.###e+0}x";
             int count = BookmarkStore.Save(bookmarkPath, BuildCurrentBookmark(name));
             _bookmarkCycleIndex = -1;
@@ -1087,7 +1094,7 @@ public sealed class MandelbrotApp : IDisposable
 
     private void LoadNextBookmark()
     {
-        string bookmarkPath = Path.Combine(Environment.CurrentDirectory, "bookmarks.json");
+        string bookmarkPath = GetBookmarkFilePath();
         List<ViewBookmark> bookmarks = BookmarkStore.LoadAll(bookmarkPath);
         if (bookmarks.Count == 0)
         {
@@ -1115,12 +1122,19 @@ public sealed class MandelbrotApp : IDisposable
             ? selected.PrecisionMode
             : PrecisionMode.Auto;
 
+        Vector3? orbitTarget = selected.OrbitTargetX is float ox && float.IsFinite(ox) &&
+                               selected.OrbitTargetY is float oy && float.IsFinite(oy) &&
+                               selected.OrbitTargetZ is float oz && float.IsFinite(oz)
+            ? new Vector3(ox, oy, oz)
+            : null;
+
         _camera.RestoreState(
             selected.CameraAzimuth,
             selected.CameraElevation,
             selected.CameraDistance,
             new Vector3(selected.CameraTargetX, selected.CameraTargetY, selected.CameraTargetZ),
-            selected.IsTopDownMode);
+            selected.IsTopDownMode,
+            orbitTarget);
 
         SyncComputeFromController();
         MarkDirty(preservePreset: false);

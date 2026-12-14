@@ -1409,6 +1409,114 @@ public sealed class GpuHardwareTests
         });
     }
 
+    [TestMethod]
+    public void F4_ApplicationBookmarkSaveAndLoad_Preserves2DPanAndIndependent3DOrbitState()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"MandelbrotGpuBookmarksF4-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        string bookmarkFile = Path.Combine(tempDir, "bookmarks.json");
+
+        try
+        {
+            GpuTestRunner.Run((gl, window, _) =>
+            {
+                using var app = new MandelbrotApp();
+                app.BookmarkFilePathOverride = bookmarkFile;
+                app.InitializeHeadless(gl, window);
+
+                static void PumpSettled(MandelbrotApp appInstance)
+                {
+                    for (int i = 0; i < 500; i++)
+                    {
+                        appInstance.StepHeadlessFrame(1.0 / 60.0);
+                        if (!appInstance.GetHudSnapshot().IsComputing && appInstance.CurrentDisplayedFrame is { IsComplete: true })
+                            return;
+                        Thread.Sleep(2);
+                    }
+                    Assert.Fail("Timed out waiting for compute to settle after loading bookmark.");
+                }
+
+                static void AssertMatrixClose(Matrix4x4 expected, Matrix4x4 actual)
+                {
+                    float tol = 1e-4f;
+                    Assert.AreEqual(expected.M11, actual.M11, tol);
+                    Assert.AreEqual(expected.M12, actual.M12, tol);
+                    Assert.AreEqual(expected.M13, actual.M13, tol);
+                    Assert.AreEqual(expected.M21, actual.M21, tol);
+                    Assert.AreEqual(expected.M22, actual.M22, tol);
+                    Assert.AreEqual(expected.M23, actual.M23, tol);
+                    Assert.AreEqual(expected.M31, actual.M31, tol);
+                    Assert.AreEqual(expected.M32, actual.M32, tol);
+                    Assert.AreEqual(expected.M33, actual.M33, tol);
+                    Assert.AreEqual(expected.M41, actual.M41, tol);
+                    Assert.AreEqual(expected.M42, actual.M42, tol);
+                    Assert.AreEqual(expected.M43, actual.M43, tol);
+                }
+
+                // 1. Orbit + pan in 3D and save 3D bookmark (#1)
+                app.ActiveCamera.Orbit(42f, -12f);
+                app.ActiveCamera.Zoom(1.5f);
+                app.ActiveCamera.Pan(18f, -9f);
+                Vector3 saved3dTarget = app.ActiveCamera.Target;
+                float savedAzimuth = app.ActiveCamera.Azimuth;
+                float savedElevation = app.ActiveCamera.Elevation;
+                float savedDistance = app.ActiveCamera.Distance;
+                Matrix4x4 saved3dView = app.ActiveCamera.GetViewMatrix();
+                app.DispatchTestCommand(SilkKey.B);
+
+                // 2. Toggle Space into 2D top-down mode, pan to ~(0.875, 0, -0.7), and save 2D bookmark (#2)
+                app.DispatchTestCommand(SilkKey.Space);
+                Assert.IsTrue(app.ActiveCamera.IsTopDownMode);
+                app.ActiveCamera.Pan(-50f, -40f);
+                Vector3 saved2dTarget = app.ActiveCamera.Target;
+                Assert.IsTrue(saved2dTarget.Length() > 0.2f);
+                Matrix4x4 saved2dView = app.ActiveCamera.GetViewMatrix();
+                app.DispatchTestCommand(SilkKey.B);
+
+                // 3. Perturb camera completely before loading back bookmarks
+                app.ActiveCamera.Pan(25f, 30f);
+                app.DispatchTestCommand(SilkKey.Space);
+                app.ActiveCamera.Orbit(-80f, 15f);
+                app.ActiveCamera.Pan(-15f, 12f);
+
+                // 4. First F9 loads newest = 2D bookmark (#2) -> restores exact 2D panned target and view matrix
+                app.DispatchTestCommand(SilkKey.F9);
+                PumpSettled(app);
+                Assert.IsTrue(app.ActiveCamera.IsTopDownMode);
+                Assert.AreEqual(saved2dTarget.X, app.ActiveCamera.Target.X, 1e-5f);
+                Assert.AreEqual(saved2dTarget.Y, app.ActiveCamera.Target.Y, 1e-5f);
+                Assert.AreEqual(saved2dTarget.Z, app.ActiveCamera.Target.Z, 1e-5f);
+                AssertMatrixClose(saved2dView, app.ActiveCamera.GetViewMatrix());
+
+                // 5. Pressing Space toggles out of top-down and restores saved 3D orbit state cleanly
+                app.DispatchTestCommand(SilkKey.Space);
+                Assert.IsFalse(app.ActiveCamera.IsTopDownMode);
+                Assert.AreEqual(savedAzimuth, app.ActiveCamera.Azimuth, 1e-4f);
+                Assert.AreEqual(savedElevation, app.ActiveCamera.Elevation, 1e-4f);
+                Assert.AreEqual(savedDistance, app.ActiveCamera.Distance, 1e-4f);
+                Assert.AreEqual(saved3dTarget.X, app.ActiveCamera.Target.X, 1e-5f);
+                Assert.AreEqual(saved3dTarget.Y, app.ActiveCamera.Target.Y, 1e-5f);
+                Assert.AreEqual(saved3dTarget.Z, app.ActiveCamera.Target.Z, 1e-5f);
+                AssertMatrixClose(saved3dView, app.ActiveCamera.GetViewMatrix());
+
+                // 6. Second F9 cycles to 3D bookmark (#1) -> restores 3D mode, target, and view matrix
+                app.DispatchTestCommand(SilkKey.F9);
+                PumpSettled(app);
+                Assert.IsFalse(app.ActiveCamera.IsTopDownMode);
+                Assert.AreEqual(saved3dTarget.X, app.ActiveCamera.Target.X, 1e-5f);
+                Assert.AreEqual(saved3dTarget.Y, app.ActiveCamera.Target.Y, 1e-5f);
+                Assert.AreEqual(saved3dTarget.Z, app.ActiveCamera.Target.Z, 1e-5f);
+                AssertMatrixClose(saved3dView, app.ActiveCamera.GetViewMatrix());
+                Assert.AreEqual(GLEnum.NoError, gl.GetError());
+            });
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
     private static void AssertMatchesCpuReference(
         string label,
         CpuFractalResult cpu,

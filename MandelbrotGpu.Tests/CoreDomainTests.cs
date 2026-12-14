@@ -146,6 +146,79 @@ public sealed class CoreDomainTests
     }
 
     [TestMethod]
+    public void Camera_AndBookmarkStore_PreserveIndependent2DAnd3DTargetsAndVersion1Fallback()
+    {
+        var camera = new Camera();
+        camera.Orbit(25f, -10f);
+        camera.Pan(12f, -6f);
+        Vector3 orbitTarget = camera.Target;
+        Assert.AreNotEqual(Vector3.Zero, orbitTarget);
+
+        // Pan in 2D top-down mode -> 3D orbit target remains unchanged and toggling back restores each independently
+        camera.SetTopDownMode(true);
+        camera.Pan(-50f, 40f);
+        Vector3 topDownTarget = camera.Target;
+        Assert.AreNotEqual(Vector3.Zero, topDownTarget);
+        Assert.AreEqual(orbitTarget, camera.OrbitTarget);
+
+        camera.SetTopDownMode(false);
+        Assert.AreEqual(orbitTarget, camera.Target);
+        camera.SetTopDownMode(true);
+        Assert.AreEqual(topDownTarget, camera.Target);
+
+        // Literal version-1 top-down JSON (without orbitTargetX/Y/Z) loads nonzero 2D target and falls back to Zero in 3D
+        const string legacyV1TopDownJson = """
+            {
+              "version": 1,
+              "name": "Legacy 2D Pan",
+              "savedUtc": "2026-12-14T18:00:00Z",
+              "fractalKind": "Mandelbrot",
+              "centerX": -0.5,
+              "centerY": 0.0,
+              "zoom": 1.0,
+              "maxIterations": 256,
+              "autoIterationsEnabled": false,
+              "heightScale": 0.6,
+              "juliaConstantX": -0.8,
+              "juliaConstantY": 0.156,
+              "paletteIndex": 0,
+              "precisionMode": "Auto",
+              "cameraAzimuth": -90.0,
+              "cameraElevation": 45.0,
+              "cameraDistance": 3.5,
+              "cameraTargetX": 0.875,
+              "cameraTargetY": 0.0,
+              "cameraTargetZ": -0.7,
+              "isTopDownMode": true
+            }
+            """;
+
+        Assert.IsTrue(BookmarkStore.TryDeserialize(legacyV1TopDownJson, out ViewBookmark? v1));
+        Assert.IsNotNull(v1);
+        Assert.IsTrue(v1.IsTopDownMode);
+        Assert.IsNull(v1.OrbitTargetX);
+
+        camera.RestoreState(
+            v1.CameraAzimuth,
+            v1.CameraElevation,
+            v1.CameraDistance,
+            new Vector3(v1.CameraTargetX, v1.CameraTargetY, v1.CameraTargetZ),
+            v1.IsTopDownMode,
+            null);
+
+        Assert.IsTrue(camera.IsTopDownMode);
+        Assert.AreEqual(0.875f, camera.Target.X, 1e-6f);
+        Assert.AreEqual(0f, camera.Target.Y, 1e-6f);
+        Assert.AreEqual(-0.7f, camera.Target.Z, 1e-6f);
+        AssertFiniteMatrix(camera.GetViewMatrix());
+
+        // Switching out of v1 top-down bookmark uses clean Zero fallback for separate 3D orbit target
+        camera.ToggleTopDownMode();
+        Assert.IsFalse(camera.IsTopDownMode);
+        Assert.AreEqual(Vector3.Zero, camera.Target);
+    }
+
+    [TestMethod]
     public void TerrainRayPicker_UnprojectAndBasePlaneRoundTrip_Handles3DOrthoAndBounds()
     {
         var camera = new Camera();

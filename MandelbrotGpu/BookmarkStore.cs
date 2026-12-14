@@ -25,7 +25,10 @@ public sealed record ViewBookmark(
     float CameraTargetX,
     float CameraTargetY,
     float CameraTargetZ,
-    bool IsTopDownMode);
+    bool IsTopDownMode,
+    float? OrbitTargetX = null,
+    float? OrbitTargetY = null,
+    float? OrbitTargetZ = null);
 
 public static class BookmarkStore
 {

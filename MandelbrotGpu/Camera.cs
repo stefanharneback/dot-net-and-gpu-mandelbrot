@@ -13,14 +13,29 @@ public class Camera
     private float _elevation = 45f;   // Vertical angle (degrees)
     private float _distance = 3.5f;   // Distance from target
 
-    // Saved 3D orbital state for restoring from 2D Top-Down view
+    // Saved 3D orbital angles/distance plus independent 3D/2D camera targets
     private float _savedAzimuth = -90f;
     private float _savedElevation = 45f;
     private float _savedDistance = 3.5f;
-    private Vector3 _savedTarget = Vector3.Zero;
+    private Vector3 _orbitTarget = Vector3.Zero;
+    private Vector3 _topDownTarget = Vector3.Zero;
 
-    // Target point the camera looks at
-    public Vector3 Target { get; set; } = Vector3.Zero;
+    // Active target point the camera looks at (tracks 2D pan and 3D orbit independently)
+    public Vector3 Target
+    {
+        get => IsTopDownMode ? _topDownTarget : _orbitTarget;
+        set
+        {
+            if (IsTopDownMode)
+                _topDownTarget = value;
+            else
+                _orbitTarget = value;
+        }
+    }
+
+    public Vector3 OrbitTarget => _orbitTarget;
+
+    public Vector3 TopDownTarget => _topDownTarget;
 
     public float Azimuth => _azimuth;
 
@@ -46,7 +61,7 @@ public class Camera
         get
         {
             if (IsTopDownMode)
-                return new Vector3(Target.X, 5f, Target.Z);
+                return new Vector3(_topDownTarget.X, 5f, _topDownTarget.Z);
 
             float azRad = MathF.PI / 180f * _azimuth;
             float elRad = MathF.PI / 180f * _elevation;
@@ -55,7 +70,7 @@ public class Camera
             float z = _distance * MathF.Cos(elRad) * MathF.Sin(azRad);
             float y = _distance * MathF.Sin(elRad);
 
-            return Target + new Vector3(x, y, z);
+            return _orbitTarget + new Vector3(x, y, z);
         }
     }
 
@@ -73,9 +88,7 @@ public class Camera
             _savedAzimuth = _azimuth;
             _savedElevation = _elevation;
             _savedDistance = _distance;
-            _savedTarget = Target;
             IsTopDownMode = true;
-            Target = Vector3.Zero;
         }
         else
         {
@@ -83,11 +96,16 @@ public class Camera
             _azimuth = _savedAzimuth;
             _elevation = _savedElevation;
             _distance = _savedDistance;
-            Target = _savedTarget;
         }
     }
 
-    public void RestoreState(float azimuth, float elevation, float distance, Vector3 target, bool topDownMode)
+    public void RestoreState(
+        float azimuth,
+        float elevation,
+        float distance,
+        Vector3 target,
+        bool topDownMode,
+        Vector3? orbitTarget = null)
     {
         _azimuth = azimuth;
         _elevation = Math.Clamp(elevation, MinElevation, MaxElevation);
@@ -95,9 +113,18 @@ public class Camera
         _savedAzimuth = _azimuth;
         _savedElevation = _elevation;
         _savedDistance = _distance;
-        _savedTarget = target;
         IsTopDownMode = topDownMode;
-        Target = topDownMode ? Vector3.Zero : target;
+
+        if (topDownMode)
+        {
+            _topDownTarget = target;
+            _orbitTarget = orbitTarget ?? Vector3.Zero;
+        }
+        else
+        {
+            _orbitTarget = orbitTarget ?? target;
+            _topDownTarget = Vector3.Zero;
+        }
     }
 
     /// <summary>
