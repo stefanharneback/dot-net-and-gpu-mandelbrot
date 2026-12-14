@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO;
 using System.Numerics;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Silk.NET.OpenGL;
@@ -912,6 +913,133 @@ public sealed class GpuHardwareTests
             Assert.IsTrue(compute.LiveSurfaceCount <= 5, $"Surface count did not stabilize: {compute.LiveSurfaceCount}");
             Assert.AreEqual(GLEnum.NoError, gl.GetError());
         });
+    }
+
+    [TestMethod]
+    public unsafe void MsaaDefaultFramebuffer_DepthPickingAndBgraScreenshot_SucceedWithoutGlError()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"MandelbrotGpuMsaaShot-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            GpuTestRunner.Run((gl, window, _) =>
+            {
+                gl.Enable(EnableCap.DepthTest);
+                gl.Enable(EnableCap.Blend);
+                gl.Enable(EnableCap.Multisample);
+                gl.BlendFunc(BlendingFactor.SrcAlpha, BlendingFactor.OneMinusSrcAlpha);
+                gl.ClearColor(0.02f, 0.02f, 0.05f, 1.0f);
+
+                using var compute = new MandelbrotCompute(gl, 128, 128);
+                FractalPreset overview = FractalCatalog.Definitions[0].Presets[0];
+                compute.FractalType = FractalKind.Mandelbrot;
+                compute.CenterX = overview.CenterX;
+                compute.CenterY = overview.CenterY;
+                compute.Zoom = overview.Zoom;
+                compute.MaxIterations = overview.Iterations;
+                compute.CurrentPrecisionMode = PrecisionMode.Auto;
+                HeightFieldFrame frame = compute.Compute();
+
+                uint terrainProgram = CreateTerrainProgram(gl);
+                using var renderer = new HeightFieldRenderer(gl, terrainProgram);
+                try
+                {
+                    renderer.SetRenderMeshResolution(64);
+                    renderer.UploadPalette(ColorPalette.GeneratePalette(0));
+
+                    int fbW = window.FramebufferSize.X > 0 ? window.FramebufferSize.X : 64;
+                    int fbH = window.FramebufferSize.Y > 0 ? window.FramebufferSize.Y : 64;
+                    gl.Viewport(0, 0, (uint)fbW, (uint)fbH);
+                    gl.Clear(ClearBufferMask.ColorBufferBit | ClearBufferMask.DepthBufferBit);
+
+                    var camera = new Camera();
+                    float aspect = (float)fbW / fbH;
+                    Matrix4x4 view = camera.GetViewMatrix();
+                    Matrix4x4 projection = camera.GetActiveProjectionMatrix(aspect);
+
+                    renderer.Render(
+                        Matrix4x4.Identity,
+                        view,
+                        projection,
+                        Vector3.Normalize(new Vector3(0.5f, 1.0f, 0.3f)),
+                        camera.Position,
+                        frame,
+                        overview.HeightScale,
+                        ColorPalette.GetPaletteCycles(0),
+                        ShadingMode.Full,
+                        wireframeMode: false);
+
+                    // 1. Depth picking read on 4x MSAA default framebuffer
+                    while (gl.GetError() != GLEnum.NoError) { }
+                    float depth = 1.0f;
+                    int centerX = fbW / 2;
+                    int centerY = fbH / 2;
+                    gl.ReadPixels(centerX, centerY, 1, 1, Silk.NET.OpenGL.PixelFormat.DepthComponent, PixelType.Float, &depth);
+                    Assert.AreEqual(GLEnum.NoError, gl.GetError(), "Depth ReadPixels on 4x MSAA default framebuffer raised an OpenGL error.");
+                    Assert.IsTrue(depth > 0f && depth < 0.99999f, $"Expected terrain depth at viewport center, got {depth}.");
+
+                    float ndcZ = (depth * 2f) - 1f;
+                    Assert.IsTrue(TerrainRayPicker.TryUnprojectNdc(0f, 0f, ndcZ, view * projection, out Vector3 worldHit));
+                    Assert.IsTrue(TerrainRayPicker.TryMapWorldXZToFractal(
+                        worldHit,
+                        frame.Width,
+                        frame.Height,
+                        frame.CenterX,
+                        frame.CenterY,
+                        frame.Zoom,
+                        out double fractalX,
+                        out double fractalY));
+                    Assert.AreEqual(overview.CenterX, fractalX, 0.15);
+                    Assert.AreEqual(overview.CenterY, fractalY, 0.15);
+
+                    // 2. BGRA color read on 4x MSAA default framebuffer + PNG/JSON export
+                    byte[] bgraPixels = new byte[fbW * fbH * 4];
+                    gl.PixelStore(PixelStoreParameter.PackAlignment, 1);
+                    gl.ReadBuffer(ReadBufferMode.Back);
+                    fixed (byte* ptr = bgraPixels)
+                    {
+                        gl.ReadPixels(0, 0, (uint)fbW, (uint)fbH, Silk.NET.OpenGL.PixelFormat.Bgra, PixelType.UnsignedByte, ptr);
+                    }
+                    Assert.AreEqual(GLEnum.NoError, gl.GetError(), "BGRA ReadPixels on 4x MSAA default framebuffer raised an OpenGL error.");
+
+                    bool hasRenderedTerrainColor = false;
+                    for (int i = 0; i < bgraPixels.Length; i += 4)
+                    {
+                        // Clear color ~(13, 5, 5) in BGRA; terrain pixels will differ noticeably
+                        if (bgraPixels[i] > 20 || bgraPixels[i + 1] > 20 || bgraPixels[i + 2] > 20)
+                        {
+                            hasRenderedTerrainColor = true;
+                            break;
+                        }
+                    }
+                    Assert.IsTrue(hasRenderedTerrainColor, "Rendered 4x MSAA framebuffer appears blank.");
+
+                    var metadata = new ViewBookmark(
+                        1, "MSAA Capture", DateTime.UtcNow, FractalKind.Mandelbrot,
+                        frame.CenterX, frame.CenterY, frame.Zoom, frame.MaxIterations,
+                        false, overview.HeightScale, -0.8, 0.156, 0, PrecisionMode.Auto,
+                        camera.Azimuth, camera.Elevation, camera.Distance, 0f, 0f, 0f, false);
+
+                    (string pngPath, string jsonPath) = ScreenshotExporter.SaveCaptureWithMetadata(
+                        bgraPixels, fbW, fbH, metadata, tempDir);
+
+                    Assert.IsTrue(File.Exists(pngPath) && new FileInfo(pngPath).Length > 0);
+                    Assert.IsTrue(File.Exists(jsonPath) && new FileInfo(jsonPath).Length > 0);
+                    byte[] pngBytes = File.ReadAllBytes(pngPath);
+                    byte[] expectedMagic = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+                    CollectionAssert.AreEqual(expectedMagic, pngBytes[..8]);
+                }
+                finally
+                {
+                    gl.DeleteProgram(terrainProgram);
+                }
+            }, samples: 4);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
     }
 
     private static void AssertMatchesCpuReference(

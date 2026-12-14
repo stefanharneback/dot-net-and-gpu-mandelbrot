@@ -10,7 +10,7 @@ internal static class GpuTestRunner
 {
     public sealed record GpuContextInfo(string Vendor, string Renderer, string Version);
 
-    public static void Run(Action<GL, IWindow, GpuContextInfo> action)
+    public static void Run(Action<GL, IWindow, GpuContextInfo> action, int samples = 0)
     {
         if (string.Equals(Environment.GetEnvironmentVariable("MANDELBROTGPU_SKIP_GPU_TESTS"), "1", StringComparison.Ordinal))
             Assert.Inconclusive("Skipped GPU test because MANDELBROTGPU_SKIP_GPU_TESTS=1.");
@@ -30,6 +30,9 @@ internal static class GpuTestRunner
                 options.IsVisible = false;
                 options.ShouldSwapAutomatically = false;
                 options.VSync = false;
+                options.PreferredDepthBufferBits = 24;
+                if (samples > 0)
+                    options.Samples = samples;
                 options.API = new GraphicsAPI(
                     ContextAPI.OpenGL,
                     ContextProfile.Core,
