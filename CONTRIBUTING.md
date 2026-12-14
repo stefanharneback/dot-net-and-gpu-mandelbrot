@@ -7,10 +7,18 @@ This repository targets **.NET 10 (`net10.0-windows`)** on Windows with **Silk.N
 From the repository root:
 
 ```powershell
-# Restore, build, and run unit tests
+# Restore, build, and run all tests (unit + hardware OpenGL 4.3 tests)
 dotnet restore MandelbrotGpu.slnx
 dotnet build MandelbrotGpu.slnx -c Release --no-restore
 dotnet test MandelbrotGpu.slnx -c Release --no-build --verbosity normal
+
+# Run only hardware-backed GPU tests locally
+dotnet test MandelbrotGpu.slnx -c Release --no-build --filter TestCategory=GPU --verbosity normal
+
+# Run hardware-independent tests only (same skip behavior as headless CI)
+$env:MANDELBROTGPU_SKIP_GPU_TESTS='1'
+dotnet test MandelbrotGpu.slnx -c Release --no-build --verbosity normal
+Remove-Item Env:MANDELBROTGPU_SKIP_GPU_TESTS
 
 # Run the interactive app
 dotnet run --project MandelbrotGpu -c Release
@@ -35,14 +43,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build-release.ps1
 
 ## GPU & Shader Change Checklist
 
-GitHub Actions (`windows-latest`) verifies compilation, unit tests, and Release publishing, **but does not run a live hardware OpenGL 4.3+ GPU**. Whenever you modify `Shaders.cs`, `MandelbrotCompute.cs`, `HeightFieldRenderer.cs`, or `MandelbrotApp.cs`:
+GitHub Actions (`windows-latest`) verifies compilation, hardware-independent unit tests, and Release publishing, **and explicitly skips `[TestCategory("GPU")]` tests when no OpenGL 4.3 hardware context is available**. Whenever you modify `Shaders.cs`, `MandelbrotCompute.cs`, `HeightFieldRenderer.cs`, or `MandelbrotApp.cs`:
 
-1. Verify `dotnet test MandelbrotGpu.slnx -c Release` passes (`ShaderInvariantTests` checks uniform `barrier()` control flow, uniform names, and terrain shader invariants).
-2. Perform a live GPU smoke test on Windows covering:
+1. Verify `dotnet test MandelbrotGpu.slnx -c Release` passes locally with a hardware GPU (`ShaderInvariantTests` checks uniform `barrier()` control flow, exact cycle equality `zx == oldX && zy == oldY`, and terrain shader invariants; `GpuHardwareTests` validates all 5 fractal families, non-aligned grids, split vs. unsplit passes, and surface isolation against `CpuFractalReference`).
+2. Perform a live interactive GPU smoke test on Windows covering:
    - Default **Mandelbrot** overview (`Latency` profile)
    - **Preset 6 (`Atomic Filigree`)** in FP64 (`M` / zoom deep)
    - **Auto-Iterations (`U`)** and **Quality / Screenshot** profiles (`N`)
-   - Clean exit (`Esc`) with no warnings in `error.log` or `last-dispatch.log`.
+   - Rapid pan/zoom cancellation, resolution tier changes (`G` / `O`), both WPF HUD windows, and clean exit (`Esc`) with no warnings in `error.log` or `last-dispatch.log`.
 
 ## Feature Planning Artifacts
 

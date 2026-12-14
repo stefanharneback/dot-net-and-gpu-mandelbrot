@@ -9,20 +9,23 @@ A real-time, GPU-accelerated 3D fractal explorer built with **.NET 10**, **Silk.
 ## Features
 
 - **5 Selectable Fractal Families** — Cycle live between Mandelbrot, Julia, Burning Ship, Tricorn, and Celtic views (`T`), each with 6 curated presets (`1..6`)
-- **Specialized OpenGL 4.3 Compute Shaders** — Per-fractal compiled FP32/FP64 shaders with Brent's cycle detection and cardioid/period-2 rejection
-- **TDR-Safe Progressive Tiled Compute** — Heavy FP64 and high-iteration frames run in time-budgeted tiles across frames and cancel immediately on new input
-- **50M Iterations & Log-Scaled Height/Color Normalization** — Supports up to `50,000,000` iterations with `log2(1 + smoothIter)` scaling and optional Auto-Iterations (`U`)
+- **Specialized OpenGL 4.3 Compute Shaders** — Per-fractal compiled FP32/FP64 shaders with exact-equality Brent cycle detection (`zx == oldX && zy == oldY`) and Mandelbrot cardioid/period-2 rejection
+- **Bounded Multi-Pass Scheduling & Separate Surfaces** — Heavy FP64 and high-iteration workloads split into bounded spatial tiles and bounded iteration passes with persisted orbit state, non-blocking OpenGL fence polling (`12 ms` per-frame CPU scheduling target), and isolated display/work surfaces so partial jobs never mix into the rendered view
+- **50M Iterations & Log-Scaled Height/Color Normalization** — Supports up to `50,000,000` iterations with `log2(1 + smoothIter)` scaling and unified Auto-Iterations (`U`)
+- **Pixel-Spacing Automatic Precision** — Automatically selects FP32 vs. FP64 when pixel coordinate steps fall near FP32 ULP resolution limits, keeping `PrecisionStatus` and compute dispatch consistent
 - **GPU-Cached Height-Field Terrain Renderer** — Reusable GPU mesh tiers displaced in the vertex shader directly from VRAM textures and SSBO min/max bounds
-- **Performance Profiles & Adaptive Resolution** — `Latency`, `Balanced`, `Quality`, and `Screenshot` modes tune compute resolution, render mesh density, shading, HUD, and VSync
+- **Asynchronous GPU Timer Metrics** — Separates `Compute CPU submit`, `Compute CPU wait`, `Compute GPU exec`, `Draw CPU submit`, `Draw GPU exec`, `First-frame latency` (input to first submitted draw showing the requested view), and `Completion latency` (input to job completion/publication)
 - **Thread-Safe Dual WPF HUD Windows** — Live status/performance and controls/settings windows stay responsive via lock-free `HudSnapshot` updates
-- **4 Color Palettes** — Vibrant, Fire, Ocean, and Neon palettes tuned for deep-zoom contrast
-- **Runtime Diagnostics & Crash Breadcrumbs** — GL error/reset checks (`CaptureGlHealth`), state dump (`P`), `error.log`, and `last-dispatch.log`
+- **4 Color Palettes & Diagnostics** — Vibrant, Fire, Ocean, and Neon palettes plus `GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS` startup checks, `P` state dump, `error.log`, and `last-dispatch.log`
 
 ## Requirements
 
 - Windows 10/11 (64-bit)
 - .NET 10 SDK
-- A GPU with **OpenGL 4.3+** core profile support (NVIDIA, AMD, or Intel)
+- A GPU and driver supporting **OpenGL 4.3+** core profile with **`GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS >= 1`** (required by the terrain vertex shader for GPU min/max normalization)
+
+> [!NOTE]
+> The `12 ms` per-frame compute loop budget is a **CPU scheduling target**, not a hard timeout guarantee—individual GPU pass execution time still depends on the GPU, driver, and [Windows GPU timeout detection and recovery (TDR)](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/timeout-detection-and-recovery).
 
 ## Quick Start
 
@@ -32,10 +35,16 @@ Run the application:
 dotnet run --project MandelbrotGpu
 ```
 
-Run the build and unit test suite:
+Run the build and all tests (includes hardware OpenGL 4.3 tests when a capable GPU is available; headless CI explicitly reports `[TestCategory("GPU")]` tests as skipped):
 
 ```powershell
 dotnet test MandelbrotGpu.slnx -c Release
+```
+
+Run only the hardware-backed GPU tests locally (or set `MANDELBROTGPU_SKIP_GPU_TESTS=1` to skip them explicitly):
+
+```powershell
+dotnet test MandelbrotGpu.slnx -c Release --filter TestCategory=GPU --verbosity normal
 ```
 
 ### Release Build From Repo Root
@@ -100,26 +109,28 @@ dot-net-and-gpu-mandelbrot/
 ├── DISTRIBUTION.md            # Self-contained distribution guide
 ├── MandelbrotGpu/
 │   ├── Program.cs             # Entry point + fatal error handling
-│   ├── MandelbrotApp.cs       # Main loop, input, progressive compute scheduling, HUD publishing
-│   ├── MandelbrotCompute.cs   # Specialized compute shader cache & cancelable tiled dispatch
-│   ├── Shaders.cs             # GLSL 430 compute + terrain/grid render shaders
-│   ├── HeightFieldRenderer.cs # GPU-cached terrain mesh buffers + texture/palette uploads
-│   ├── HeightFieldFrame.cs    # Compute result metadata + progress state
+│   ├── MandelbrotApp.cs       # Main loop, capability validation, compute/render orchestration
+│   ├── MandelbrotCompute.cs   # Bounded multi-pass compute, fence polling & surface pool
+│   ├── IterationPolicy.cs     # Unified view, preset, zoom, and Auto-Iterations state machine
+│   ├── GpuTimerQueryPool.cs   # Asynchronous GL_TIME_ELAPSED query pool
+│   ├── Shaders.cs             # GLSL 430 compute (orbit-state + min/max) + terrain/grid shaders
+│   ├── HeightFieldRenderer.cs # GPU-cached terrain mesh buffers + palette/frame rendering
+│   ├── HeightFieldFrame.cs    # Published frame handles, view metadata, and progress
 │   ├── TerrainGridCache.cs    # Builds XY terrain grids and index buffers
 │   ├── FractalDefinition.cs   # Fractal definitions, Julia constants, and presets
 │   ├── HotkeyBindings.cs      # Shared hotkey constants, console legend, and WPF->Silk map
 │   ├── HudWindowBase.cs       # Shared WPF HUD styling, layout, and key forwarding
 │   ├── HudSnapshot.cs         # Immutable thread-safe snapshot for HUD windows
-│   ├── StatusHUD.cs           # Live parameters, render state, and performance HUD
+│   ├── StatusHUD.cs           # Live parameters, render state, and separated CPU/GPU metrics HUD
 │   ├── SettingsHUD.cs         # Adjustable settings and controls legend HUD
 │   ├── PerformanceProfile.cs  # Profiles, shading modes, and resolution tiers
-│   ├── PerformanceMetrics.cs  # Timing and allocation snapshot
+│   ├── PerformanceMetrics.cs  # Separated CPU/GPU metrics + AsyncMetricsTracker
 │   ├── Camera.cs              # Orbital camera with spherical coordinates
 │   ├── ColorPalette.cs        # Palette generators and cycle settings
 │   ├── AppCommand.cs          # Queued HUD/window input command
 │   ├── AppDiagnostics.cs      # Fatal error logs and GPU dispatch breadcrumbs
 │   └── ARCHITECTURE.md        # Detailed GPU/CPU pipeline overview
-└── MandelbrotGpu.Tests/       # MSTest suite for core logic and shader invariants
+└── MandelbrotGpu.Tests/       # Deterministic CPU reference, unit tests, and GPU hardware suite
 ```
 
 ## Technology Stack
@@ -129,7 +140,7 @@ dot-net-and-gpu-mandelbrot/
 | Runtime | .NET 10 (`net10.0-windows` + WPF) |
 | Windowing & OpenGL | Silk.NET 2.22.0 (`Windowing`, `Input`, `OpenGL`, `Maths`) |
 | GPU Compute & Rendering | GLSL 430 Core (compute + terrain) & 330 Core (grid overlay) |
-| Testing | MSTest (`Microsoft.NET.Test.Sdk` + `MSTest`) |
+| Testing | MSTest (`Microsoft.NET.Test.Sdk` + `MSTest`) + hidden-window OpenGL 4.3 GPU suite |
 | Math | `System.Numerics` |
 
 ## Workflow Docs

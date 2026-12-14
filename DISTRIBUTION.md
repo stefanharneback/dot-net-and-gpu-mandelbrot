@@ -24,7 +24,7 @@ dotnet publish -c Release -r win-x64 --self-contained true -p:PublishSingleFile=
 
 ## 3. Requirements for your Friends
 - **OS**: Windows 10/11 (64-bit).
-- **GPU**: Must support **OpenGL 4.3** (Standard on most GPUs from the last 10 years).
+- **GPU**: Must support **OpenGL 4.3** Core Profile with **`GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS >= 1`** (Standard on most desktop/laptop GPUs from the last 10 years).
 - **Drivers**: They should have up-to-date GPU drivers installed.
 
 ## Why avoid the single `.exe`?
