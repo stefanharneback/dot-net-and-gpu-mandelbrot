@@ -205,10 +205,33 @@ layout(std430, binding = 1) buffer MinMaxBuffer {
     uint bMaxVal;
 };
 
+struct OrbitState {
+    float zx;
+    float zy;
+    float oldX;
+    float oldY;
+    int iteration;
+    int power;
+    int lam;
+    uint status;
+};
+
+layout(std430, binding = 2) buffer OrbitStateBuffer {
+    OrbitState states[];
+};
+
+layout(std430, binding = 3) buffer ActiveCountBuffer {
+    uint bActiveCount;
+};
+
 uniform int uWidth;
 uniform int uHeight;
 uniform ivec2 uTileOffset;
 uniform ivec2 uTileMax;
+uniform int uTileWidth;
+uniform int uPassStartIteration;
+uniform int uPassEndIteration;
+uniform int uPersistState;
 uniform float uXMin;
 uniform float uYMin;
 uniform float uXMax;
@@ -218,6 +241,7 @@ uniform vec2 uJuliaC;
 
 shared uint localMin;
 shared uint localMax;
+shared uint localActive;
 
 #define FRACTAL_MANDELBROT 0
 #define FRACTAL_JULIA 1
@@ -239,11 +263,11 @@ shared uint localMax;
 
 void main()
 {
-    // Initialize shared variables for the local workgroup
     if (gl_LocalInvocationIndex == 0u)
     {
         localMin = 0xFFFFFFFFu;
         localMax = 0u;
+        localActive = 0u;
     }
     memoryBarrierShared();
     barrier();
@@ -262,40 +286,70 @@ void main()
 #if ACTIVE_FRACTAL == FRACTAL_JULIA
         float cx = uJuliaC.x;
         float cy = uJuliaC.y;
-        float zx = x0;
-        float zy = y0;
 #else
         float cx = x0;
         float cy = y0;
+#endif
+
         float zx = 0.0;
         float zy = 0.0;
+        float oldX = 0.0;
+        float oldY = 0.0;
+        int power = 1;
+        int lam = 0;
+        int iteration = 0;
+        bool alreadyDone = false;
+        bool insideSet = false;
+
+        int localX = pixelCoords.x - uTileOffset.x;
+        int localY = pixelCoords.y - uTileOffset.y;
+        int stateIdx = localY * uTileWidth + localX;
+
+        if (uPersistState != 0 && uPassStartIteration > 0)
+        {
+            OrbitState st = states[stateIdx];
+            if (st.status != 0u)
+            {
+                alreadyDone = true;
+            }
+            else
+            {
+                zx = st.zx;
+                zy = st.zy;
+                oldX = st.oldX;
+                oldY = st.oldY;
+                iteration = st.iteration;
+                power = st.power;
+                lam = st.lam;
+            }
+        }
+        else
+        {
+#if ACTIVE_FRACTAL == FRACTAL_JULIA
+            zx = x0;
+            zy = y0;
 #endif
+            oldX = zx;
+            oldY = zy;
+
+#if ACTIVE_FRACTAL == FRACTAL_MANDELBROT
+            float q = (x0 - 0.25) * (x0 - 0.25) + y0 * y0;
+            if (q * (q + (x0 - 0.25)) <= 0.25 * y0 * y0)
+                insideSet = true;
+
+            float bx = x0 + 1.0;
+            if (!insideSet && (bx * bx + y0 * y0 <= 0.0625))
+                insideSet = true;
+#endif
+        }
+
         float zx2 = zx * zx;
         float zy2 = zy * zy;
 
-        bool insideSet = false;
-
-#if ACTIVE_FRACTAL == FRACTAL_MANDELBROT
-        // Mandelbrot can reject its main cardioid and period-2 bulb before iterating.
-        float q = (x0 - 0.25) * (x0 - 0.25) + y0 * y0;
-        if (q * (q + (x0 - 0.25)) <= 0.25 * y0 * y0)
-            insideSet = true;
-
-        float bx = x0 + 1.0;
-        if (!insideSet && (bx * bx + y0 * y0 <= 0.0625))
-            insideSet = true;
-#endif
-
-        int iteration = 0;
-        if (!insideSet)
+        if (!alreadyDone && !insideSet)
         {
-            float oldX = zx;
-            float oldY = zy;
-            int power = 1;
-            int lam = 0;
-
-            int unrolledLimit = uMaxIterations - 4;
-            while (iteration < unrolledLimit)
+            int passEnd = min(uPassEndIteration, uMaxIterations);
+            while (iteration + 4 <= passEnd)
             {
                 if (zx2 + zy2 > 4.0) break;
                 STEP_ORBIT;
@@ -328,46 +382,66 @@ void main()
                 }
             }
 
-            while (zx2 + zy2 <= 4.0 && iteration < uMaxIterations)
+            while (zx2 + zy2 <= 4.0 && iteration < passEnd)
             {
                 STEP_ORBIT;
             }
         }
 
-        if (!insideSet && iteration < uMaxIterations)
+        if (!alreadyDone)
         {
-            float zn = zx2 + zy2;
-            float nu = 0.0;
-            if (!isnan(zn) && !isinf(zn) && zn > 4.0)
+            if (!insideSet && iteration < uMaxIterations && (zx2 + zy2 > 4.0))
             {
-                float log2zn = max(log2(zn) * 0.5, 1.000001);
-                nu = log2(log2zn);
-            }
-            float smoothIter = max(float(iteration) + 1.0 - nu, 1e-4);
-            float value = log2(1.0 + smoothIter);
-            imageStore(uOutputImage, pixelCoords, vec4(value, 0.0, 0.0, 0.0));
+                float zn = zx2 + zy2;
+                float nu = 0.0;
+                if (!isnan(zn) && !isinf(zn) && zn > 4.0)
+                {
+                    float log2zn = max(log2(zn) * 0.5, 1.000001);
+                    nu = log2(log2zn);
+                }
+                float smoothIter = max(float(iteration) + 1.0 - nu, 1e-4);
+                float value = log2(1.0 + smoothIter);
+                imageStore(uOutputImage, pixelCoords, vec4(value, 0.0, 0.0, 0.0));
 
-            uint uVal = floatBitsToUint(value);
-            atomicMin(localMin, uVal);
-            atomicMax(localMax, uVal);
-        }
-        else
-        {
-            imageStore(uOutputImage, pixelCoords, vec4(0.0));
+                uint uVal = floatBitsToUint(value);
+                atomicMin(localMin, uVal);
+                atomicMax(localMax, uVal);
+
+                if (uPersistState != 0)
+                    states[stateIdx].status = 1u;
+            }
+            else if (insideSet || iteration >= uMaxIterations)
+            {
+                imageStore(uOutputImage, pixelCoords, vec4(0.0));
+                if (uPersistState != 0)
+                    states[stateIdx].status = 2u;
+            }
+            else
+            {
+                states[stateIdx].zx = zx;
+                states[stateIdx].zy = zy;
+                states[stateIdx].oldX = oldX;
+                states[stateIdx].oldY = oldY;
+                states[stateIdx].iteration = iteration;
+                states[stateIdx].power = power;
+                states[stateIdx].lam = lam;
+                states[stateIdx].status = 0u;
+                atomicAdd(localActive, 1u);
+            }
         }
     }
 
-    // Wait for all threads in the workgroup to finish tracking
     memoryBarrierShared();
     barrier();
 
-    // Commit the local extrema to the global SSBO
     if (gl_LocalInvocationIndex == 0u)
     {
         if (localMin != 0xFFFFFFFFu)
             atomicMin(bMinVal, localMin);
         if (localMax != 0u)
             atomicMax(bMaxVal, localMax);
+        if (uPersistState != 0 && localActive != 0u)
+            atomicAdd(bActiveCount, localActive);
     }
 }
 ";
@@ -381,10 +455,33 @@ layout(std430, binding = 1) buffer MinMaxBuffer {
     uint bMaxVal;
 };
 
+struct OrbitState {
+    double zx;
+    double zy;
+    double oldX;
+    double oldY;
+    int iteration;
+    int power;
+    int lam;
+    uint status;
+};
+
+layout(std430, binding = 2) buffer OrbitStateBuffer {
+    OrbitState states[];
+};
+
+layout(std430, binding = 3) buffer ActiveCountBuffer {
+    uint bActiveCount;
+};
+
 uniform int uWidth;
 uniform int uHeight;
 uniform ivec2 uTileOffset;
 uniform ivec2 uTileMax;
+uniform int uTileWidth;
+uniform int uPassStartIteration;
+uniform int uPassEndIteration;
+uniform int uPersistState;
 uniform double uXMin;
 uniform double uYMin;
 uniform double uXMax;
@@ -394,6 +491,7 @@ uniform dvec2 uJuliaC;
 
 shared uint localMin;
 shared uint localMax;
+shared uint localActive;
 
 #define FRACTAL_MANDELBROT 0
 #define FRACTAL_JULIA 1
@@ -415,11 +513,11 @@ shared uint localMax;
 
 void main()
 {
-    // Initialize shared variables for the local workgroup
     if (gl_LocalInvocationIndex == 0u)
     {
         localMin = 0xFFFFFFFFu;
         localMax = 0u;
+        localActive = 0u;
     }
     memoryBarrierShared();
     barrier();
@@ -438,39 +536,70 @@ void main()
 #if ACTIVE_FRACTAL == FRACTAL_JULIA
         double cx = uJuliaC.x;
         double cy = uJuliaC.y;
-        double zx = x0;
-        double zy = y0;
 #else
         double cx = x0;
         double cy = y0;
+#endif
+
         double zx = 0.0;
         double zy = 0.0;
+        double oldX = 0.0;
+        double oldY = 0.0;
+        int power = 1;
+        int lam = 0;
+        int iteration = 0;
+        bool alreadyDone = false;
+        bool insideSet = false;
+
+        int localX = pixelCoords.x - uTileOffset.x;
+        int localY = pixelCoords.y - uTileOffset.y;
+        int stateIdx = localY * uTileWidth + localX;
+
+        if (uPersistState != 0 && uPassStartIteration > 0)
+        {
+            OrbitState st = states[stateIdx];
+            if (st.status != 0u)
+            {
+                alreadyDone = true;
+            }
+            else
+            {
+                zx = st.zx;
+                zy = st.zy;
+                oldX = st.oldX;
+                oldY = st.oldY;
+                iteration = st.iteration;
+                power = st.power;
+                lam = st.lam;
+            }
+        }
+        else
+        {
+#if ACTIVE_FRACTAL == FRACTAL_JULIA
+            zx = x0;
+            zy = y0;
 #endif
+            oldX = zx;
+            oldY = zy;
+
+#if ACTIVE_FRACTAL == FRACTAL_MANDELBROT
+            double q = (x0 - 0.25) * (x0 - 0.25) + y0 * y0;
+            if (q * (q + (x0 - 0.25)) <= 0.25 * y0 * y0)
+                insideSet = true;
+
+            double bx = x0 + 1.0;
+            if (!insideSet && (bx * bx + y0 * y0 <= 0.0625))
+                insideSet = true;
+#endif
+        }
+
         double zx2 = zx * zx;
         double zy2 = zy * zy;
 
-        bool insideSet = false;
-
-#if ACTIVE_FRACTAL == FRACTAL_MANDELBROT
-        double q = (x0 - 0.25) * (x0 - 0.25) + y0 * y0;
-        if (q * (q + (x0 - 0.25)) <= 0.25 * y0 * y0)
-            insideSet = true;
-
-        double bx = x0 + 1.0;
-        if (!insideSet && (bx * bx + y0 * y0 <= 0.0625))
-            insideSet = true;
-#endif
-
-        int iteration = 0;
-        if (!insideSet)
+        if (!alreadyDone && !insideSet)
         {
-            double oldX = zx;
-            double oldY = zy;
-            int power = 1;
-            int lam = 0;
-
-            int unrolledLimit = uMaxIterations - 4;
-            while (iteration < unrolledLimit)
+            int passEnd = min(uPassEndIteration, uMaxIterations);
+            while (iteration + 4 <= passEnd)
             {
                 if (zx2 + zy2 > 4.0) break;
                 STEP_ORBIT;
@@ -503,47 +632,66 @@ void main()
                 }
             }
 
-            while (zx2 + zy2 <= 4.0 && iteration < uMaxIterations)
+            while (zx2 + zy2 <= 4.0 && iteration < passEnd)
             {
                 STEP_ORBIT;
             }
         }
 
-        if (!insideSet && iteration < uMaxIterations)
+        if (!alreadyDone)
         {
-            double zn = zx2 + zy2;
-            double nu = 0.0;
-            if (!isnan(zn) && !isinf(zn) && zn > 4.0 && zn < 1e30)
+            if (!insideSet && iteration < uMaxIterations && (zx2 + zy2 > 4.0))
             {
-                // fallback to float for log operations as double logic isn't strictly necessary for shading calculation
-                float log2zn = max(log2(float(zn)) * 0.5, 1.000001);
-                nu = double(log2(log2zn));
-            }
-            float smoothIter = max(float(double(iteration) + 1.0 - nu), 1e-4);
-            float value = log2(1.0 + smoothIter);
-            imageStore(uOutputImage, pixelCoords, vec4(value, 0.0, 0.0, 0.0));
+                double zn = zx2 + zy2;
+                double nu = 0.0;
+                if (!isnan(zn) && !isinf(zn) && zn > 4.0 && zn < 1e30)
+                {
+                    float log2zn = max(log2(float(zn)) * 0.5, 1.000001);
+                    nu = double(log2(log2zn));
+                }
+                float smoothIter = max(float(double(iteration) + 1.0 - nu), 1e-4);
+                float value = log2(1.0 + smoothIter);
+                imageStore(uOutputImage, pixelCoords, vec4(value, 0.0, 0.0, 0.0));
 
-            uint uVal = floatBitsToUint(value);
-            atomicMin(localMin, uVal);
-            atomicMax(localMax, uVal);
-        }
-        else
-        {
-            imageStore(uOutputImage, pixelCoords, vec4(0.0));
+                uint uVal = floatBitsToUint(value);
+                atomicMin(localMin, uVal);
+                atomicMax(localMax, uVal);
+
+                if (uPersistState != 0)
+                    states[stateIdx].status = 1u;
+            }
+            else if (insideSet || iteration >= uMaxIterations)
+            {
+                imageStore(uOutputImage, pixelCoords, vec4(0.0));
+                if (uPersistState != 0)
+                    states[stateIdx].status = 2u;
+            }
+            else
+            {
+                states[stateIdx].zx = zx;
+                states[stateIdx].zy = zy;
+                states[stateIdx].oldX = oldX;
+                states[stateIdx].oldY = oldY;
+                states[stateIdx].iteration = iteration;
+                states[stateIdx].power = power;
+                states[stateIdx].lam = lam;
+                states[stateIdx].status = 0u;
+                atomicAdd(localActive, 1u);
+            }
         }
     }
 
-    // Wait for all threads in the workgroup to finish tracking
     memoryBarrierShared();
     barrier();
 
-    // Commit the local extrema to the global SSBO
     if (gl_LocalInvocationIndex == 0u)
     {
         if (localMin != 0xFFFFFFFFu)
             atomicMin(bMinVal, localMin);
         if (localMax != 0u)
             atomicMax(bMaxVal, localMax);
+        if (uPersistState != 0 && localActive != 0u)
+            atomicAdd(bActiveCount, localActive);
     }
 }
 ";

@@ -22,6 +22,18 @@ public sealed class HeightFieldFrame
         ManagedAllocatedBytes = managedAllocatedBytes;
     }
 
+    public ulong JobId { get; init; }
+
+    public FractalKind FractalType { get; init; }
+
+    public double CenterX { get; init; }
+
+    public double CenterY { get; init; }
+
+    public double Zoom { get; init; }
+
+    public int MaxIterations { get; init; }
+
     public float[]? Data { get; }
 
     public int Width { get; }

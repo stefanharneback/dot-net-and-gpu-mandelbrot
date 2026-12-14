@@ -28,12 +28,9 @@ public sealed unsafe class HeightFieldRenderer : IDisposable
     private readonly int _shadingModeLocation;
 
     private readonly Dictionary<int, MeshBuffers> _meshCache = new();
-    private readonly uint _heightTexture;
     private readonly uint _paletteTexture;
 
     private MeshBuffers _activeMesh;
-    private int _heightTextureWidth;
-    private int _heightTextureHeight;
     private bool _disposed;
 
     public HeightFieldRenderer(GL gl, uint shaderProgram)
@@ -52,10 +49,7 @@ public sealed unsafe class HeightFieldRenderer : IDisposable
         _paletteCyclesLocation = _gl.GetUniformLocation(_shaderProgram, "uPaletteCycles");
         _shadingModeLocation = _gl.GetUniformLocation(_shaderProgram, "uShadingMode");
 
-        _heightTexture = _gl.GenTexture();
         _paletteTexture = _gl.GenTexture();
-
-        ConfigureHeightTexture();
         ConfigurePaletteTexture();
 
         _gl.UseProgram(_shaderProgram);
@@ -66,8 +60,6 @@ public sealed unsafe class HeightFieldRenderer : IDisposable
         if (paletteLocation >= 0)
             _gl.Uniform1(paletteLocation, 1);
     }
-
-    public uint HeightTexture => _heightTexture;
 
     public int RenderMeshResolution { get; private set; }
 
@@ -153,29 +145,6 @@ public sealed unsafe class HeightFieldRenderer : IDisposable
         }
     }
 
-    public unsafe void EnsureTextureSize(int width, int height)
-    {
-        if (width == _heightTextureWidth && height == _heightTextureHeight)
-            return;
-
-        _gl.ActiveTexture(TextureUnit.Texture0);
-        _gl.BindTexture(TextureTarget.Texture2D, _heightTexture);
-
-        _gl.TexImage2D(
-            TextureTarget.Texture2D,
-            0,
-            (int)InternalFormat.R32f,
-            (uint)width,
-            (uint)height,
-            0,
-            PixelFormat.Red,
-            PixelType.Float,
-            (void*)0);
-
-        _heightTextureWidth = width;
-        _heightTextureHeight = height;
-    }
-
     public void Render(
         Matrix4x4 model,
         Matrix4x4 view,
@@ -188,7 +157,7 @@ public sealed unsafe class HeightFieldRenderer : IDisposable
         ShadingMode shadingMode,
         bool wireframeMode)
     {
-        if (_activeMesh.Vao == 0 || _activeMesh.IndexCount == 0)
+        if (_activeMesh.Vao == 0 || _activeMesh.IndexCount == 0 || frame.TextureHandle == 0 || frame.BoundsBufferHandle == 0)
             return;
 
         _gl.UseProgram(_shaderProgram);
@@ -203,7 +172,7 @@ public sealed unsafe class HeightFieldRenderer : IDisposable
         if (_heightScaleLocation >= 0)
             _gl.Uniform1(_heightScaleLocation, heightScale);
         if (_texelSizeLocation >= 0)
-            _gl.Uniform2(_texelSizeLocation, 1f / frame.Width, 1f / frame.Height);
+            _gl.Uniform2(_texelSizeLocation, 1f / Math.Max(frame.Width, 1), 1f / Math.Max(frame.Height, 1));
         if (_gridStepLocation >= 0)
             _gl.Uniform2(_gridStepLocation, _activeMesh.GridStep.X, _activeMesh.GridStep.Y);
         if (_paletteCyclesLocation >= 0)
@@ -214,7 +183,7 @@ public sealed unsafe class HeightFieldRenderer : IDisposable
         _gl.BindBufferBase(BufferTargetARB.ShaderStorageBuffer, 1, frame.BoundsBufferHandle);
 
         _gl.ActiveTexture(TextureUnit.Texture0);
-        _gl.BindTexture(TextureTarget.Texture2D, _heightTexture);
+        _gl.BindTexture(TextureTarget.Texture2D, frame.TextureHandle);
         _gl.ActiveTexture(TextureUnit.Texture1);
         _gl.BindTexture(TextureTarget.Texture2D, _paletteTexture);
 
@@ -234,7 +203,6 @@ public sealed unsafe class HeightFieldRenderer : IDisposable
             return;
 
         _disposed = true;
-        _gl.DeleteTexture(_heightTexture);
         _gl.DeleteTexture(_paletteTexture);
 
         foreach (MeshBuffers mesh in _meshCache.Values)
@@ -246,16 +214,6 @@ public sealed unsafe class HeightFieldRenderer : IDisposable
 
         _meshCache.Clear();
         _activeMesh = default;
-    }
-
-    private void ConfigureHeightTexture()
-    {
-        _gl.ActiveTexture(TextureUnit.Texture0);
-        _gl.BindTexture(TextureTarget.Texture2D, _heightTexture);
-        _gl.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)GLEnum.Linear);
-        _gl.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)GLEnum.Linear);
-        _gl.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)GLEnum.ClampToEdge);
-        _gl.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)GLEnum.ClampToEdge);
     }
 
     private void ConfigurePaletteTexture()

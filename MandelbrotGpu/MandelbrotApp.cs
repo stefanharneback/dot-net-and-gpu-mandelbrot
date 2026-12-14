@@ -674,21 +674,24 @@ public sealed class MandelbrotApp : IDisposable
         _recomputeJobStartTimestamp = Stopwatch.GetTimestamp();
 
         DispatchPlan plan = _compute.PlanDispatch();
-        _activeRecomputeHeavy = plan.TileCount > 1 || !plan.UseF32;
+        _activeRecomputeHeavy = plan.TotalPasses > 1 || !plan.UseF32;
         if (_activeRecomputeHeavy)
         {
             AppDiagnostics.TryWriteDispatchBreadcrumb("InProgress", BuildDiagnosticSnapshot());
             _wroteDispatchBreadcrumb = true;
         }
 
-        _terrainRenderer.EnsureTextureSize(_compute.Width, _compute.Height);
-        _compute.BeginCompute(_terrainRenderer.HeightTexture);
+        _compute.BeginCompute();
         _needsRecompute = false;
 
         if (synchronous)
         {
             while (_compute.HasPendingCompute)
+            {
                 StepRecomputeFractal(double.MaxValue);
+                if (_compute.HasPendingCompute)
+                    Thread.Sleep(0);
+            }
         }
         else
         {
@@ -698,20 +701,20 @@ public sealed class MandelbrotApp : IDisposable
 
     private void StepRecomputeFractal(double frameBudgetMs = 12.0)
     {
-        HeightFieldFrame frame = _compute.StepCompute(frameBudgetMs);
+        HeightFieldFrame? frame = _compute.StepCompute(frameBudgetMs);
+        if (frame == null)
+            return;
+
         _currentFrame = frame;
 
-        if (frame.IsComplete)
+        if (_activeRecomputeHeavy || !_checkedInitialGlHealth)
         {
-            if (_activeRecomputeHeavy || !_checkedInitialGlHealth)
-            {
-                CaptureGlHealth();
-                _checkedInitialGlHealth = true;
-            }
-
-            if (_activeRecomputeHeavy)
-                AppDiagnostics.TryWriteDispatchBreadcrumb("Completed", BuildDiagnosticSnapshot());
+            CaptureGlHealth();
+            _checkedInitialGlHealth = true;
         }
+
+        if (_activeRecomputeHeavy)
+            AppDiagnostics.TryWriteDispatchBreadcrumb("Completed", BuildDiagnosticSnapshot());
 
         _latestMetrics = _latestMetrics with
         {
@@ -720,9 +723,7 @@ public sealed class MandelbrotApp : IDisposable
             ReadbackMs = frame.ReadbackMs,
             TextureUploadMs = frame.TextureUploadMs,
             GridBuildMs = _terrainRenderer.LastGridBuildMs,
-            InteractionLatencyMs = frame.IsComplete
-                ? Stopwatch.GetElapsedTime(_recomputeJobStartTimestamp).TotalMilliseconds
-                : _latestMetrics.InteractionLatencyMs,
+            InteractionLatencyMs = Stopwatch.GetElapsedTime(_recomputeJobStartTimestamp).TotalMilliseconds,
             ManagedAllocatedBytes = frame.ManagedAllocatedBytes
         };
     }

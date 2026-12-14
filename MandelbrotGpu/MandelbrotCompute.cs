@@ -1,5 +1,5 @@
-using Silk.NET.OpenGL;
 using System.Diagnostics;
+using Silk.NET.OpenGL;
 
 namespace MandelbrotGpu;
 
@@ -10,17 +10,30 @@ public enum PrecisionMode
     ForceFP64
 }
 
-public readonly record struct DispatchPlan(bool UseF32, int TileSize, int TileCount);
+public readonly record struct DispatchPlan(
+    bool UseF32,
+    int TileSize,
+    int TileCount,
+    int IterationsPerPass,
+    int PassesPerTile,
+    int TotalPasses,
+    long MaxWorkUnitsPerPass);
 
 /// <summary>
 /// GPU-accelerated fractal set computation using specialized OpenGL Compute Shaders.
-/// Supports progressive multi-frame tiled execution that can be canceled cleanly on new input.
+/// Splits heavy workloads into bounded iteration passes, polls fences without blocking,
+/// and isolates in-progress work textures/bounds from the published display surface.
 /// </summary>
 public sealed class MandelbrotCompute : IDisposable
 {
-    private const int WorkgroupSize = 8;
-    private const int MinTileSize = 32;
-    private const long MaxSingleDispatchWorkUnits = 4_000_000_000L;
+    internal const int WorkgroupSize = 8;
+    internal const int MinTileSize = 32;
+    internal const long DefaultMaxPassWorkUnits = 1_500_000_000L;
+    private const int OrbitStateStrideBytes = 48; // Covers both FP32 (32B) and FP64 (48B) std430 OrbitState structs.
+    private const int MaxPooledFreeSurfaces = 2;
+
+    // Zoom threshold: below this, float is accurate enough (fast), above we need double
+    public const double FloatPrecisionZoomLimit = 500_000.0;
 
     private readonly record struct ComputeProgramBinding(
         uint Handle,
@@ -28,6 +41,10 @@ public sealed class MandelbrotCompute : IDisposable
         int UHeight,
         int UTileOffset,
         int UTileMax,
+        int UTileWidth,
+        int UPassStartIteration,
+        int UPassEndIteration,
+        int UPersistState,
         int UXMin,
         int UYMin,
         int UXMax,
@@ -35,16 +52,116 @@ public sealed class MandelbrotCompute : IDisposable
         int UMaxIterations,
         int UJuliaC);
 
+    private readonly record struct InFlightPass(
+        nint Fence,
+        bool IsMultiPassTile,
+        bool IsFinalPassOfTile,
+        int PassCountSpan);
+
+    private readonly record struct RetiredSurface(
+        HeightFieldSurface Surface,
+        nint Fence);
+
+    private sealed unsafe class HeightFieldSurface : IDisposable
+    {
+        private readonly GL _gl;
+
+        public HeightFieldSurface(GL gl, int width, int height)
+        {
+            _gl = gl;
+            Width = width;
+            Height = height;
+
+            HeightTexture = _gl.GenTexture();
+            _gl.ActiveTexture(TextureUnit.Texture0);
+            _gl.BindTexture(TextureTarget.Texture2D, HeightTexture);
+            _gl.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)GLEnum.Linear);
+            _gl.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)GLEnum.Linear);
+            _gl.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)GLEnum.ClampToEdge);
+            _gl.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)GLEnum.ClampToEdge);
+            _gl.TexImage2D(
+                TextureTarget.Texture2D,
+                0,
+                (int)InternalFormat.R32f,
+                (uint)width,
+                (uint)height,
+                0,
+                PixelFormat.Red,
+                PixelType.Float,
+                (void*)0);
+
+            BoundsBuffer = _gl.GenBuffer();
+            _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, BoundsBuffer);
+            _gl.BufferData(BufferTargetARB.ShaderStorageBuffer, 2 * sizeof(uint), null, BufferUsageARB.DynamicCopy);
+            _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, 0);
+        }
+
+        public uint HeightTexture { get; }
+        public uint BoundsBuffer { get; }
+        public int Width { get; }
+        public int Height { get; }
+        public bool Disposed { get; private set; }
+
+        public void ClearBounds()
+        {
+            _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, BoundsBuffer);
+            ReadOnlySpan<uint> initialMinMax = stackalloc uint[] { 0xFFFFFFFFu, 0u };
+            fixed (uint* ptr = initialMinMax)
+            {
+                _gl.BufferSubData(BufferTargetARB.ShaderStorageBuffer, 0, 2 * sizeof(uint), ptr);
+            }
+            _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, 0);
+        }
+
+        public void Dispose()
+        {
+            if (Disposed)
+                return;
+
+            Disposed = true;
+            _gl.DeleteTexture(HeightTexture);
+            _gl.DeleteBuffer(BoundsBuffer);
+        }
+    }
+
+    private sealed class ComputeJobState
+    {
+        public required ulong JobId { get; init; }
+        public required HeightFieldSurface Surface { get; init; }
+        public required DispatchPlan Plan { get; init; }
+        public required ComputeProgramBinding Binding { get; init; }
+        public required FractalKind FractalType { get; init; }
+        public required double CenterX { get; init; }
+        public required double CenterY { get; init; }
+        public required double Zoom { get; init; }
+        public required int MaxIterations { get; init; }
+        public required string PrecisionStatus { get; init; }
+        public required double XMin { get; init; }
+        public required double XMax { get; init; }
+        public required double YMin { get; init; }
+        public required double YMax { get; init; }
+        public required double JuliaX { get; init; }
+        public required double JuliaY { get; init; }
+        public int NextTileX { get; set; }
+        public int NextTileY { get; set; }
+        public int CurrentPassIndex { get; set; }
+        public int CompletedPasses { get; set; }
+        public bool AllPassesSubmitted { get; set; }
+        public long AllocatedBefore { get; init; }
+        public double AccumulatedSubmitMs { get; set; }
+        public double AccumulatedWaitMs { get; set; }
+        public List<InFlightPass> InFlight { get; } = new();
+    }
+
     public PrecisionMode CurrentPrecisionMode { get; set; } = PrecisionMode.Auto;
     public bool IsComputing { get; private set; }
     public bool HasPendingCompute { get; private set; }
     public float ComputeProgress { get; private set; } = 1f;
     public int LastTileSize { get; private set; }
     public int LastTileCount { get; private set; }
+    public int LastPassesPerTile { get; private set; }
     public bool LastDispatchUsedF64 { get; private set; }
-
-    // Zoom threshold: below this, float is accurate enough (fast), above we need double
-    public const double FloatPrecisionZoomLimit = 500_000.0;
+    public HeightFieldFrame? PublishedFrame { get; private set; }
 
     public FractalKind FractalType { get; set; } = FractalKind.Mandelbrot;
     public double CenterX { get; set; } = -0.5;
@@ -56,7 +173,6 @@ public sealed class MandelbrotCompute : IDisposable
     public int Width { get; private set; }
     public int Height { get; private set; }
 
-    // Reported mode so UI can display it
     public string PrecisionStatus => CurrentPrecisionMode switch
     {
         PrecisionMode.ForceFP32 => "FORCED FP32 (Fast)",
@@ -64,25 +180,24 @@ public sealed class MandelbrotCompute : IDisposable
         _ => Zoom < FloatPrecisionZoomLimit ? "AUTO: FP32 (Fast)" : "AUTO: FP64 (Precise)"
     };
 
+    internal int LiveSurfaceCount =>
+        (_publishedSurface is { Disposed: false } ? 1 : 0) +
+        (_activeJob?.Surface is { Disposed: false } ? 1 : 0) +
+        _retiredSurfaces.Count +
+        _freeSurfaces.Count;
+
     private readonly GL _gl;
     private readonly Dictionary<(FractalKind Kind, bool UseF32), ComputeProgramBinding> _programs = new();
-    private readonly uint _ssboMinMax;
-    private bool _disposed;
+    private readonly List<RetiredSurface> _retiredSurfaces = new();
+    private readonly Stack<HeightFieldSurface> _freeSurfaces = new();
+    private readonly uint _ssboOrbitState;
+    private readonly uint _ssboActiveCount;
+    private nuint _orbitStateCapacityBytes;
 
-    // Active progressive compute job state
-    private uint _activeTargetTexture;
-    private DispatchPlan _activePlan;
-    private ComputeProgramBinding _activeBinding;
-    private double _activeXMin;
-    private double _activeXMax;
-    private double _activeYMin;
-    private double _activeYMax;
-    private int _activeNextTileX;
-    private int _activeNextTileY;
-    private int _activeCompletedTiles;
-    private long _activeAllocatedBefore;
-    private double _accumulatedDispatchMs;
-    private double _accumulatedSyncMs;
+    private HeightFieldSurface? _publishedSurface;
+    private ComputeJobState? _activeJob;
+    private ulong _nextJobId = 1;
+    private bool _disposed;
 
     public MandelbrotCompute(GL gl, int width, int height)
     {
@@ -93,12 +208,14 @@ public sealed class MandelbrotCompute : IDisposable
         // Pre-warm default Mandelbrot FP32 shader at startup to validate compute shader support early.
         GetOrCreateProgram(FractalKind.Mandelbrot, useF32: true);
 
-        // Create SSBO for min/max tracking (2 uints)
-        _ssboMinMax = _gl.GenBuffer();
-        _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, _ssboMinMax);
-        // Allocate 8 bytes (2x uint)
-        unsafe { _gl.BufferData(BufferTargetARB.ShaderStorageBuffer, 2 * sizeof(uint), null, BufferUsageARB.DynamicCopy); }
-        _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, 0);
+        _ssboOrbitState = _gl.GenBuffer();
+        _ssboActiveCount = _gl.GenBuffer();
+        unsafe
+        {
+            _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, _ssboActiveCount);
+            _gl.BufferData(BufferTargetARB.ShaderStorageBuffer, sizeof(uint), null, BufferUsageARB.DynamicRead);
+            _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, 0);
+        }
 
         Console.WriteLine("Fractal compute initialized with OpenGL Compute Shaders.");
     }
@@ -117,6 +234,10 @@ public sealed class MandelbrotCompute : IDisposable
             _gl.GetUniformLocation(handle, "uHeight"),
             _gl.GetUniformLocation(handle, "uTileOffset"),
             _gl.GetUniformLocation(handle, "uTileMax"),
+            _gl.GetUniformLocation(handle, "uTileWidth"),
+            _gl.GetUniformLocation(handle, "uPassStartIteration"),
+            _gl.GetUniformLocation(handle, "uPassEndIteration"),
+            _gl.GetUniformLocation(handle, "uPersistState"),
             _gl.GetUniformLocation(handle, "uXMin"),
             _gl.GetUniformLocation(handle, "uYMin"),
             _gl.GetUniformLocation(handle, "uXMax"),
@@ -157,7 +278,7 @@ public sealed class MandelbrotCompute : IDisposable
     }
 
     /// <summary>
-    /// Computes a TDR-safe dispatch plan, splitting heavy FP64 or high-iteration frames into aligned tiles.
+    /// Computes a TDR-safe dispatch plan, bounding work per pass in both space (tiles) and iterations (passes).
     /// </summary>
     public DispatchPlan PlanDispatch() =>
         CalculateDispatchPlan(Width, Height, MaxIterations, Zoom, CurrentPrecisionMode);
@@ -167,7 +288,8 @@ public sealed class MandelbrotCompute : IDisposable
         int height,
         int maxIterations,
         double zoom,
-        PrecisionMode precisionMode)
+        PrecisionMode precisionMode,
+        long maxPassWorkUnits = DefaultMaxPassWorkUnits)
     {
         bool useF32 = precisionMode switch
         {
@@ -178,62 +300,102 @@ public sealed class MandelbrotCompute : IDisposable
 
         long precisionWeight = useF32 ? 1L : 64L;
         int iterations = Math.Max(maxIterations, 1);
-        long workUnits = (long)width * height * iterations * precisionWeight;
-        int maxDimension = Math.Max(width, height);
+        int maxDimension = Math.Max(Math.Max(width, height), 1);
+        long safeBudget = Math.Max(1L, maxPassWorkUnits);
 
-        if (workUnits <= MaxSingleDispatchWorkUnits)
-            return new DispatchPlan(useF32, maxDimension, 1);
+        double totalWorkUnits = (double)width * height * iterations * precisionWeight;
+        if (totalWorkUnits <= safeBudget)
+        {
+            long exactWork = (long)width * height * iterations * precisionWeight;
+            return new DispatchPlan(useF32, maxDimension, 1, iterations, 1, 1, exactWork);
+        }
 
-        double pixelsPerTile = (double)MaxSingleDispatchWorkUnits / ((double)iterations * precisionWeight);
-        int rawTileSize = (int)Math.Floor(Math.Sqrt(Math.Max(1.0, pixelsPerTile)));
+        double pixelsPerSinglePassTile = (double)safeBudget / ((double)iterations * precisionWeight);
+        int rawTileSize = (int)Math.Floor(Math.Sqrt(Math.Max(1.0, pixelsPerSinglePassTile)));
         int alignedTileSize = (rawTileSize / WorkgroupSize) * WorkgroupSize;
-        int tileSize = Math.Clamp(alignedTileSize, MinTileSize, maxDimension);
+
+        int tileSize;
+        int iterationsPerPass;
+        int passesPerTile;
+
+        if (alignedTileSize >= MinTileSize)
+        {
+            tileSize = Math.Clamp(alignedTileSize, MinTileSize, maxDimension);
+            iterationsPerPass = iterations;
+            passesPerTile = 1;
+        }
+        else
+        {
+            tileSize = Math.Min(MinTileSize, maxDimension);
+            long maxTilePixels = (long)Math.Min(tileSize, width) * Math.Min(tileSize, height);
+            long maxItersRaw = safeBudget / (Math.Max(1L, maxTilePixels) * precisionWeight);
+
+            if (maxItersRaw >= 4)
+                iterationsPerPass = (int)Math.Min(iterations, (maxItersRaw / 4L) * 4L);
+            else
+                iterationsPerPass = (int)Math.Min(iterations, Math.Max(1L, maxItersRaw));
+
+            passesPerTile = (iterations + iterationsPerPass - 1) / iterationsPerPass;
+        }
 
         int tilesX = (width + tileSize - 1) / tileSize;
         int tilesY = (height + tileSize - 1) / tileSize;
-        return new DispatchPlan(useF32, tileSize, tilesX * tilesY);
+        int tileCount = tilesX * tilesY;
+        int totalPasses = tileCount * passesPerTile;
+
+        long worstTilePixels = (long)Math.Min(tileSize, width) * Math.Min(tileSize, height);
+        long maxWorkUnitsPerPass = worstTilePixels * iterationsPerPass * precisionWeight;
+
+        return new DispatchPlan(useF32, tileSize, tileCount, iterationsPerPass, passesPerTile, totalPasses, maxWorkUnitsPerPass);
     }
 
     /// <summary>
-    /// Starts (or restarts) a fractal computation job for the target texture.
-    /// Any previously pending multi-frame job is canceled immediately.
+    /// Starts (or restarts) a compute job on an isolated work surface.
+    /// Any in-progress job is retired immediately without affecting the currently published display surface.
     /// </summary>
-    public void BeginCompute(uint targetTextureHandle)
+    public void BeginCompute()
     {
-        double aspectRatio = (double)Width / Height;
+        RetireActiveJob();
+        ReclaimRetiredSurfaces();
+
+        double aspectRatio = (double)Width / Math.Max(Height, 1);
         double rangeY = 2.0 / Zoom;
         double rangeX = rangeY * aspectRatio;
 
-        _activeXMin = CenterX - rangeX;
-        _activeXMax = CenterX + rangeX;
-        _activeYMin = CenterY - rangeY;
-        _activeYMax = CenterY + rangeY;
+        DispatchPlan plan = PlanDispatch();
+        ComputeProgramBinding binding = GetOrCreateProgram(FractalType, plan.UseF32);
+        HeightFieldSurface workSurface = AcquireWorkSurface(Width, Height);
+        workSurface.ClearBounds();
 
-        _activePlan = PlanDispatch();
-        _activeBinding = GetOrCreateProgram(FractalType, _activePlan.UseF32);
-        _activeTargetTexture = targetTextureHandle;
-        _activeNextTileX = 0;
-        _activeNextTileY = 0;
-        _activeCompletedTiles = 0;
-        _activeAllocatedBefore = GC.GetTotalAllocatedBytes(false);
-        _accumulatedDispatchMs = 0;
-        _accumulatedSyncMs = 0;
+        if (plan.PassesPerTile > 1)
+            EnsureOrbitStateCapacity(Math.Min(plan.TileSize, Width) * Math.Min(plan.TileSize, Height));
 
-        LastTileSize = _activePlan.TileSize;
-        LastTileCount = _activePlan.TileCount;
-        LastDispatchUsedF64 = !_activePlan.UseF32;
-
-        // Clear the MinMax SSBO [0xFFFFFFFF, 0] once at the start of the job.
-        _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, _ssboMinMax);
-        ReadOnlySpan<uint> initialMinMax = stackalloc uint[] { 0xFFFFFFFFu, 0u };
-        unsafe
+        ulong jobId = _nextJobId++;
+        _activeJob = new ComputeJobState
         {
-            fixed (uint* ptr = initialMinMax)
-            {
-                _gl.BufferSubData(BufferTargetARB.ShaderStorageBuffer, 0, 2 * sizeof(uint), ptr);
-            }
-        }
-        _gl.BindBufferBase(BufferTargetARB.ShaderStorageBuffer, 1, _ssboMinMax);
+            JobId = jobId,
+            Surface = workSurface,
+            Plan = plan,
+            Binding = binding,
+            FractalType = FractalType,
+            CenterX = CenterX,
+            CenterY = CenterY,
+            Zoom = Zoom,
+            MaxIterations = Math.Max(MaxIterations, 1),
+            PrecisionStatus = PrecisionStatus,
+            XMin = CenterX - rangeX,
+            XMax = CenterX + rangeX,
+            YMin = CenterY - rangeY,
+            YMax = CenterY + rangeY,
+            JuliaX = JuliaConstantX,
+            JuliaY = JuliaConstantY,
+            AllocatedBefore = GC.GetTotalAllocatedBytes(false)
+        };
+
+        LastTileSize = plan.TileSize;
+        LastTileCount = plan.TileCount;
+        LastPassesPerTile = plan.PassesPerTile;
+        LastDispatchUsedF64 = !plan.UseF32;
 
         HasPendingCompute = true;
         IsComputing = true;
@@ -241,152 +403,347 @@ public sealed class MandelbrotCompute : IDisposable
     }
 
     /// <summary>
-    /// Executes one frame's time-budgeted batch of tiles for the active compute job.
+    /// Polls in-flight GPU fences without blocking and submits bounded compute passes
+    /// within <paramref name="targetBudgetMs"/>. Returns a completed <see cref="HeightFieldFrame"/>
+    /// only when the entire active job finishes; otherwise returns <c>null</c> and leaves the
+    /// published display surface untouched.
     /// </summary>
-    public HeightFieldFrame StepCompute(double frameBudgetMs = 12.0)
+    public HeightFieldFrame? StepCompute(double targetBudgetMs = 12.0)
     {
-        if (!HasPendingCompute)
-        {
-            return new HeightFieldFrame(
-                null,
-                Width,
-                Height,
-                PrecisionStatus,
-                _accumulatedDispatchMs,
-                _accumulatedSyncMs,
-                0.0,
-                0)
-            {
-                TextureHandle = _activeTargetTexture,
-                BoundsBufferHandle = _ssboMinMax,
-                IsComplete = true,
-                Progress = 1f
-            };
-        }
+        ReclaimRetiredSurfaces();
+
+        ComputeJobState? job = _activeJob;
+        if (job == null)
+            return null;
 
         long stepStart = Stopwatch.GetTimestamp();
 
-        _gl.BindBufferBase(BufferTargetARB.ShaderStorageBuffer, 1, _ssboMinMax);
-        _gl.BindImageTexture(0, _activeTargetTexture, 0, false, 0, GLEnum.WriteOnly, GLEnum.R32f);
+        long waitStart = Stopwatch.GetTimestamp();
+        PollJobFences(job);
+        job.AccumulatedWaitMs += Stopwatch.GetElapsedTime(waitStart).TotalMilliseconds;
 
-        _gl.UseProgram(_activeBinding.Handle);
-        _gl.Uniform1(_activeBinding.UWidth, Width);
-        _gl.Uniform1(_activeBinding.UHeight, Height);
-        _gl.Uniform1(_activeBinding.UMaxIterations, MaxIterations);
+        int maxInFlight = job.Plan.PassesPerTile > 1 ? 1 : 2;
+        int submittedThisStep = 0;
 
-        if (_activePlan.UseF32)
+        if (!job.AllPassesSubmitted && job.InFlight.Count < maxInFlight)
         {
-            _gl.Uniform1(_activeBinding.UXMin, (float)_activeXMin);
-            _gl.Uniform1(_activeBinding.UYMin, (float)_activeYMin);
-            _gl.Uniform1(_activeBinding.UXMax, (float)_activeXMax);
-            _gl.Uniform1(_activeBinding.UYMax, (float)_activeYMax);
-            if (_activeBinding.UJuliaC >= 0)
-                _gl.Uniform2(_activeBinding.UJuliaC, (float)JuliaConstantX, (float)JuliaConstantY);
-        }
-        else
-        {
-            _gl.Uniform1(_activeBinding.UXMin, _activeXMin);
-            _gl.Uniform1(_activeBinding.UYMin, _activeYMin);
-            _gl.Uniform1(_activeBinding.UXMax, _activeXMax);
-            _gl.Uniform1(_activeBinding.UYMax, _activeYMax);
-            if (_activeBinding.UJuliaC >= 0)
-                _gl.Uniform2(_activeBinding.UJuliaC, JuliaConstantX, JuliaConstantY);
-        }
+            long submitStart = Stopwatch.GetTimestamp();
 
-        while (_activeNextTileY < Height)
-        {
-            int tileH = Math.Min(_activePlan.TileSize, Height - _activeNextTileY);
-            int tileW = Math.Min(_activePlan.TileSize, Width - _activeNextTileX);
-
-            _gl.Uniform2(_activeBinding.UTileOffset, _activeNextTileX, _activeNextTileY);
-            _gl.Uniform2(_activeBinding.UTileMax, _activeNextTileX + tileW, _activeNextTileY + tileH);
-
-            uint numGroupsX = (uint)((tileW + WorkgroupSize - 1) / WorkgroupSize);
-            uint numGroupsY = (uint)((tileH + WorkgroupSize - 1) / WorkgroupSize);
-
-            _gl.DispatchCompute(numGroupsX, numGroupsY, 1);
-            if (_activePlan.TileCount > 1)
-                _gl.Finish();
-
-            _activeCompletedTiles++;
-            _activeNextTileX += _activePlan.TileSize;
-            if (_activeNextTileX >= Width)
+            _gl.BindBufferBase(BufferTargetARB.ShaderStorageBuffer, 1, job.Surface.BoundsBuffer);
+            if (job.Plan.PassesPerTile > 1)
             {
-                _activeNextTileX = 0;
-                _activeNextTileY += _activePlan.TileSize;
+                _gl.BindBufferBase(BufferTargetARB.ShaderStorageBuffer, 2, _ssboOrbitState);
+                _gl.BindBufferBase(BufferTargetARB.ShaderStorageBuffer, 3, _ssboActiveCount);
             }
 
-            if (_activePlan.TileCount > 1 &&
-                _activeCompletedTiles < _activePlan.TileCount &&
-                Stopwatch.GetElapsedTime(stepStart).TotalMilliseconds >= frameBudgetMs)
+            _gl.BindImageTexture(0, job.Surface.HeightTexture, 0, false, 0, GLEnum.WriteOnly, GLEnum.R32f);
+            _gl.UseProgram(job.Binding.Handle);
+            _gl.Uniform1(job.Binding.UWidth, job.Surface.Width);
+            _gl.Uniform1(job.Binding.UHeight, job.Surface.Height);
+            _gl.Uniform1(job.Binding.UMaxIterations, job.MaxIterations);
+            _gl.Uniform1(job.Binding.UPersistState, job.Plan.PassesPerTile > 1 ? 1 : 0);
+
+            if (job.Plan.UseF32)
             {
-                break;
+                _gl.Uniform1(job.Binding.UXMin, (float)job.XMin);
+                _gl.Uniform1(job.Binding.UYMin, (float)job.YMin);
+                _gl.Uniform1(job.Binding.UXMax, (float)job.XMax);
+                _gl.Uniform1(job.Binding.UYMax, (float)job.YMax);
+                if (job.Binding.UJuliaC >= 0)
+                    _gl.Uniform2(job.Binding.UJuliaC, (float)job.JuliaX, (float)job.JuliaY);
             }
+            else
+            {
+                _gl.Uniform1(job.Binding.UXMin, job.XMin);
+                _gl.Uniform1(job.Binding.UYMin, job.YMin);
+                _gl.Uniform1(job.Binding.UXMax, job.XMax);
+                _gl.Uniform1(job.Binding.UYMax, job.YMax);
+                if (job.Binding.UJuliaC >= 0)
+                    _gl.Uniform2(job.Binding.UJuliaC, job.JuliaX, job.JuliaY);
+            }
+
+            while (!job.AllPassesSubmitted &&
+                   job.InFlight.Count < maxInFlight &&
+                   (submittedThisStep == 0 || Stopwatch.GetElapsedTime(stepStart).TotalMilliseconds < targetBudgetMs))
+            {
+                int tileW = Math.Min(job.Plan.TileSize, job.Surface.Width - job.NextTileX);
+                int tileH = Math.Min(job.Plan.TileSize, job.Surface.Height - job.NextTileY);
+                int passStart = job.CurrentPassIndex * job.Plan.IterationsPerPass;
+                int passEnd = Math.Min(job.MaxIterations, passStart + job.Plan.IterationsPerPass);
+
+                if (job.Plan.PassesPerTile > 1)
+                {
+                    ClearActiveCount();
+                    if (job.CurrentPassIndex > 0)
+                        _gl.MemoryBarrier(MemoryBarrierMask.ShaderStorageBarrierBit);
+                }
+
+                _gl.Uniform2(job.Binding.UTileOffset, job.NextTileX, job.NextTileY);
+                _gl.Uniform2(job.Binding.UTileMax, job.NextTileX + tileW, job.NextTileY + tileH);
+                _gl.Uniform1(job.Binding.UTileWidth, tileW);
+                _gl.Uniform1(job.Binding.UPassStartIteration, passStart);
+                _gl.Uniform1(job.Binding.UPassEndIteration, passEnd);
+
+                uint numGroupsX = (uint)((tileW + WorkgroupSize - 1) / WorkgroupSize);
+                uint numGroupsY = (uint)((tileH + WorkgroupSize - 1) / WorkgroupSize);
+
+                _gl.DispatchCompute(numGroupsX, numGroupsY, 1);
+
+                bool isMultiPass = job.Plan.PassesPerTile > 1;
+                if (job.Plan.TotalPasses > 1)
+                {
+                    nint fence = _gl.FenceSync(SyncCondition.SyncGpuCommandsComplete, (SyncBehaviorFlags)0);
+                    _gl.Flush();
+                    bool isFinalPass = passEnd >= job.MaxIterations;
+                    job.InFlight.Add(new InFlightPass(fence, isMultiPass, isFinalPass, 1));
+                }
+
+                if (!isMultiPass)
+                {
+                    AdvanceTileCursor(job);
+                    if (job.Plan.TotalPasses == 1)
+                        job.CompletedPasses = 1;
+                }
+
+                submittedThisStep++;
+            }
+
+            job.AccumulatedSubmitMs += Stopwatch.GetElapsedTime(submitStart).TotalMilliseconds;
         }
 
-        long syncStart = Stopwatch.GetTimestamp();
-
-        // Ensure completed tiles are visible to subsequent vertex/fragment shader reads.
-        _gl.MemoryBarrier(
-            MemoryBarrierMask.ShaderImageAccessBarrierBit |
-            MemoryBarrierMask.TextureFetchBarrierBit |
-            MemoryBarrierMask.ShaderStorageBarrierBit);
-
-        long stepEnd = Stopwatch.GetTimestamp();
-
-        _accumulatedDispatchMs += Stopwatch.GetElapsedTime(stepStart, syncStart).TotalMilliseconds;
-        _accumulatedSyncMs += Stopwatch.GetElapsedTime(syncStart, stepEnd).TotalMilliseconds;
-
-        bool isComplete = _activeCompletedTiles >= _activePlan.TileCount;
-        float progress = isComplete ? 1f : (float)_activeCompletedTiles / _activePlan.TileCount;
-        ComputeProgress = progress;
-
-        if (isComplete)
+        bool jobCompleted = job.AllPassesSubmitted && job.InFlight.Count == 0;
+        if (jobCompleted)
         {
+            long barrierStart = Stopwatch.GetTimestamp();
+            _gl.MemoryBarrier(
+                MemoryBarrierMask.ShaderImageAccessBarrierBit |
+                MemoryBarrierMask.TextureFetchBarrierBit |
+                MemoryBarrierMask.ShaderStorageBarrierBit);
+            job.AccumulatedWaitMs += Stopwatch.GetElapsedTime(barrierStart).TotalMilliseconds;
+
+            if (_publishedSurface != null)
+            {
+                nint retireFence = _gl.FenceSync(SyncCondition.SyncGpuCommandsComplete, (SyncBehaviorFlags)0);
+                _gl.Flush();
+                _retiredSurfaces.Add(new RetiredSurface(_publishedSurface, retireFence));
+            }
+
+            _publishedSurface = job.Surface;
+            _activeJob = null;
             HasPendingCompute = false;
             IsComputing = false;
+            ComputeProgress = 1f;
+
+            var completedFrame = new HeightFieldFrame(
+                null,
+                job.Surface.Width,
+                job.Surface.Height,
+                job.PrecisionStatus,
+                job.AccumulatedSubmitMs,
+                job.AccumulatedWaitMs,
+                0.0,
+                GC.GetTotalAllocatedBytes(false) - job.AllocatedBefore)
+            {
+                JobId = job.JobId,
+                FractalType = job.FractalType,
+                CenterX = job.CenterX,
+                CenterY = job.CenterY,
+                Zoom = job.Zoom,
+                MaxIterations = job.MaxIterations,
+                TextureHandle = job.Surface.HeightTexture,
+                BoundsBufferHandle = job.Surface.BoundsBuffer,
+                IsComplete = true,
+                Progress = 1f
+            };
+
+            PublishedFrame = completedFrame;
+            return completedFrame;
         }
 
-        return new HeightFieldFrame(
-            null,
-            Width,
-            Height,
-            PrecisionStatus,
-            _accumulatedDispatchMs,
-            _accumulatedSyncMs,
-            0.0,
-            GC.GetTotalAllocatedBytes(false) - _activeAllocatedBefore)
-        {
-            TextureHandle = _activeTargetTexture,
-            BoundsBufferHandle = _ssboMinMax,
-            IsComplete = isComplete,
-            Progress = progress
-        };
+        ComputeProgress = Math.Clamp((float)job.CompletedPasses / Math.Max(job.Plan.TotalPasses, 1), 0f, 0.999f);
+        return null;
     }
 
     /// <summary>
-    /// Computes the entire current fractal synchronously (used on initial load).
+    /// Computes the entire current fractal synchronously by polling fences until complete.
     /// </summary>
-    public HeightFieldFrame Compute(uint targetTextureHandle)
+    public HeightFieldFrame Compute()
     {
-        BeginCompute(targetTextureHandle);
-        HeightFieldFrame frame;
-        do
+        BeginCompute();
+        while (true)
         {
-            frame = StepCompute(double.MaxValue);
-        }
-        while (!frame.IsComplete);
+            HeightFieldFrame? frame = StepCompute(double.MaxValue);
+            if (frame != null)
+                return frame;
 
-        return frame;
+            Thread.Sleep(0);
+        }
     }
 
     public void Resize(int width, int height)
     {
+        if (Width == width && Height == height)
+            return;
+
         Width = width;
         Height = height;
+        RetireActiveJob();
+    }
+
+    private void PollJobFences(ComputeJobState job)
+    {
+        while (job.InFlight.Count > 0)
+        {
+            InFlightPass pass = job.InFlight[0];
+            GLEnum status = _gl.ClientWaitSync(pass.Fence, (SyncObjectMask)0, 0);
+            if (status != GLEnum.AlreadySignaled && status != GLEnum.ConditionSatisfied)
+                break;
+
+            _gl.DeleteSync(pass.Fence);
+            job.InFlight.RemoveAt(0);
+
+            if (pass.IsMultiPassTile)
+            {
+                if (pass.IsFinalPassOfTile)
+                {
+                    job.CompletedPasses += pass.PassCountSpan;
+                    AdvanceTileCursor(job);
+                }
+                else
+                {
+                    uint activePixels = ReadActiveCount();
+                    if (activePixels == 0)
+                    {
+                        int remainingInTile = job.Plan.PassesPerTile - job.CurrentPassIndex;
+                        job.CompletedPasses += remainingInTile;
+                        AdvanceTileCursor(job);
+                    }
+                    else
+                    {
+                        job.CompletedPasses += pass.PassCountSpan;
+                        job.CurrentPassIndex++;
+                        if (job.CurrentPassIndex >= job.Plan.PassesPerTile)
+                            AdvanceTileCursor(job);
+                    }
+                }
+            }
+            else
+            {
+                job.CompletedPasses += pass.PassCountSpan;
+            }
+        }
+    }
+
+    private static void AdvanceTileCursor(ComputeJobState job)
+    {
+        job.CurrentPassIndex = 0;
+        job.NextTileX += job.Plan.TileSize;
+        if (job.NextTileX >= job.Surface.Width)
+        {
+            job.NextTileX = 0;
+            job.NextTileY += job.Plan.TileSize;
+            if (job.NextTileY >= job.Surface.Height)
+                job.AllPassesSubmitted = true;
+        }
+    }
+
+    private void RetireActiveJob()
+    {
+        if (_activeJob == null)
+            return;
+
+        ComputeJobState job = _activeJob;
+        _activeJob = null;
         HasPendingCompute = false;
         IsComputing = false;
-        ComputeProgress = 1f;
+        ComputeProgress = PublishedFrame != null ? 1f : 0f;
+
+        nint retireFence = 0;
+        if (job.InFlight.Count > 0)
+        {
+            for (int i = 0; i < job.InFlight.Count - 1; i++)
+                _gl.DeleteSync(job.InFlight[i].Fence);
+
+            retireFence = job.InFlight[^1].Fence;
+            job.InFlight.Clear();
+        }
+        else
+        {
+            retireFence = _gl.FenceSync(SyncCondition.SyncGpuCommandsComplete, (SyncBehaviorFlags)0);
+            _gl.Flush();
+        }
+
+        _retiredSurfaces.Add(new RetiredSurface(job.Surface, retireFence));
+    }
+
+    private void ReclaimRetiredSurfaces()
+    {
+        for (int i = _retiredSurfaces.Count - 1; i >= 0; i--)
+        {
+            RetiredSurface retired = _retiredSurfaces[i];
+            if (retired.Fence != 0)
+            {
+                GLEnum status = _gl.ClientWaitSync(retired.Fence, (SyncObjectMask)0, 0);
+                if (status != GLEnum.AlreadySignaled && status != GLEnum.ConditionSatisfied)
+                    continue;
+
+                _gl.DeleteSync(retired.Fence);
+            }
+
+            _retiredSurfaces.RemoveAt(i);
+            if (retired.Surface.Width == Width &&
+                retired.Surface.Height == Height &&
+                _freeSurfaces.Count < MaxPooledFreeSurfaces)
+            {
+                _freeSurfaces.Push(retired.Surface);
+            }
+            else
+            {
+                retired.Surface.Dispose();
+            }
+        }
+    }
+
+    private HeightFieldSurface AcquireWorkSurface(int width, int height)
+    {
+        while (_freeSurfaces.Count > 0)
+        {
+            HeightFieldSurface candidate = _freeSurfaces.Pop();
+            if (candidate.Width == width && candidate.Height == height)
+                return candidate;
+
+            candidate.Dispose();
+        }
+
+        return new HeightFieldSurface(_gl, width, height);
+    }
+
+    private unsafe void EnsureOrbitStateCapacity(int maxTilePixels)
+    {
+        nuint requiredBytes = (nuint)Math.Max(1, maxTilePixels) * OrbitStateStrideBytes;
+        if (requiredBytes <= _orbitStateCapacityBytes)
+            return;
+
+        _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, _ssboOrbitState);
+        _gl.BufferData(BufferTargetARB.ShaderStorageBuffer, requiredBytes, null, BufferUsageARB.DynamicCopy);
+        _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, 0);
+        _orbitStateCapacityBytes = requiredBytes;
+    }
+
+    private unsafe void ClearActiveCount()
+    {
+        uint zero = 0u;
+        _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, _ssboActiveCount);
+        _gl.BufferSubData(BufferTargetARB.ShaderStorageBuffer, 0, sizeof(uint), &zero);
+    }
+
+    private unsafe uint ReadActiveCount()
+    {
+        uint count = 0u;
+        _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, _ssboActiveCount);
+        _gl.GetBufferSubData(BufferTargetARB.ShaderStorageBuffer, 0, sizeof(uint), &count);
+        _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, 0);
+        return count;
     }
 
     public void Dispose()
@@ -395,10 +752,36 @@ public sealed class MandelbrotCompute : IDisposable
             return;
 
         _disposed = true;
+
+        if (_activeJob != null)
+        {
+            foreach (InFlightPass pass in _activeJob.InFlight)
+                _gl.DeleteSync(pass.Fence);
+
+            _activeJob.InFlight.Clear();
+            _activeJob.Surface.Dispose();
+            _activeJob = null;
+        }
+
+        foreach (RetiredSurface retired in _retiredSurfaces)
+        {
+            if (retired.Fence != 0)
+                _gl.DeleteSync(retired.Fence);
+            retired.Surface.Dispose();
+        }
+        _retiredSurfaces.Clear();
+
+        while (_freeSurfaces.Count > 0)
+            _freeSurfaces.Pop().Dispose();
+
+        _publishedSurface?.Dispose();
+        _publishedSurface = null;
+
         foreach (ComputeProgramBinding binding in _programs.Values)
             _gl.DeleteProgram(binding.Handle);
 
         _programs.Clear();
-        _gl.DeleteBuffer(_ssboMinMax);
+        _gl.DeleteBuffer(_ssboOrbitState);
+        _gl.DeleteBuffer(_ssboActiveCount);
     }
 }

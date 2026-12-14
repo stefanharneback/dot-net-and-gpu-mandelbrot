@@ -61,8 +61,8 @@ public sealed class ComputeAndIterationTests
     public void CalculateDispatchPlan_Extreme50MillionIterationsFp64_ClampsTileSizeWithoutOverflow()
     {
         DispatchPlan plan = MandelbrotCompute.CalculateDispatchPlan(
-            width: 2048,
-            height: 2048,
+            width: 4096,
+            height: 4096,
             maxIterations: 50_000_000,
             zoom: 1_000_000.0,
             precisionMode: PrecisionMode.ForceFP64);
@@ -70,6 +70,43 @@ public sealed class ComputeAndIterationTests
         Assert.IsFalse(plan.UseF32);
         Assert.AreEqual(32, plan.TileSize);
         Assert.IsTrue(plan.TileCount > 1);
+        Assert.IsTrue(plan.PassesPerTile > 1);
+        Assert.IsTrue(plan.IterationsPerPass >= 4);
+        Assert.IsTrue(plan.MaxWorkUnitsPerPass <= MandelbrotCompute.DefaultMaxPassWorkUnits);
+        Assert.IsTrue((long)plan.PassesPerTile * plan.IterationsPerPass >= 50_000_000L);
+    }
+
+    [TestMethod]
+    public void CalculateDispatchPlan_AllSupportedResolutionsAndPrecisions_StayWithinPassWorkBound()
+    {
+        int[] resolutions = [512, 768, 1024, 1536, 2048, 3072, 4096];
+        int[] iterationsList = [256, 3_200, 100_000, 50_000_000];
+
+        foreach (int res in resolutions)
+        {
+            foreach (int iters in iterationsList)
+            {
+                foreach (PrecisionMode mode in new[] { PrecisionMode.ForceFP32, PrecisionMode.ForceFP64 })
+                {
+                    DispatchPlan plan = MandelbrotCompute.CalculateDispatchPlan(
+                        width: res,
+                        height: res,
+                        maxIterations: iters,
+                        zoom: 1_000_000.0,
+                        precisionMode: mode);
+
+                    Assert.IsTrue(plan.TileSize >= 8);
+                    Assert.IsTrue(plan.TileCount >= 1);
+                    Assert.IsTrue(plan.IterationsPerPass >= 1);
+                    Assert.IsTrue(plan.PassesPerTile >= 1);
+                    Assert.AreEqual(plan.TileCount * plan.PassesPerTile, plan.TotalPasses);
+                    Assert.IsTrue(
+                        plan.MaxWorkUnitsPerPass <= MandelbrotCompute.DefaultMaxPassWorkUnits,
+                        $"Exceeded work bound at {res}x{res}, iters={iters}, mode={mode}: {plan.MaxWorkUnitsPerPass}");
+                    Assert.IsTrue((long)plan.PassesPerTile * plan.IterationsPerPass >= iters);
+                }
+            }
+        }
     }
 
     [TestMethod]
