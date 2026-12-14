@@ -132,7 +132,7 @@ public sealed class MandelbrotApp : IDisposable
 
     public string CurrentFractalName => CurrentFractal.DisplayName;
 
-    public string CurrentFractalParameterSummary => CurrentFractal.ParameterSummary;
+    public string CurrentFractalParameterSummary => _iterationController.CurrentParameterSummary;
 
     public string CurrentPresetName => _iterationController.PresetIndex is int presetIndex &&
         presetIndex >= 0 &&
@@ -476,10 +476,12 @@ public sealed class MandelbrotApp : IDisposable
         _heldNavKeys.Remove(key);
     }
 
-    private static bool IsContinuousNavKey(Key key) => key is
+    private bool IsContinuousNavKey(Key key) => key is
         Key.W or Key.A or Key.S or Key.D or
         Key.Up or Key.Down or Key.Left or Key.Right or
-        Key.Equal or Key.KeypadAdd or Key.Minus or Key.KeypadSubtract;
+        Key.Equal or Key.KeypadAdd or Key.Minus or Key.KeypadSubtract ||
+        (_iterationController.CurrentFractal.UsesJuliaConstant &&
+         key is Key.Q or Key.E or Key.Z or Key.X);
 
     private bool IsShiftPressed()
     {
@@ -552,7 +554,17 @@ public sealed class MandelbrotApp : IDisposable
                     Console.WriteLine($"Auto iterations: {(AutoIterationsEnabled ? $"ON ({_compute.MaxIterations:N0})" : "OFF")}");
                     break;
                 case Key.T:
+                case Key.J:
                     Console.WriteLine($"Fractal set: {CurrentFractalName} | {CurrentPresetName} | {CurrentFractalParameterSummary}");
+                    break;
+                case Key.Y:
+                    Console.WriteLine($"Julia animation: {(_iterationController.JuliaAnimationEnabled ? "ON" : "OFF")} | {CurrentFractalParameterSummary}");
+                    break;
+                case Key.Q:
+                case Key.E:
+                case Key.Z:
+                case Key.X:
+                    Console.WriteLine($"Julia {CurrentFractalParameterSummary}");
                     break;
                 case Key.Number1:
                 case Key.Number2:
@@ -647,8 +659,8 @@ public sealed class MandelbrotApp : IDisposable
 
         FractalDefinition definition = _iterationController.CurrentFractal;
         _compute.FractalType = definition.Kind;
-        _compute.JuliaConstantX = definition.JuliaConstantX;
-        _compute.JuliaConstantY = definition.JuliaConstantY;
+        _compute.JuliaConstantX = _iterationController.JuliaConstantX;
+        _compute.JuliaConstantY = _iterationController.JuliaConstantY;
         _compute.CenterX = _iterationController.CenterX;
         _compute.CenterY = _iterationController.CenterY;
         _compute.Zoom = _iterationController.Zoom;
@@ -659,7 +671,8 @@ public sealed class MandelbrotApp : IDisposable
     {
         bool hadCommands = DrainPendingCommands();
         bool hadContinuousMove = ApplyContinuousNavigation(deltaTime);
-        bool stateChanged = hadCommands || hadContinuousMove;
+        bool hadJuliaAnim = StepJuliaAnimationUpdate(deltaTime);
+        bool stateChanged = hadCommands || hadContinuousMove || hadJuliaAnim;
 
         if (_timerQueries != null)
         {
@@ -719,6 +732,8 @@ public sealed class MandelbrotApp : IDisposable
         double moveX = 0.0;
         double moveY = 0.0;
         int zoomDir = 0;
+        double juliaRe = 0.0;
+        double juliaIm = 0.0;
 
         if (IsNavKeyActive(Key.A) || IsNavKeyActive(Key.Left))
             moveX -= 1.0;
@@ -734,15 +749,24 @@ public sealed class MandelbrotApp : IDisposable
         if (IsNavKeyActive(Key.Minus) || IsNavKeyActive(Key.KeypadSubtract))
             zoomDir -= 1;
 
+        if (_iterationController.CurrentFractal.UsesJuliaConstant)
+        {
+            if (IsNavKeyActive(Key.Q)) juliaRe -= 1.0;
+            if (IsNavKeyActive(Key.E)) juliaRe += 1.0;
+            if (IsNavKeyActive(Key.Z)) juliaIm -= 1.0;
+            if (IsNavKeyActive(Key.X)) juliaIm += 1.0;
+        }
+
         _pendingNavTaps.Clear();
 
-        if (moveX == 0.0 && moveY == 0.0 && zoomDir == 0)
+        if (moveX == 0.0 && moveY == 0.0 && zoomDir == 0 && juliaRe == 0.0 && juliaIm == 0.0)
             return false;
 
         double dt = Math.Clamp(deltaTime, 0.008, 0.05);
         bool shift = IsShiftPressed();
         double panSpeed = shift ? 0.12 : 0.65;
         double zoomRate = shift ? 1.45 : 3.2;
+        double juliaSpeed = shift ? 0.02 : 0.14;
 
         MarkInteractionActivity();
 
@@ -752,9 +776,32 @@ public sealed class MandelbrotApp : IDisposable
         if (zoomDir != 0)
             _iterationController.ZoomBy(Math.Pow(zoomRate, zoomDir * dt));
 
+        if (juliaRe != 0.0 || juliaIm != 0.0)
+            _iterationController.AdjustJuliaConstant(juliaRe * juliaSpeed * dt, juliaIm * juliaSpeed * dt);
+
         SyncComputeFromController();
         _metricsTracker.RecordPendingInput(Stopwatch.GetTimestamp());
         _needsRecompute = true;
+        return true;
+    }
+
+    private bool StepJuliaAnimationUpdate(double deltaTime)
+    {
+        if (!_iterationController.JuliaAnimationEnabled ||
+            _needsRecompute ||
+            (_compute?.HasPendingCompute ?? false))
+        {
+            return false;
+        }
+
+        double animDt = Math.Clamp(deltaTime, 0.001, 0.05);
+        if (!_iterationController.StepJuliaAnimation(animDt))
+            return false;
+
+        SyncComputeFromController();
+        _metricsTracker.RecordPendingInput(Stopwatch.GetTimestamp());
+        _needsRecompute = true;
+        MarkInteractionActivity();
         return true;
     }
 
@@ -831,6 +878,7 @@ public sealed class MandelbrotApp : IDisposable
         if (!_performanceSettings.VSyncEnabled &&
             !_needsRecompute &&
             !(_compute?.HasPendingCompute ?? false) &&
+            !_iterationController.JuliaAnimationEnabled &&
             _heldNavKeys.Count == 0 &&
             Stopwatch.GetElapsedTime(Volatile.Read(ref _lastActivityTimestamp)).TotalMilliseconds > 250.0)
         {

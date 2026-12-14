@@ -14,6 +14,8 @@ internal sealed class IterationController
     public const int MaxIterationLimit = 50_000_000;
 
     private readonly FractalDefinition[] _definitions;
+    private int _juliaSeedIndex;
+    private double _juliaAnimAngle;
 
     public IterationController(FractalDefinition[] definitions)
     {
@@ -22,6 +24,7 @@ internal sealed class IterationController
 
         _definitions = definitions;
         ApplyPreset(0);
+        ResetJuliaConstantToDefault();
     }
 
     public int FractalIndex { get; private set; }
@@ -41,6 +44,16 @@ internal sealed class IterationController
     public float HeightScale { get; set; }
 
     public bool AutoIterationsEnabled { get; private set; }
+
+    public double JuliaConstantX { get; private set; } = -0.8;
+
+    public double JuliaConstantY { get; private set; } = 0.156;
+
+    public bool JuliaAnimationEnabled { get; private set; }
+
+    public string CurrentParameterSummary => CurrentFractal.UsesJuliaConstant
+        ? $"c = {FractalDefinition.FormatComplex(JuliaConstantX, JuliaConstantY)}{(JuliaAnimationEnabled ? " [anim]" : string.Empty)}"
+        : CurrentFractal.ParameterSummary;
 
     public static int CalculateAutoIterations(double zoom, int baseIterations)
     {
@@ -68,15 +81,104 @@ internal sealed class IterationController
         return true;
     }
 
-    public void ResetView() => ApplyPreset(0);
+    public void ResetView()
+    {
+        ApplyPreset(0);
+        if (CurrentFractal.UsesJuliaConstant)
+            ResetJuliaConstantToDefault();
+    }
 
     public void SwitchFractal(int fractalIndex)
     {
         FractalIndex = ((fractalIndex % _definitions.Length) + _definitions.Length) % _definitions.Length;
         ApplyPreset(0);
+        if (CurrentFractal.UsesJuliaConstant)
+            ResetJuliaConstantToDefault();
+        else
+            JuliaAnimationEnabled = false;
     }
 
     public void CycleFractal() => SwitchFractal(FractalIndex + 1);
+
+    public bool JumpToJuliaFromCenter()
+    {
+        int juliaIndex = Array.FindIndex(_definitions, d => d.Kind == FractalKind.Julia);
+        if (juliaIndex < 0)
+            return false;
+
+        double capturedX = CenterX;
+        double capturedY = CenterY;
+        FractalIndex = juliaIndex;
+        ApplyPreset(0);
+        JuliaConstantX = Math.Clamp(capturedX, -2.0, 2.0);
+        JuliaConstantY = Math.Clamp(capturedY, -2.0, 2.0);
+        PresetIndex = null;
+        JuliaAnimationEnabled = false;
+        return true;
+    }
+
+    public JuliaConstantPreset CycleJuliaConstant()
+    {
+        JuliaConstantPreset[] seeds = FractalCatalog.JuliaConstants;
+        _juliaSeedIndex = (_juliaSeedIndex + 1) % seeds.Length;
+        JuliaConstantPreset seed = seeds[_juliaSeedIndex];
+        JuliaConstantX = seed.Real;
+        JuliaConstantY = seed.Imaginary;
+        JuliaAnimationEnabled = false;
+        PresetIndex = null;
+        return seed;
+    }
+
+    public bool AdjustJuliaConstant(double deltaReal, double deltaImag)
+    {
+        if (!CurrentFractal.UsesJuliaConstant)
+            return false;
+
+        JuliaConstantX = Math.Clamp(JuliaConstantX + deltaReal, -2.0, 2.0);
+        JuliaConstantY = Math.Clamp(JuliaConstantY + deltaImag, -2.0, 2.0);
+        PresetIndex = null;
+        return true;
+    }
+
+    public bool ToggleJuliaAnimation()
+    {
+        if (!CurrentFractal.UsesJuliaConstant)
+            return false;
+
+        JuliaAnimationEnabled = !JuliaAnimationEnabled;
+        if (JuliaAnimationEnabled)
+        {
+            double norm = double.Hypot(JuliaConstantX, JuliaConstantY);
+            _juliaAnimAngle = norm > 1e-6
+                ? Math.Atan2(JuliaConstantY, JuliaConstantX)
+                : Math.Atan2(CurrentFractal.JuliaConstantY, CurrentFractal.JuliaConstantX);
+            PresetIndex = null;
+        }
+
+        return true;
+    }
+
+    public bool StepJuliaAnimation(double deltaTime)
+    {
+        if (!JuliaAnimationEnabled || !CurrentFractal.UsesJuliaConstant || deltaTime <= 0.0)
+            return false;
+
+        const double orbitRadius = 0.7885;
+        const double angularSpeed = 0.18;
+        _juliaAnimAngle += angularSpeed * deltaTime;
+        JuliaConstantX = orbitRadius * Math.Cos(_juliaAnimAngle);
+        JuliaConstantY = orbitRadius * Math.Sin(_juliaAnimAngle);
+        PresetIndex = null;
+        return true;
+    }
+
+    private void ResetJuliaConstantToDefault()
+    {
+        JuliaConstantX = CurrentFractal.UsesJuliaConstant ? CurrentFractal.JuliaConstantX : -0.8;
+        JuliaConstantY = CurrentFractal.UsesJuliaConstant ? CurrentFractal.JuliaConstantY : 0.156;
+        _juliaSeedIndex = 0;
+        JuliaAnimationEnabled = false;
+    }
 
     public void Pan(double deltaX, double deltaY)
     {
@@ -211,6 +313,34 @@ internal sealed class IterationController
                 CycleFractal();
                 requiresRecompute = true;
                 return true;
+
+            case Key.J:
+                requiresRecompute = CurrentFractal.UsesJuliaConstant
+                    ? CycleJuliaConstant() is not null
+                    : JumpToJuliaFromCenter();
+                return requiresRecompute;
+
+            case Key.Y:
+                if (!ToggleJuliaAnimation())
+                    return false;
+                requiresRecompute = JuliaAnimationEnabled;
+                return true;
+
+            case Key.Q:
+                requiresRecompute = AdjustJuliaConstant(-(command.Shift ? 0.001 : 0.01), 0.0);
+                return requiresRecompute;
+
+            case Key.E:
+                requiresRecompute = AdjustJuliaConstant(command.Shift ? 0.001 : 0.01, 0.0);
+                return requiresRecompute;
+
+            case Key.Z:
+                requiresRecompute = AdjustJuliaConstant(0.0, -(command.Shift ? 0.001 : 0.01));
+                return requiresRecompute;
+
+            case Key.X:
+                requiresRecompute = AdjustJuliaConstant(0.0, command.Shift ? 0.001 : 0.01);
+                return requiresRecompute;
 
             case Key.Number1:
                 requiresRecompute = ApplyPreset(0);

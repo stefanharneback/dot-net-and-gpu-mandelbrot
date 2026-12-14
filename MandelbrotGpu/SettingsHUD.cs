@@ -10,6 +10,7 @@ public sealed class SettingsHUD : HudWindowBase
     private readonly TextBlock _profileValue;
     private readonly TextBlock _fractalValue;
     private readonly TextBlock _presetValue;
+    private readonly TextBlock _parameterValue;
     private readonly TextBlock _precisionModeValue;
     private readonly TextBlock _iterationsValue;
     private readonly TextBlock _autoIterationsValue;
@@ -33,6 +34,7 @@ public sealed class SettingsHUD : HudWindowBase
         _profileValue = AddValueRow(settingsGrid, ref settingsRow, "Performance profile", HotkeyBindings.PerformanceProfile);
         _fractalValue = AddValueRow(settingsGrid, ref settingsRow, "Fractal set", HotkeyBindings.FractalSet);
         _presetValue = AddValueRow(settingsGrid, ref settingsRow, "Active preset", HotkeyBindings.PresetSelection);
+        _parameterValue = AddValueRow(settingsGrid, ref settingsRow, "Julia parameter", HotkeyBindings.JuliaControl, monospaceValue: true);
         _precisionModeValue = AddValueRow(settingsGrid, ref settingsRow, "Precision selector", HotkeyBindings.Precision);
         _iterationsValue = AddValueRow(settingsGrid, ref settingsRow, "Iterations", HotkeyBindings.Iterations, monospaceValue: true);
         _autoIterationsValue = AddValueRow(settingsGrid, ref settingsRow, "Auto iterations", HotkeyBindings.AutoIterations);
@@ -92,6 +94,7 @@ public sealed class SettingsHUD : HudWindowBase
         _profileValue.Text = settings.Profile.ToString();
         _fractalValue.Text = snapshot.FractalName;
         _presetValue.Text = snapshot.PresetName;
+        _parameterValue.Text = snapshot.FractalParameterSummary;
         _precisionModeValue.Text = snapshot.PrecisionMode.ToString();
         _iterationsValue.Text = snapshot.MaxIterations.ToString("N0");
         _autoIterationsValue.Text = snapshot.AutoIterationsEnabled ? "ON" : "OFF";

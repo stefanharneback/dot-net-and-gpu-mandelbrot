@@ -427,4 +427,62 @@ public sealed class ComputeAndIterationTests
         Assert.IsTrue(HotkeyBindings.TryMapHudKey(WpfKey.Space, out SilkKey spaceKey));
         Assert.AreEqual(SilkKey.Space, spaceKey);
     }
+
+    [TestMethod]
+    public void IterationController_InteractiveJuliaControls_JumpCycleEditAnimateAndReset()
+    {
+        var ctrl = new IterationController(FractalCatalog.Definitions);
+        Assert.AreEqual(FractalKind.Mandelbrot, ctrl.CurrentFractal.Kind);
+
+        // Move center in Mandelbrot and jump to Julia via J -> captures center into c
+        ctrl.CenterOn(-0.745, 0.105, 180.0);
+        Assert.IsTrue(ctrl.TryApplyFractalCommand(new AppCommand(SilkKey.J, false, InputSource.MainWindow), out bool requiresRecompute));
+        Assert.IsTrue(requiresRecompute);
+        Assert.AreEqual(FractalKind.Julia, ctrl.CurrentFractal.Kind);
+        Assert.AreEqual(-0.745, ctrl.JuliaConstantX, 1e-12);
+        Assert.AreEqual(0.105, ctrl.JuliaConstantY, 1e-12);
+        Assert.AreEqual(0.0, ctrl.CenterX, 1e-12);
+        Assert.AreEqual(1.15, ctrl.Zoom, 1e-9);
+
+        // J inside Julia cycles curated seeds
+        Assert.IsTrue(ctrl.TryApplyFractalCommand(new AppCommand(SilkKey.J, false, InputSource.Hud), out requiresRecompute));
+        Assert.IsTrue(requiresRecompute);
+        Assert.AreEqual(FractalCatalog.JuliaConstants[1].Real, ctrl.JuliaConstantX, 1e-12);
+        Assert.AreEqual(FractalCatalog.JuliaConstants[1].Imaginary, ctrl.JuliaConstantY, 1e-12);
+
+        // Q/E/Z/X adjust real & imaginary parts (and Shift uses fine 0.001 step)
+        double beforeRe = ctrl.JuliaConstantX;
+        double beforeIm = ctrl.JuliaConstantY;
+        Assert.IsTrue(ctrl.TryApplyFractalCommand(new AppCommand(SilkKey.E, false, InputSource.MainWindow), out _));
+        Assert.AreEqual(beforeRe + 0.01, ctrl.JuliaConstantX, 1e-12);
+        Assert.IsTrue(ctrl.TryApplyFractalCommand(new AppCommand(SilkKey.Q, true, InputSource.MainWindow), out _));
+        Assert.AreEqual(beforeRe + 0.009, ctrl.JuliaConstantX, 1e-12);
+        Assert.IsTrue(ctrl.TryApplyFractalCommand(new AppCommand(SilkKey.X, false, InputSource.MainWindow), out _));
+        Assert.AreEqual(beforeIm + 0.01, ctrl.JuliaConstantY, 1e-12);
+        Assert.IsTrue(ctrl.TryApplyFractalCommand(new AppCommand(SilkKey.Z, true, InputSource.MainWindow), out _));
+        Assert.AreEqual(beforeIm + 0.009, ctrl.JuliaConstantY, 1e-12);
+
+        // Y toggles animation ON and stepping advances c along r=0.7885 orbit
+        Assert.IsTrue(ctrl.TryApplyFractalCommand(new AppCommand(SilkKey.Y, false, InputSource.MainWindow), out requiresRecompute));
+        Assert.IsTrue(requiresRecompute);
+        Assert.IsTrue(ctrl.JuliaAnimationEnabled);
+        double animX0 = ctrl.JuliaConstantX;
+        Assert.IsTrue(ctrl.StepJuliaAnimation(0.5));
+        Assert.AreNotEqual(animX0, ctrl.JuliaConstantX);
+        Assert.AreEqual(0.7885, double.Hypot(ctrl.JuliaConstantX, ctrl.JuliaConstantY), 1e-6);
+
+        // R reset while on Julia restores default c and stops animation
+        Assert.IsTrue(ctrl.TryApplyFractalCommand(new AppCommand(SilkKey.R, false, InputSource.MainWindow), out _));
+        Assert.IsFalse(ctrl.JuliaAnimationEnabled);
+        Assert.AreEqual(ctrl.CurrentFractal.JuliaConstantX, ctrl.JuliaConstantX, 1e-12);
+        Assert.AreEqual(ctrl.CurrentFractal.JuliaConstantY, ctrl.JuliaConstantY, 1e-12);
+
+        // Enable animation again, then T switching away stops animation
+        Assert.IsTrue(ctrl.TryApplyFractalCommand(new AppCommand(SilkKey.Y, false, InputSource.Hud), out _));
+        Assert.IsTrue(ctrl.JuliaAnimationEnabled);
+        Assert.IsTrue(ctrl.TryApplyFractalCommand(new AppCommand(SilkKey.T, false, InputSource.MainWindow), out _));
+        Assert.AreEqual(FractalKind.BurningShip, ctrl.CurrentFractal.Kind);
+        Assert.IsFalse(ctrl.JuliaAnimationEnabled);
+        Assert.IsFalse(ctrl.TryApplyFractalCommand(new AppCommand(SilkKey.Y, false, InputSource.MainWindow), out _));
+    }
 }

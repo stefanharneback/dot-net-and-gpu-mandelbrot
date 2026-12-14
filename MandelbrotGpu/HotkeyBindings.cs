@@ -10,6 +10,7 @@ internal static class HotkeyBindings
     public const string PerformanceProfile = "N";
     public const string FractalSet = "T";
     public const string PresetSelection = "1 .. 6 / R";
+    public const string JuliaControl = "J / Q E Z X / Y";
     public const string Precision = "M";
     public const string Iterations = "I / K";
     public const string AutoIterations = "U";
@@ -43,6 +44,8 @@ internal static class HotkeyBindings
     [
         new("Pan fractal", FractalPan, $"or {FractalPanAlt}"),
         new("Zoom fractal", FractalZoom, "Shift = fine"),
+        new("Jump/cycle Julia c", "J", "From center or seeds"),
+        new("Edit / animate Julia c", "Q E Z X / Y", "Shift=fine, Y=anim"),
         new("Print state dump", StateDump, "preset + GL info"),
         new("Reset to preset 1", ResetView, "current fractal")
     ];
@@ -64,6 +67,7 @@ internal static class HotkeyBindings
         $"Resolution tier: G | Precision: {Precision} | Profile: {PerformanceProfile}",
         $"Adaptive res: {AdaptiveResolution} | HUDs: {FocusHud} | VSync: {VSync} | Dump: {StateDump}",
         $"2D Top-Down: {ToggleTopDown} | Center: Shift+Click / 2xClick",
+        "Julia c: J (jump/seed) | Q/E Z/X (edit) | Y (animate)",
         $"T switches sets and lands on preset 1 | Exit: {Exit}"
     ];
 
@@ -87,8 +91,10 @@ internal static class HotkeyBindings
         [WpfKey.Subtract] = SilkKey.KeypadSubtract,
         [WpfKey.OemMinus] = SilkKey.Minus,
         [WpfKey.I] = SilkKey.I,
+        [WpfKey.J] = SilkKey.J,
         [WpfKey.K] = SilkKey.K,
         [WpfKey.C] = SilkKey.C,
+        [WpfKey.E] = SilkKey.E,
         [WpfKey.F] = SilkKey.F,
         [WpfKey.G] = SilkKey.G,
         [WpfKey.H] = SilkKey.H,
@@ -97,10 +103,14 @@ internal static class HotkeyBindings
         [WpfKey.N] = SilkKey.N,
         [WpfKey.O] = SilkKey.O,
         [WpfKey.P] = SilkKey.P,
+        [WpfKey.Q] = SilkKey.Q,
         [WpfKey.R] = SilkKey.R,
         [WpfKey.T] = SilkKey.T,
         [WpfKey.U] = SilkKey.U,
         [WpfKey.V] = SilkKey.V,
+        [WpfKey.X] = SilkKey.X,
+        [WpfKey.Y] = SilkKey.Y,
+        [WpfKey.Z] = SilkKey.Z,
         [WpfKey.PageUp] = SilkKey.PageUp,
         [WpfKey.PageDown] = SilkKey.PageDown,
         [WpfKey.D1] = SilkKey.Number1,

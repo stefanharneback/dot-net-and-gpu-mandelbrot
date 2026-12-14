@@ -42,15 +42,27 @@ public sealed record FractalDefinition(
         ? $"c = {FormatComplex(JuliaConstantX, JuliaConstantY)}"
         : "c = mapped plane";
 
-    private static string FormatComplex(double real, double imaginary)
+    public static string FormatComplex(double real, double imaginary)
     {
         string sign = imaginary >= 0 ? "+" : "-";
         return $"{real:G6} {sign} {Math.Abs(imaginary):G6}i";
     }
 }
 
+public sealed record JuliaConstantPreset(string Name, double Real, double Imaginary);
+
 public static class FractalCatalog
 {
+    public static readonly JuliaConstantPreset[] JuliaConstants =
+    [
+        new("Classic Spiral", -0.8, 0.156),
+        new("Dendrite Swirl", -0.4, 0.6),
+        new("Coral Filigree", 0.285, 0.01),
+        new("Dragon Lace", -0.7269, 0.1889),
+        new("Douady Rabbit", -0.123, 0.745),
+        new("Electric Cross", 0.0, -0.8)
+    ];
+
     public static readonly FractalDefinition[] Definitions =
     [
         new(
