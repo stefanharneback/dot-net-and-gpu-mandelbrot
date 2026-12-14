@@ -754,17 +754,30 @@ public sealed class MandelbrotCompute : IDisposable
         PollJobFences(job);
         job.AccumulatedWaitMs += Stopwatch.GetElapsedTime(waitStart).TotalMilliseconds;
 
-        int maxInFlight = job.Plan.PassesPerTile > 1 ? 1 : 2;
+        bool isMultiPass = job.Plan.PassesPerTile > 1;
+        bool isSinglePassMultiTile = !isMultiPass && job.Plan.TileCount > 1;
+        bool hasPendingRetiredSurfaces = _retiredSurfaces.Count > 0;
+
+        int maxInFlightTiles = isMultiPass
+            ? 1
+            : (isSinglePassMultiTile
+                ? (hasPendingRetiredSurfaces ? 2 : 12)
+                : 1);
+        int maxBatchTiles = isSinglePassMultiTile
+            ? (hasPendingRetiredSurfaces ? 2 : 6)
+            : 1;
+
+        int inFlightTiles = CountInFlightTiles(job);
         int submittedThisStep = 0;
 
-        if (!job.AllPassesSubmitted && job.InFlight.Count < maxInFlight)
+        if (!job.AllPassesSubmitted && inFlightTiles < maxInFlightTiles)
         {
             long submitStart = Stopwatch.GetTimestamp();
 
             BindComputeResources(
                 job.Binding,
                 job.Surface,
-                persistOrbitState: job.Plan.PassesPerTile > 1,
+                persistOrbitState: isMultiPass,
                 job.MaxIterations,
                 job.Plan.Precision,
                 job.XMin,
@@ -774,49 +787,68 @@ public sealed class MandelbrotCompute : IDisposable
                 job.JuliaX,
                 job.JuliaY);
 
-            while (!job.AllPassesSubmitted &&
-                   job.InFlight.Count < maxInFlight &&
-                   (submittedThisStep == 0 || Stopwatch.GetElapsedTime(stepStart).TotalMilliseconds < targetBudgetMs))
+            if (isSinglePassMultiTile)
             {
-                int tileW = Math.Min(job.Plan.TileSize, job.Surface.Width - job.NextTileX);
-                int tileH = Math.Min(job.Plan.TileSize, job.Surface.Height - job.NextTileY);
-                int passStart = job.CurrentPassIndex * job.Plan.IterationsPerPass;
-                int passEnd = Math.Min(job.MaxIterations, passStart + job.Plan.IterationsPerPass);
+                int batchCount = 0;
+                bool queryStarted = _timerQueries?.Begin(job.JobId, GpuTimingCategory.Compute) ?? false;
 
-                if (job.Plan.PassesPerTile > 1)
+                while (!job.AllPassesSubmitted &&
+                       inFlightTiles < maxInFlightTiles &&
+                       batchCount < maxBatchTiles &&
+                       (submittedThisStep == 0 || Stopwatch.GetElapsedTime(stepStart).TotalMilliseconds < targetBudgetMs))
                 {
-                    ClearActiveCount();
-                    if (job.CurrentPassIndex > 0)
-                        _gl.MemoryBarrier(MemoryBarrierMask.ShaderStorageBarrierBit);
+                    DispatchTileUniformsAndKernel(job, 0, job.MaxIterations);
+                    AdvanceTileCursor(job);
+                    batchCount++;
+                    inFlightTiles++;
+                    submittedThisStep++;
                 }
 
-                _gl.Uniform2(job.Binding.UTileOffset, job.NextTileX, job.NextTileY);
-                _gl.Uniform2(job.Binding.UTileMax, job.NextTileX + tileW, job.NextTileY + tileH);
-                _gl.Uniform1(job.Binding.UTileWidth, tileW);
-                _gl.Uniform1(job.Binding.UPassStartIteration, passStart);
-                _gl.Uniform1(job.Binding.UPassEndIteration, passEnd);
-
-                uint numGroupsX = (uint)((tileW + WorkgroupSize - 1) / WorkgroupSize);
-                uint numGroupsY = (uint)((tileH + WorkgroupSize - 1) / WorkgroupSize);
-
-                bool queryStarted = _timerQueries?.Begin(job.JobId, GpuTimingCategory.Compute) ?? false;
-                _gl.DispatchCompute(numGroupsX, numGroupsY, 1);
                 if (queryStarted)
                     _timerQueries!.End();
 
-                bool isMultiPass = job.Plan.PassesPerTile > 1;
-                if (isMultiPass)
-                    _gl.MemoryBarrier(MemoryBarrierMask.ShaderStorageBarrierBit | MemoryBarrierMask.BufferUpdateBarrierBit);
+                if (batchCount > 0)
+                {
+                    nint fence = _gl.FenceSync(SyncCondition.SyncGpuCommandsComplete, (SyncBehaviorFlags)0);
+                    _gl.Flush();
+                    job.InFlight.Add(new InFlightPass(fence, IsMultiPassTile: false, IsFinalPassOfTile: false, batchCount));
+                }
+            }
+            else
+            {
+                while (!job.AllPassesSubmitted &&
+                       inFlightTiles < maxInFlightTiles &&
+                       (submittedThisStep == 0 || Stopwatch.GetElapsedTime(stepStart).TotalMilliseconds < targetBudgetMs))
+                {
+                    int passStart = job.CurrentPassIndex * job.Plan.IterationsPerPass;
+                    int passEnd = Math.Min(job.MaxIterations, passStart + job.Plan.IterationsPerPass);
 
-                nint fence = _gl.FenceSync(SyncCondition.SyncGpuCommandsComplete, (SyncBehaviorFlags)0);
-                _gl.Flush();
-                bool isFinalPass = passEnd >= job.MaxIterations;
-                job.InFlight.Add(new InFlightPass(fence, isMultiPass, isFinalPass, 1));
+                    if (isMultiPass)
+                    {
+                        ClearActiveCount();
+                        if (job.CurrentPassIndex > 0)
+                            _gl.MemoryBarrier(MemoryBarrierMask.ShaderStorageBarrierBit);
+                    }
 
-                if (!isMultiPass)
-                    AdvanceTileCursor(job);
+                    bool queryStarted = _timerQueries?.Begin(job.JobId, GpuTimingCategory.Compute) ?? false;
+                    DispatchTileUniformsAndKernel(job, passStart, passEnd);
+                    if (queryStarted)
+                        _timerQueries!.End();
 
-                submittedThisStep++;
+                    if (isMultiPass)
+                        _gl.MemoryBarrier(MemoryBarrierMask.ShaderStorageBarrierBit | MemoryBarrierMask.BufferUpdateBarrierBit);
+
+                    nint fence = _gl.FenceSync(SyncCondition.SyncGpuCommandsComplete, (SyncBehaviorFlags)0);
+                    _gl.Flush();
+                    bool isFinalPass = passEnd >= job.MaxIterations;
+                    job.InFlight.Add(new InFlightPass(fence, isMultiPass, isFinalPass, 1));
+
+                    if (!isMultiPass)
+                        AdvanceTileCursor(job);
+
+                    inFlightTiles++;
+                    submittedThisStep++;
+                }
             }
 
             job.AccumulatedSubmitMs += Stopwatch.GetElapsedTime(submitStart).TotalMilliseconds;
@@ -1147,6 +1179,30 @@ public sealed class MandelbrotCompute : IDisposable
                 job.CompletedPasses += pass.PassCountSpan;
             }
         }
+    }
+
+    private void DispatchTileUniformsAndKernel(ComputeJobState job, int passStart, int passEnd)
+    {
+        int tileW = Math.Min(job.Plan.TileSize, job.Surface.Width - job.NextTileX);
+        int tileH = Math.Min(job.Plan.TileSize, job.Surface.Height - job.NextTileY);
+
+        _gl.Uniform2(job.Binding.UTileOffset, job.NextTileX, job.NextTileY);
+        _gl.Uniform2(job.Binding.UTileMax, job.NextTileX + tileW, job.NextTileY + tileH);
+        _gl.Uniform1(job.Binding.UTileWidth, tileW);
+        _gl.Uniform1(job.Binding.UPassStartIteration, passStart);
+        _gl.Uniform1(job.Binding.UPassEndIteration, passEnd);
+
+        uint numGroupsX = (uint)((tileW + WorkgroupSize - 1) / WorkgroupSize);
+        uint numGroupsY = (uint)((tileH + WorkgroupSize - 1) / WorkgroupSize);
+        _gl.DispatchCompute(numGroupsX, numGroupsY, 1);
+    }
+
+    private static int CountInFlightTiles(ComputeJobState job)
+    {
+        int count = 0;
+        for (int i = 0; i < job.InFlight.Count; i++)
+            count += job.InFlight[i].PassCountSpan;
+        return count;
     }
 
     private static void AdvanceTileCursor(ComputeJobState job)
