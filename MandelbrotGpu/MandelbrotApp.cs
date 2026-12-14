@@ -23,6 +23,7 @@ public sealed class MandelbrotApp : IDisposable
     private const int MaxWindowMsaaSamples = 4;
     private const int RequiredOpenGlMajorVersion = 4;
     private const int RequiredOpenGlMinorVersion = 3;
+    private const int RequiredVertexShaderStorageBlocks = 1;
     private const int LargeIterationThreshold = 1000;
     private const int IterationLinearStep = 128;
     private const int MaxIterationLimit = 50_000_000;
@@ -96,6 +97,7 @@ public sealed class MandelbrotApp : IDisposable
     private string _glVersion = "Unavailable";
     private int _glVersionMajor;
     private int _glVersionMinor;
+    private int _maxVertexShaderStorageBlocks;
     private InputSource _lastInputSource = InputSource.MainWindow;
     private string _lastCommandKey = "None";
     private string _lastGlError = "NoError";
@@ -198,6 +200,7 @@ public sealed class MandelbrotApp : IDisposable
         builder.AppendLine($"GL renderer: {_glRenderer}");
         builder.AppendLine($"GL version: {_glVersion}");
         builder.AppendLine($"GL version parsed: {_glVersionMajor}.{_glVersionMinor}");
+        builder.AppendLine($"Max vertex shader storage blocks: {_maxVertexShaderStorageBlocks}");
         builder.AppendLine($"Current fractal: {CurrentFractalName}");
         builder.AppendLine($"Current preset: {CurrentPresetName}");
         builder.AppendLine($"Fractal parameter: {CurrentFractalParameterSummary}");
@@ -1272,6 +1275,15 @@ public sealed class MandelbrotApp : IDisposable
             _glVersionMinor = 0;
         }
 
+        try
+        {
+            _gl.GetInteger(GetPName.MaxVertexShaderStorageBlocks, out _maxVertexShaderStorageBlocks);
+        }
+        catch
+        {
+            _maxVertexShaderStorageBlocks = 0;
+        }
+
         if (_glVersionMajor > 0)
             return;
 
@@ -1285,15 +1297,40 @@ public sealed class MandelbrotApp : IDisposable
 
     private void ValidateGraphicsCapabilities()
     {
-        bool supported = _glVersionMajor > RequiredOpenGlMajorVersion ||
-            (_glVersionMajor == RequiredOpenGlMajorVersion && _glVersionMinor >= RequiredOpenGlMinorVersion);
+        ValidateGraphicsCapabilities(
+            _glVersionMajor,
+            _glVersionMinor,
+            _maxVertexShaderStorageBlocks,
+            _glVersion,
+            _glVendor,
+            _glRenderer);
+    }
 
-        if (supported)
-            return;
+    internal static void ValidateGraphicsCapabilities(
+        int glMajor,
+        int glMinor,
+        int maxVertexShaderStorageBlocks,
+        string glVersion,
+        string glVendor,
+        string glRenderer)
+    {
+        bool supportedVersion = glMajor > RequiredOpenGlMajorVersion ||
+            (glMajor == RequiredOpenGlMajorVersion && glMinor >= RequiredOpenGlMinorVersion);
 
-        throw new InvalidOperationException(
-            $"GPU Fractal 3D Explorer requires an OpenGL {RequiredOpenGlMajorVersion}.{RequiredOpenGlMinorVersion} core context or newer. " +
-            $"Detected {_glVersion} on {_glVendor} / {_glRenderer}.");
+        if (!supportedVersion)
+        {
+            throw new InvalidOperationException(
+                $"GPU Fractal 3D Explorer requires an OpenGL {RequiredOpenGlMajorVersion}.{RequiredOpenGlMinorVersion} core context or newer. " +
+                $"Detected {glVersion} on {glVendor} / {glRenderer}.");
+        }
+
+        if (maxVertexShaderStorageBlocks < RequiredVertexShaderStorageBlocks)
+        {
+            throw new InvalidOperationException(
+                $"GPU Fractal 3D Explorer requires GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS >= {RequiredVertexShaderStorageBlocks} " +
+                $"for terrain vertex height normalization, but detected {maxVertexShaderStorageBlocks} on {glVendor} / {glRenderer} " +
+                $"(OpenGL {glVersion}). Update your graphics driver or run on an OpenGL 4.3+ GPU that exposes vertex shader storage blocks.");
+        }
     }
 
     private void PrintRuntimeState()

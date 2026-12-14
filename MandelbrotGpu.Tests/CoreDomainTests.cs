@@ -137,6 +137,23 @@ public sealed class CoreDomainTests
         }
     }
 
+    [TestMethod]
+    public void ValidateGraphicsCapabilities_ChecksVertexShaderStorageBlocksAndVersion()
+    {
+        MandelbrotApp.ValidateGraphicsCapabilities(4, 3, 1, "4.3.0", "TestVendor", "TestGpu");
+
+        var zeroEx = Assert.ThrowsException<InvalidOperationException>(() =>
+            MandelbrotApp.ValidateGraphicsCapabilities(4, 3, 0, "4.3.0 Test", "MockVendor", "MockRenderer"));
+        Assert.IsTrue(zeroEx.Message.Contains("MockVendor", StringComparison.Ordinal));
+        Assert.IsTrue(zeroEx.Message.Contains("MockRenderer", StringComparison.Ordinal));
+        Assert.IsTrue(zeroEx.Message.Contains("4.3.0 Test", StringComparison.Ordinal));
+        Assert.IsTrue(zeroEx.Message.Contains("GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS", StringComparison.Ordinal));
+        Assert.IsTrue(zeroEx.Message.Contains("detected 0", StringComparison.Ordinal));
+
+        Assert.ThrowsException<InvalidOperationException>(() =>
+            MandelbrotApp.ValidateGraphicsCapabilities(4, 2, 4, "4.2.0", "MockVendor", "MockRenderer"));
+    }
+
     private static void AssertFiniteMatrix(Matrix4x4 m)
     {
         float[] elements =

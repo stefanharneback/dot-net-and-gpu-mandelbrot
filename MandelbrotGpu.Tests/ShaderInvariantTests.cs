@@ -38,6 +38,7 @@ public sealed class ShaderInvariantTests
                 Assert.IsTrue(source.Contains("uTileOffset", StringComparison.Ordinal));
                 Assert.IsTrue(source.Contains("uTileMax", StringComparison.Ordinal));
                 Assert.IsTrue(source.Contains("log2(1.0 + smoothIter)", StringComparison.Ordinal));
+                Assert.IsTrue(source.Contains("zx == oldX && zy == oldY", StringComparison.Ordinal));
             }
         }
     }

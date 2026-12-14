@@ -363,9 +363,7 @@ void main()
                 if (zx2 + zy2 > 4.0) break;
                 STEP_ORBIT;
 
-                float dx = zx - oldX;
-                float dy = zy - oldY;
-                if (dx * dx + dy * dy < 1e-14)
+                if (zx == oldX && zy == oldY)
                 {
                     iteration = uMaxIterations;
                     break;
@@ -613,9 +611,7 @@ void main()
                 if (zx2 + zy2 > 4.0) break;
                 STEP_ORBIT;
 
-                double dx = zx - oldX;
-                double dy = zy - oldY;
-                if (dx * dx + dy * dy < 1e-26)
+                if (zx == oldX && zy == oldY)
                 {
                     iteration = uMaxIterations;
                     break;
