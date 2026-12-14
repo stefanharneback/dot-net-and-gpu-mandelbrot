@@ -1,0 +1,778 @@
+using System.Diagnostics;
+using System.Numerics;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Silk.NET.OpenGL;
+
+namespace MandelbrotGpu.Tests;
+
+[TestClass]
+[TestCategory("GPU")]
+public sealed class GpuHardwareTests
+{
+    [TestMethod]
+    public void Task2_Repro_PartialSecondJob_DoesNotMixIntoDisplayedSurface()
+    {
+        GpuTestRunner.Run((gl, _, _) =>
+        {
+            using var compute = new MandelbrotCompute(gl, 64, 64);
+
+            compute.FractalType = FractalKind.Mandelbrot;
+            compute.CurrentPrecisionMode = PrecisionMode.ForceFP64;
+            compute.Zoom = 10.0;
+            compute.CenterY = 0.0;
+
+            compute.CenterX = 10.0;
+            compute.MaxIterations = 256;
+            HeightFieldFrame viewA = compute.Compute();
+            gl.Finish();
+            float[] expectedA = GpuTestRunner.ReadHeightTexture(gl, viewA.TextureHandle, 64, 64);
+            (uint minA, uint maxA) = GpuTestRunner.ReadMinMax(gl, viewA.BoundsBufferHandle);
+
+            compute.CenterX = 3.0;
+            compute.MaxIterations = 16_384;
+            compute.BeginCompute();
+            HeightFieldFrame? partial = compute.StepCompute(0);
+
+            Assert.IsNull(partial, "Partial 25% step must not publish an incomplete frame.");
+            Assert.IsNotNull(compute.PublishedFrame);
+            Assert.AreEqual(viewA.TextureHandle, compute.PublishedFrame.TextureHandle);
+            Assert.AreEqual(viewA.BoundsBufferHandle, compute.PublishedFrame.BoundsBufferHandle);
+
+            float[] currentDisplayed = GpuTestRunner.ReadHeightTexture(gl, compute.PublishedFrame.TextureHandle, 64, 64);
+            (uint currentMin, uint currentMax) = GpuTestRunner.ReadMinMax(gl, compute.PublishedFrame.BoundsBufferHandle);
+            CollectionAssert.AreEqual(expectedA, currentDisplayed);
+            Assert.AreEqual(minA, currentMin);
+            Assert.AreEqual(maxA, currentMax);
+        });
+    }
+
+    [TestMethod]
+    public void Task3_Repro_JuliaNearReturnPoint_EscapesInsteadOfFalseCycle()
+    {
+        const double z0x = 1.527503118643535;
+        const double z0y = -0.07591217835228786;
+
+        CpuFractalResult cpu = CpuFractalReference.Compute(
+            FractalKind.Julia,
+            width: 1,
+            height: 1,
+            centerX: z0x + 2e-12,
+            centerY: z0y + 2e-12,
+            zoom: 1e12,
+            maxIterations: 384,
+            useF64: true,
+            juliaX: -0.8,
+            juliaY: 0.156);
+
+        Assert.IsTrue(cpu.HasEscaped && cpu.Heights[0] > 0f, "CPU reference must escape.");
+
+        GpuTestRunner.Run((gl, _, _) =>
+        {
+            using var compute = new MandelbrotCompute(gl, 1, 1);
+
+            compute.FractalType = FractalKind.Julia;
+            compute.JuliaConstantX = -0.8;
+            compute.JuliaConstantY = 0.156;
+            compute.CurrentPrecisionMode = PrecisionMode.ForceFP64;
+            compute.CenterX = z0x + 2e-12;
+            compute.CenterY = z0y + 2e-12;
+            compute.Zoom = 1e12;
+            compute.MaxIterations = 384;
+
+            HeightFieldFrame frame = compute.Compute();
+            gl.Finish();
+            float[] gpu = GpuTestRunner.ReadHeightTexture(gl, frame.TextureHandle, 1, 1);
+
+            Assert.IsTrue(float.IsFinite(gpu[0]) && gpu[0] > 0f, $"Expected positive finite height, got {gpu[0]} (CPU={cpu.Heights[0]}).");
+            Assert.AreEqual(cpu.Heights[0], gpu[0], 0.05f);
+        });
+    }
+
+    [TestMethod]
+    public void PeriodicInteriorPoints_ReturnZeroInBothPrecisions()
+    {
+        (double X, double Y, string Label)[] periodicPoints =
+        [
+            (-1.0, 0.0, "Period-2 bulb"),
+            (-0.1225611668766536, 0.7448617666197442, "Period-3 bulb (Douady rabbit)")
+        ];
+
+        GpuTestRunner.Run((gl, _, _) =>
+        {
+            using var compute = new MandelbrotCompute(gl, 1, 1);
+            compute.FractalType = FractalKind.Mandelbrot;
+            compute.Zoom = 1_000_000.0;
+            compute.MaxIterations = 512;
+
+            foreach (var point in periodicPoints)
+            {
+                foreach (PrecisionMode mode in new[] { PrecisionMode.ForceFP32, PrecisionMode.ForceFP64 })
+                {
+                    compute.CurrentPrecisionMode = mode;
+                    compute.CenterX = point.X;
+                    compute.CenterY = point.Y;
+
+                    HeightFieldFrame frame = compute.Compute();
+                    gl.Finish();
+                    float[] gpu = GpuTestRunner.ReadHeightTexture(gl, frame.TextureHandle, 1, 1);
+                    Assert.AreEqual(0f, gpu[0], 0f, $"Expected interior 0.0 for {point.Label} ({mode}), got {gpu[0]}.");
+                }
+            }
+        });
+    }
+
+    [TestMethod]
+    public void AllFiveFamilies_BothPrecisions_MatchCpuReference()
+    {
+        const int width = 32;
+        const int height = 32;
+        const int iterations = 48; // Below the 53-bit FP64 chaotic Lyapunov horizon for deterministic FMA-vs-CPU comparison.
+
+        GpuTestRunner.Run((gl, _, _) =>
+        {
+            using var compute = new MandelbrotCompute(gl, width, height);
+
+            foreach (FractalDefinition def in FractalCatalog.Definitions)
+            {
+                FractalPreset preset = def.DefaultPreset;
+                foreach (bool useF64 in new[] { false, true })
+                {
+                    CpuFractalResult cpu = CpuFractalReference.Compute(
+                        def.Kind,
+                        width,
+                        height,
+                        preset.CenterX,
+                        preset.CenterY,
+                        preset.Zoom,
+                        iterations,
+                        useF64,
+                        def.JuliaConstantX,
+                        def.JuliaConstantY);
+
+                    compute.FractalType = def.Kind;
+                    compute.JuliaConstantX = def.JuliaConstantX;
+                    compute.JuliaConstantY = def.JuliaConstantY;
+                    compute.CenterX = preset.CenterX;
+                    compute.CenterY = preset.CenterY;
+                    compute.Zoom = preset.Zoom;
+                    compute.MaxIterations = iterations;
+                    compute.CurrentPrecisionMode = useF64 ? PrecisionMode.ForceFP64 : PrecisionMode.ForceFP32;
+
+                    HeightFieldFrame frame = compute.Compute();
+                    gl.Finish();
+
+                    float[] gpuHeights = GpuTestRunner.ReadHeightTexture(gl, frame.TextureHandle, width, height);
+                    (uint gpuMinBits, uint gpuMaxBits) = GpuTestRunner.ReadMinMax(gl, frame.BoundsBufferHandle);
+
+                    AssertMatchesCpuReference(
+                        $"{def.DisplayName} ({(useF64 ? "FP64" : "FP32")})",
+                        cpu,
+                        gpuHeights,
+                        gpuMinBits,
+                        gpuMaxBits,
+                        // FP64 allows 2e-3f for GPU FMA escape-radius nu rounding; FP32 allows <= 1.5% chaotic FMA-divergent boundary pixels.
+                        heightTolerance: useF64 ? 2e-3f : 5e-3f,
+                        maxBoundaryDivergenceCount: useF64 ? 0 : 16,
+                        fmaBoundaryTolerance: useF64 ? 0f : 0.1f);
+                }
+            }
+        });
+    }
+
+    [TestMethod]
+    public void NonAlignedGrid_37x19_BothPrecisions_MatchesCpuReference()
+    {
+        const int width = 37;
+        const int height = 19;
+        const int iterations = 128;
+
+        GpuTestRunner.Run((gl, _, _) =>
+        {
+            using var compute = new MandelbrotCompute(gl, width, height);
+            compute.FractalType = FractalKind.Mandelbrot;
+            compute.CenterX = -0.5;
+            compute.CenterY = 0.0;
+            compute.Zoom = 1.0;
+            compute.MaxIterations = iterations;
+
+            foreach (bool useF64 in new[] { false, true })
+            {
+                CpuFractalResult cpu = CpuFractalReference.Compute(
+                    FractalKind.Mandelbrot,
+                    width,
+                    height,
+                    -0.5,
+                    0.0,
+                    1.0,
+                    iterations,
+                    useF64);
+
+                compute.CurrentPrecisionMode = useF64 ? PrecisionMode.ForceFP64 : PrecisionMode.ForceFP32;
+                HeightFieldFrame frame = compute.Compute();
+                gl.Finish();
+
+                float[] gpuHeights = GpuTestRunner.ReadHeightTexture(gl, frame.TextureHandle, width, height);
+                (uint gpuMinBits, uint gpuMaxBits) = GpuTestRunner.ReadMinMax(gl, frame.BoundsBufferHandle);
+
+                AssertMatchesCpuReference(
+                    $"37x19 ({(useF64 ? "FP64" : "FP32")})",
+                    cpu,
+                    gpuHeights,
+                    gpuMinBits,
+                    gpuMaxBits,
+                    heightTolerance: useF64 ? 1e-3f : 5e-3f,
+                    maxBoundaryDivergenceCount: 2,
+                    fmaBoundaryTolerance: useF64 ? 0f : 0.1f);
+            }
+        });
+    }
+
+    [TestMethod]
+    public void SplitMultiPassAndPartialTiles_MatchesUnsplitAndCpuReference()
+    {
+        const int width = 37;
+        const int height = 19;
+        const int iterations = 38; // 16 + 16 + 6 (exercises final short pass)
+
+        // First find a single point that escapes at exact step 16 (pass boundary!)
+        double boundaryX = -0.35;
+        double boundaryY = 0.61;
+        bool foundBoundary = false;
+        for (int i = 0; i < 400 && !foundBoundary; i++)
+        {
+            double candidateY = 0.55 + i * 0.0005;
+            if (CountMandelbrotEscapeSteps(-0.35, candidateY, iterations) == 16)
+            {
+                boundaryX = -0.35;
+                boundaryY = candidateY;
+                foundBoundary = true;
+            }
+        }
+        Assert.IsTrue(foundBoundary, "Test setup failed to locate an exact step-16 boundary-escape point.");
+
+        GpuTestRunner.Run((gl, _, _) =>
+        {
+            foreach (bool useF64 in new[] { false, true })
+            {
+                PrecisionMode mode = useF64 ? PrecisionMode.ForceFP64 : PrecisionMode.ForceFP32;
+                long splitBudget = useF64 ? 32L * height * 16L * 64L : 32L * height * 16L;
+
+                // 1. 37x19 partial tiles + final short pass
+                using var compute = new MandelbrotCompute(gl, width, height);
+                compute.FractalType = FractalKind.Mandelbrot;
+                compute.CenterX = -0.5;
+                compute.CenterY = 0.0;
+                compute.Zoom = 1.0;
+                compute.MaxIterations = iterations;
+                compute.CurrentPrecisionMode = mode;
+
+                compute.MaxPassWorkUnits = MandelbrotCompute.DefaultMaxPassWorkUnits;
+                HeightFieldFrame unsplit = compute.Compute();
+                gl.Finish();
+                float[] unsplitHeights = GpuTestRunner.ReadHeightTexture(gl, unsplit.TextureHandle, width, height);
+                (uint unsplitMin, uint unsplitMax) = GpuTestRunner.ReadMinMax(gl, unsplit.BoundsBufferHandle);
+
+                compute.MaxPassWorkUnits = splitBudget;
+                DispatchPlan splitPlan = compute.PlanDispatch();
+                Assert.IsTrue(splitPlan.TileCount > 1, "Expected partial second tile.");
+                Assert.AreEqual(3, splitPlan.PassesPerTile, "Expected 3 passes including final short pass of 6.");
+                Assert.AreEqual(16, splitPlan.IterationsPerPass);
+
+                HeightFieldFrame split = compute.Compute();
+                gl.Finish();
+                float[] splitHeights = GpuTestRunner.ReadHeightTexture(gl, split.TextureHandle, width, height);
+                (uint splitMin, uint splitMax) = GpuTestRunner.ReadMinMax(gl, split.BoundsBufferHandle);
+
+                for (int i = 0; i < width * height; i++)
+                    Assert.AreEqual(unsplitHeights[i], splitHeights[i], 1e-6f, $"Split vs unsplit mismatch at pixel {i} ({mode}).");
+
+                Assert.AreEqual(unsplitMin, splitMin, $"MinBits mismatch ({mode}).");
+                Assert.AreEqual(unsplitMax, splitMax, $"MaxBits mismatch ({mode}).");
+
+                // 2. Orbit escaping right at pass boundary (iteration == 16)
+                using var boundaryCompute = new MandelbrotCompute(gl, 1, 1);
+                boundaryCompute.FractalType = FractalKind.Mandelbrot;
+                boundaryCompute.CenterX = boundaryX;
+                boundaryCompute.CenterY = boundaryY;
+                boundaryCompute.Zoom = 1e6;
+                boundaryCompute.MaxIterations = iterations;
+                boundaryCompute.CurrentPrecisionMode = mode;
+
+                boundaryCompute.MaxPassWorkUnits = MandelbrotCompute.DefaultMaxPassWorkUnits;
+                HeightFieldFrame boundaryUnsplit = boundaryCompute.Compute();
+                gl.Finish();
+                float[] expectedBoundary = GpuTestRunner.ReadHeightTexture(gl, boundaryUnsplit.TextureHandle, 1, 1);
+
+                boundaryCompute.MaxPassWorkUnits = useF64 ? 16L * 64L : 16L;
+                DispatchPlan boundaryPlan = boundaryCompute.PlanDispatch();
+                Assert.AreEqual(3, boundaryPlan.PassesPerTile);
+
+                HeightFieldFrame boundarySplit = boundaryCompute.Compute();
+                gl.Finish();
+                float[] actualBoundary = GpuTestRunner.ReadHeightTexture(gl, boundarySplit.TextureHandle, 1, 1);
+
+                Assert.IsTrue(actualBoundary[0] > 0f && float.IsFinite(actualBoundary[0]));
+                Assert.AreEqual(expectedBoundary[0], actualBoundary[0], 1e-6f, $"Boundary escape mismatch ({mode}).");
+            }
+        });
+    }
+
+    [TestMethod]
+    public void SurfaceIsolation_A_CancelB_ResizeC_AndAllInterior_StabilizesResources()
+    {
+        GpuTestRunner.Run((gl, _, _) =>
+        {
+            using var compute = new MandelbrotCompute(gl, 64, 64);
+            compute.FractalType = FractalKind.Mandelbrot;
+            compute.CurrentPrecisionMode = PrecisionMode.ForceFP64;
+            compute.Zoom = 10.0;
+            compute.CenterY = 0.0;
+
+            // Fresh reference for C (48x48)
+            compute.Resize(48, 48);
+            compute.CenterX = -0.5;
+            compute.Zoom = 1.0;
+            compute.MaxIterations = 256;
+            HeightFieldFrame freshC = compute.Compute();
+            gl.Finish();
+            float[] expectedC = GpuTestRunner.ReadHeightTexture(gl, freshC.TextureHandle, 48, 48);
+            (uint expectedCMin, uint expectedCMax) = GpuTestRunner.ReadMinMax(gl, freshC.BoundsBufferHandle);
+
+            // Start A (64x64)
+            compute.Resize(64, 64);
+            compute.CenterX = 10.0;
+            compute.Zoom = 10.0;
+            compute.MaxIterations = 256;
+            HeightFieldFrame viewA = compute.Compute();
+            gl.Finish();
+            float[] expectedA = GpuTestRunner.ReadHeightTexture(gl, viewA.TextureHandle, 64, 64);
+
+            // Start B (64x64, expensive) and step partway
+            compute.CenterX = 3.0;
+            compute.MaxIterations = 16_384;
+            compute.BeginCompute();
+            Assert.IsNull(compute.StepCompute(0));
+            Assert.AreEqual(viewA.TextureHandle, compute.PublishedFrame!.TextureHandle);
+            CollectionAssert.AreEqual(expectedA, GpuTestRunner.ReadHeightTexture(gl, compute.PublishedFrame.TextureHandle, 64, 64));
+
+            // Cancel B partway through and resize for C (48x48)
+            compute.Resize(48, 48);
+            compute.CenterX = -0.5;
+            compute.Zoom = 1.0;
+            compute.MaxIterations = 256;
+            HeightFieldFrame actualC = compute.Compute();
+            gl.Finish();
+
+            Assert.AreEqual(48, actualC.Width);
+            Assert.AreEqual(48, actualC.Height);
+            CollectionAssert.AreEqual(expectedC, GpuTestRunner.ReadHeightTexture(gl, actualC.TextureHandle, 48, 48));
+            (uint actualCMin, uint actualCMax) = GpuTestRunner.ReadMinMax(gl, actualC.BoundsBufferHandle);
+            Assert.AreEqual(expectedCMin, actualCMin);
+            Assert.AreEqual(expectedCMax, actualCMax);
+
+            // Repeat cancellations + all-interior frame and check surface stabilization
+            for (int cycle = 0; cycle < 8; cycle++)
+            {
+                compute.CenterX = 3.0;
+                compute.Zoom = 10.0;
+                compute.MaxIterations = 16_384;
+                compute.BeginCompute();
+                compute.StepCompute(0);
+
+                compute.CenterX = -0.1;
+                compute.CenterY = 0.0;
+                compute.Zoom = 10.0;
+                compute.MaxIterations = 256;
+                HeightFieldFrame interior = compute.Compute();
+                gl.Finish();
+
+                float[] interiorPixels = GpuTestRunner.ReadHeightTexture(gl, interior.TextureHandle, 48, 48);
+                foreach (float p in interiorPixels)
+                    Assert.AreEqual(0f, p, 0f);
+
+                (uint intMin, uint intMax) = GpuTestRunner.ReadMinMax(gl, interior.BoundsBufferHandle);
+                Assert.AreEqual(0xFFFFFFFFu, intMin);
+                Assert.AreEqual(0u, intMax);
+            }
+
+            // Pump once more so any finished retirement fences are reclaimed
+            compute.StepCompute(0);
+            Assert.IsTrue(compute.LiveSurfaceCount <= 4, $"Surface count did not stabilize: {compute.LiveSurfaceCount}");
+            Assert.AreEqual(GLEnum.NoError, gl.GetError());
+        });
+    }
+
+    [TestMethod]
+    public void ExpensiveJob_CancellationDuringPanZoomPresetAndExit_RemainsResponsive()
+    {
+        GpuTestRunner.Run((gl, _, _) =>
+        {
+            using var compute = new MandelbrotCompute(gl, 512, 512);
+            FractalPreset preset6 = FractalCatalog.Definitions[0].Presets[5];
+
+            compute.FractalType = FractalKind.Mandelbrot;
+            compute.CurrentPrecisionMode = PrecisionMode.ForceFP64;
+            compute.CenterX = preset6.CenterX;
+            compute.CenterY = preset6.CenterY;
+            compute.Zoom = preset6.Zoom;
+            compute.MaxIterations = 50_000_000;
+
+            compute.BeginCompute();
+            for (int i = 0; i < 3; i++)
+            {
+                long t0 = Stopwatch.GetTimestamp();
+                HeightFieldFrame? step = compute.StepCompute(12.0);
+                double stepMs = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+                Assert.IsNull(step);
+                Assert.IsTrue(compute.HasPendingCompute);
+                Assert.IsTrue(stepMs < 500.0, $"Bounded step took unexpectedly long: {stepMs:F1} ms");
+                Thread.Sleep(2);
+            }
+
+            // Pan cancels active expensive job cleanly
+            compute.CenterX += 0.05 / compute.Zoom;
+            compute.BeginCompute();
+            compute.StepCompute(0);
+
+            // Zoom cancels cleanly
+            compute.Zoom *= 1.3;
+            compute.BeginCompute();
+            compute.StepCompute(0);
+
+            // Switch to fast preset 1 and complete cleanly
+            FractalPreset preset1 = FractalCatalog.Definitions[0].Presets[0];
+            compute.CurrentPrecisionMode = PrecisionMode.Auto;
+            compute.CenterX = preset1.CenterX;
+            compute.CenterY = preset1.CenterY;
+            compute.Zoom = preset1.Zoom;
+            compute.MaxIterations = preset1.Iterations;
+
+            HeightFieldFrame completed = compute.Compute();
+            gl.Finish();
+            Assert.AreEqual(preset1.Iterations, completed.MaxIterations);
+            Assert.AreEqual(GLEnum.NoError, gl.GetError());
+        });
+    }
+
+    [TestMethod]
+    public void AsyncTimerQueries_ColdVsWarmBenchmark_OverviewAndPreset6()
+    {
+        GpuTestRunner.Run((gl, _, info) =>
+        {
+            using var timerQueries = new GpuTimerQueryPool(gl);
+            using var compute = new MandelbrotCompute(gl, 768, 768, timerQueries);
+            uint terrainProgram = CreateTerrainProgram(gl);
+            using var renderer = new HeightFieldRenderer(gl, terrainProgram);
+            renderer.SetRenderMeshResolution(512);
+            renderer.UploadPalette(ColorPalette.GeneratePalette(0));
+
+            try
+            {
+                var tracker = new AsyncMetricsTracker();
+                var completedTimings = new List<CompletedGpuTiming>();
+
+                PerformanceMetrics RunAndMeasure(string label, Action configure, int renderWidth, int renderHeight)
+                {
+                    configure();
+                    long inputTs = Stopwatch.GetTimestamp();
+                    tracker.RecordPendingInput(inputTs);
+
+                    ulong jobId = compute.BeginCompute();
+                    tracker.OnJobStarted(jobId, inputTs);
+
+                    double maxStepMs = 0.0;
+                    int stepCount = 0;
+                    HeightFieldFrame? frame;
+                    while (true)
+                    {
+                        stepCount++;
+                        long s0 = Stopwatch.GetTimestamp();
+                        frame = compute.StepCompute(12.0);
+                        double stepMs = Stopwatch.GetElapsedTime(s0).TotalMilliseconds;
+                        if (stepMs > maxStepMs)
+                            maxStepMs = stepMs;
+
+                        timerQueries.PollCompleted(completedTimings);
+                        foreach (CompletedGpuTiming t in completedTimings)
+                            tracker.ApplyGpuTiming(t);
+
+                        if (frame != null)
+                            break;
+
+                        Thread.Sleep(1);
+                    }
+
+                    tracker.OnJobPublished(
+                        frame.JobId,
+                        frame.KernelDispatchMs,
+                        frame.GpuSynchronizeMs,
+                        renderer.LastGridBuildMs,
+                        frame.ManagedAllocatedBytes,
+                        Stopwatch.GetTimestamp());
+
+                    gl.Viewport(0, 0, (uint)renderWidth, (uint)renderHeight);
+                    long drawStart = Stopwatch.GetTimestamp();
+                    timerQueries.Begin(frame.JobId, GpuTimingCategory.Draw);
+                    renderer.Render(
+                        Matrix4x4.Identity,
+                        Matrix4x4.CreateLookAt(new Vector3(0f, 2f, 2f), Vector3.Zero, Vector3.UnitY),
+                        Camera.GetProjectionMatrix(1f),
+                        Vector3.Normalize(new Vector3(0.5f, 1f, 0.3f)),
+                        new Vector3(0f, 2f, 2f),
+                        frame,
+                        0.6f,
+                        ColorPalette.GetPaletteCycles(0),
+                        ShadingMode.Full,
+                        wireframeMode: false);
+                    timerQueries.End();
+                    tracker.OnFrameRendered(frame.JobId, Stopwatch.GetElapsedTime(drawStart).TotalMilliseconds, Stopwatch.GetTimestamp());
+
+                    // Poll asynchronously until GPU timer queries arrive (avoid glFinish blocking inside test loop)
+                    long pollDeadline = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 5;
+                    while (Stopwatch.GetTimestamp() < pollDeadline &&
+                           (tracker.Latest.ComputeGpuMs <= 0.0 || tracker.Latest.DrawGpuMs <= 0.0))
+                    {
+                        gl.Flush();
+                        timerQueries.PollCompleted(completedTimings);
+                        foreach (CompletedGpuTiming t in completedTimings)
+                            tracker.ApplyGpuTiming(t);
+                        Thread.Sleep(1);
+                    }
+
+                    PerformanceMetrics m = tracker.Latest;
+                    Console.WriteLine(
+                        $"[GPU Benchmark] {label} | Steps={stepCount} | MaxStep={maxStepMs:F2} ms | CpuSubmit={m.ComputeCpuSubmitMs:F2} ms | " +
+                        $"CpuWait={m.ComputeCpuWaitMs:F2} ms | ComputeGPU={m.ComputeGpuMs:F2} ms | DrawCPU={m.DrawCpuSubmitMs:F2} ms | " +
+                        $"DrawGPU={m.DrawGpuMs:F2} ms | FirstFrame={m.FirstFrameLatencyMs:F2} ms | Completion={m.CompletionLatencyMs:F2} ms");
+                    return m;
+                }
+
+                Console.WriteLine($"[GPU Info] Vendor={info.Vendor} | Renderer={info.Renderer} | Version={info.Version}");
+
+                FractalPreset overview = FractalCatalog.Definitions[0].Presets[0];
+                PerformanceMetrics overviewCold = RunAndMeasure("Overview 768x768 FP32 (Cold)", () =>
+                {
+                    compute.Resize(768, 768);
+                    compute.FractalType = FractalKind.Mandelbrot;
+                    compute.CurrentPrecisionMode = PrecisionMode.Auto;
+                    compute.CenterX = overview.CenterX;
+                    compute.CenterY = overview.CenterY;
+                    compute.Zoom = overview.Zoom;
+                    compute.MaxIterations = overview.Iterations;
+                }, 64, 64);
+
+                PerformanceMetrics overviewWarm = RunAndMeasure("Overview 768x768 FP32 (Warm)", () =>
+                {
+                    compute.CenterX = overview.CenterX + 0.001;
+                }, 64, 64);
+
+                FractalPreset preset6 = FractalCatalog.Definitions[0].Presets[5];
+                PerformanceMetrics preset6Cold = RunAndMeasure("Preset6 1024x1024 FP64 (Cold)", () =>
+                {
+                    compute.Resize(1024, 1024);
+                    renderer.SetRenderMeshResolution(768);
+                    compute.FractalType = FractalKind.Mandelbrot;
+                    compute.CurrentPrecisionMode = PrecisionMode.Auto;
+                    compute.CenterX = preset6.CenterX;
+                    compute.CenterY = preset6.CenterY;
+                    compute.Zoom = preset6.Zoom;
+                    compute.MaxIterations = preset6.Iterations;
+                }, 64, 64);
+
+                PerformanceMetrics preset6Warm = RunAndMeasure("Preset6 1024x1024 FP64 (Warm)", () =>
+                {
+                    compute.CenterX = preset6.CenterX + 1e-10;
+                }, 64, 64);
+
+                // Verify live cancellation isolation: cancel a heavy Preset 6 job partway with an Overview job
+                compute.Resize(1024, 1024);
+                compute.CenterX = preset6.CenterX;
+                compute.CenterY = preset6.CenterY;
+                compute.Zoom = preset6.Zoom;
+                compute.MaxIterations = preset6.Iterations;
+                ulong cancelledJobId = compute.BeginCompute();
+                tracker.OnJobStarted(cancelledJobId, Stopwatch.GetTimestamp());
+                Assert.IsNull(compute.StepCompute(0));
+
+                PerformanceMetrics afterCancelOverview = RunAndMeasure("Overview 768x768 FP32 (Post-Cancel)", () =>
+                {
+                    compute.Resize(768, 768);
+                    compute.CenterX = overview.CenterX;
+                    compute.CenterY = overview.CenterY;
+                    compute.Zoom = overview.Zoom;
+                    compute.MaxIterations = overview.Iterations;
+                }, 64, 64);
+
+                // Drain any delayed timer queries and confirm cancelled Preset 6 timing never corrupted Overview metrics
+                Thread.Sleep(50);
+                gl.Flush();
+                timerQueries.PollCompleted(completedTimings);
+                foreach (CompletedGpuTiming t in completedTimings)
+                    tracker.ApplyGpuTiming(t);
+
+                Assert.IsTrue(tracker.Latest.ComputeJobId > cancelledJobId);
+                Assert.IsTrue(tracker.Latest.ComputeGpuMs < 50.0, $"Cancelled Preset 6 query contaminated Overview GPU time: {tracker.Latest.ComputeGpuMs:F2} ms");
+
+                // Probe bounded 4096x4096 @ 50M FP64 passes (first 3 steps) and cancel cleanly
+                compute.Resize(4096, 4096);
+                compute.CenterX = preset6.CenterX;
+                compute.CenterY = preset6.CenterY;
+                compute.Zoom = preset6.Zoom;
+                compute.MaxIterations = 50_000_000;
+                compute.CurrentPrecisionMode = PrecisionMode.ForceFP64;
+                DispatchPlan plan4k = compute.PlanDispatch();
+                compute.BeginCompute();
+                double max4kStepMs = 0.0;
+                for (int i = 0; i < 3; i++)
+                {
+                    long t0 = Stopwatch.GetTimestamp();
+                    HeightFieldFrame? step = compute.StepCompute(12.0);
+                    double dt = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+                    if (dt > max4kStepMs) max4kStepMs = dt;
+                    Assert.IsNull(step);
+                    Thread.Sleep(2);
+                }
+                Console.WriteLine(
+                    $"[GPU Benchmark] 4096x4096 @ 50M FP64 Probe | TileSize={plan4k.TileSize} | Tiles={plan4k.TileCount} | " +
+                    $"ItersPerPass={plan4k.IterationsPerPass} | PassesPerTile={plan4k.PassesPerTile} | MaxWorkPerPass={plan4k.MaxWorkUnitsPerPass:N0} | " +
+                    $"Sample3StepsMax={max4kStepMs:F2} ms");
+
+                Assert.IsTrue(overviewCold.ComputeGpuMs > 0.0);
+                Assert.IsTrue(overviewWarm.ComputeGpuMs > 0.0);
+                Assert.IsTrue(preset6Cold.ComputeGpuMs > 0.0);
+                Assert.IsTrue(preset6Warm.ComputeGpuMs > 0.0);
+                Assert.IsTrue(afterCancelOverview.ComputeGpuMs > 0.0);
+                Assert.IsTrue(overviewWarm.DrawGpuMs >= 0.0);
+                Assert.AreEqual(GLEnum.NoError, gl.GetError());
+            }
+            finally
+            {
+                gl.DeleteProgram(terrainProgram);
+            }
+        });
+    }
+
+    private static void AssertMatchesCpuReference(
+        string label,
+        CpuFractalResult cpu,
+        float[] gpuHeights,
+        uint gpuMinBits,
+        uint gpuMaxBits,
+        float heightTolerance,
+        int maxBoundaryDivergenceCount,
+        float fmaBoundaryTolerance)
+    {
+        Assert.AreEqual(cpu.Heights.Length, gpuHeights.Length);
+        int boundaryDivergences = 0;
+
+        float actualGpuMin = float.MaxValue;
+        float actualGpuMax = 0f;
+        bool gpuHasEscaped = false;
+
+        for (int i = 0; i < cpu.Heights.Length; i++)
+        {
+            float c = cpu.Heights[i];
+            float g = gpuHeights[i];
+            Assert.IsTrue(float.IsFinite(g), $"{label}: non-finite GPU value at index {i}: {g}");
+
+            if (g > 0f)
+            {
+                gpuHasEscaped = true;
+                if (g < actualGpuMin) actualGpuMin = g;
+                if (g > actualGpuMax) actualGpuMax = g;
+            }
+
+            bool cEscaped = c > 0f;
+            bool gEscaped = g > 0f;
+            if (cEscaped != gEscaped)
+            {
+                boundaryDivergences++;
+                continue;
+            }
+
+            if (cEscaped)
+            {
+                float diff = MathF.Abs(c - g);
+                if (diff > heightTolerance)
+                {
+                    if (fmaBoundaryTolerance > 0f)
+                    {
+                        // FP32 chaotic orbits near folding/escape boundaries can diverge under GPU FMA contraction.
+                        boundaryDivergences++;
+                    }
+                    else
+                    {
+                        Assert.Fail($"{label}: height mismatch at pixel {i} (CPU={c}, GPU={g}, diff={diff}).");
+                    }
+                }
+            }
+        }
+
+        Assert.IsTrue(
+            boundaryDivergences <= maxBoundaryDivergenceCount,
+            $"{label}: too many chaotic boundary divergences ({boundaryDivergences} > {maxBoundaryDivergenceCount}).");
+
+        if (gpuHasEscaped)
+        {
+            float reportedMin = BitConverter.UInt32BitsToSingle(gpuMinBits);
+            float reportedMax = BitConverter.UInt32BitsToSingle(gpuMaxBits);
+            Assert.AreEqual(actualGpuMin, reportedMin, 1e-6f, $"{label}: MinMaxBuffer min mismatch vs GPU texture.");
+            Assert.AreEqual(actualGpuMax, reportedMax, 1e-6f, $"{label}: MinMaxBuffer max mismatch vs GPU texture.");
+        }
+
+        if (cpu.HasEscaped && boundaryDivergences == 0)
+        {
+            float cpuMin = BitConverter.UInt32BitsToSingle(cpu.MinBits);
+            float cpuMax = BitConverter.UInt32BitsToSingle(cpu.MaxBits);
+            float gpuMin = BitConverter.UInt32BitsToSingle(gpuMinBits);
+            float gpuMax = BitConverter.UInt32BitsToSingle(gpuMaxBits);
+            Assert.AreEqual(cpuMin, gpuMin, heightTolerance, $"{label}: MinMaxBuffer min mismatch vs CPU.");
+            Assert.AreEqual(cpuMax, gpuMax, heightTolerance, $"{label}: MinMaxBuffer max mismatch vs CPU.");
+        }
+    }
+
+    private static int CountMandelbrotEscapeSteps(double cx, double cy, int maxIterations)
+    {
+        double zx = 0.0;
+        double zy = 0.0;
+        double zx2 = 0.0;
+        double zy2 = 0.0;
+        int iter = 0;
+        while (zx2 + zy2 <= 4.0 && iter < maxIterations)
+        {
+            zy = 2.0 * zx * zy + cy;
+            zx = zx2 - zy2 + cx;
+            zx2 = zx * zx;
+            zy2 = zy * zy;
+            iter++;
+        }
+        return iter;
+    }
+
+    private static uint CreateTerrainProgram(GL gl)
+    {
+        uint Compile(ShaderType type, string src)
+        {
+            uint s = gl.CreateShader(type);
+            gl.ShaderSource(s, src);
+            gl.CompileShader(s);
+            gl.GetShader(s, ShaderParameterName.CompileStatus, out int ok);
+            if (ok == 0)
+                throw new Exception($"{type} compile failed: {gl.GetShaderInfoLog(s)}");
+            return s;
+        }
+
+        uint vs = Compile(ShaderType.VertexShader, Shaders.TerrainVertexShader);
+        uint fs = Compile(ShaderType.FragmentShader, Shaders.TerrainFragmentShader);
+        uint prog = gl.CreateProgram();
+        gl.AttachShader(prog, vs);
+        gl.AttachShader(prog, fs);
+        gl.LinkProgram(prog);
+        gl.GetProgram(prog, ProgramPropertyARB.LinkStatus, out int linked);
+        if (linked == 0)
+            throw new Exception($"Link failed: {gl.GetProgramInfoLog(prog)}");
+        gl.DeleteShader(vs);
+        gl.DeleteShader(fs);
+        return prog;
+    }
+}

@@ -37,6 +37,12 @@ public sealed class ShaderInvariantTests
                 Assert.IsTrue(source.Contains("local_size_y = 8", StringComparison.Ordinal));
                 Assert.IsTrue(source.Contains("uTileOffset", StringComparison.Ordinal));
                 Assert.IsTrue(source.Contains("uTileMax", StringComparison.Ordinal));
+                Assert.IsTrue(source.Contains("uTileWidth", StringComparison.Ordinal));
+                Assert.IsTrue(source.Contains("uPassStartIteration", StringComparison.Ordinal));
+                Assert.IsTrue(source.Contains("uPassEndIteration", StringComparison.Ordinal));
+                Assert.IsTrue(source.Contains("uPersistState", StringComparison.Ordinal));
+                Assert.IsTrue(source.Contains("OrbitStateBuffer", StringComparison.Ordinal));
+                Assert.IsTrue(source.Contains("ActiveCountBuffer", StringComparison.Ordinal));
                 Assert.IsTrue(source.Contains("log2(1.0 + smoothIter)", StringComparison.Ordinal));
                 Assert.IsTrue(source.Contains("zx == oldX && zy == oldY", StringComparison.Ordinal));
             }

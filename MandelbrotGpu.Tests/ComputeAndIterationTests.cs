@@ -115,6 +115,37 @@ public sealed class ComputeAndIterationTests
     }
 
     [TestMethod]
+    public void CalculateDispatchPlan_NonDivisibleIterations_ProducesShortFinalPass()
+    {
+        // 100 iterations with work budget allowing 16 iterations per pass on a 32x32 FP64 tile -> 7 passes (6*16 + 4)
+        DispatchPlan plan = MandelbrotCompute.CalculateDispatchPlan(
+            width: 32,
+            height: 32,
+            maxIterations: 100,
+            centerX: -0.75,
+            centerY: 0.0,
+            zoom: 1_000_000.0,
+            precisionMode: PrecisionMode.ForceFP64,
+            maxPassWorkUnits: 32L * 32L * 16L * 64L);
+
+        Assert.AreEqual(1, plan.TileCount);
+        Assert.AreEqual(16, plan.IterationsPerPass);
+        Assert.AreEqual(7, plan.PassesPerTile);
+        Assert.AreEqual(4, 100 - (plan.PassesPerTile - 1) * plan.IterationsPerPass);
+
+        DispatchPlan max4k = MandelbrotCompute.CalculateDispatchPlan(
+            width: 4096,
+            height: 4096,
+            maxIterations: 50_000_000,
+            centerX: -0.75,
+            centerY: 0.0,
+            zoom: 1_000_000.0,
+            precisionMode: PrecisionMode.ForceFP64);
+
+        Assert.IsTrue(50_000_000 % max4k.IterationsPerPass > 0, "Expected short final pass at 50M FP64.");
+    }
+
+    [TestMethod]
     public void CalculateAutoIterations_IsMonotonicMultipleOf32AndClamped()
     {
         int atZoom1 = MandelbrotApp.CalculateAutoIterations(1.0, 256);
