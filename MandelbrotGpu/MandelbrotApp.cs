@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.IO;
 using System.Numerics;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -113,6 +114,9 @@ public sealed class MandelbrotApp : IDisposable
     private HudSnapshot _hudSnapshot;
     private long _lastActivityTimestamp = Stopwatch.GetTimestamp();
     private bool _activeRecomputeHeavy;
+    private bool _screenshotPending;
+    private int _bookmarkCycleIndex = -1;
+    private string _lastNotification = "Ready";
 
     public MandelbrotApp()
     {
@@ -209,7 +213,8 @@ public sealed class MandelbrotApp : IDisposable
             _metricsTracker.Latest,
             _compute?.HasPendingCompute ?? false,
             _compute?.ComputeProgress ?? 1f,
-            _currentFrame?.IsPreview ?? false);
+            _currentFrame?.IsPreview ?? false,
+            _lastNotification);
     }
 
     private void MarkInteractionActivity()
@@ -640,6 +645,25 @@ public sealed class MandelbrotApp : IDisposable
                 Console.WriteLine($"View mode: {(_camera.IsTopDownMode ? "2D Top-Down" : "3D Orbit")}");
                 break;
 
+            case Key.F12:
+                _screenshotPending = true;
+                _lastNotification = _compute.HasPendingCompute
+                    ? "Screenshot queued (waiting for compute)..."
+                    : "Capturing PNG screenshot...";
+                Console.WriteLine(_lastNotification);
+                break;
+
+            case Key.B:
+                if (command.Shift)
+                    LoadNextBookmark();
+                else
+                    SaveCurrentBookmark();
+                break;
+
+            case Key.F9:
+                LoadNextBookmark();
+                break;
+
             case Key.V:
                 SetVSyncEnabled(!_performanceSettings.VSyncEnabled);
                 break;
@@ -875,6 +899,15 @@ public sealed class MandelbrotApp : IDisposable
         double drawCpuSubmitMs = Stopwatch.GetElapsedTime(drawStart).TotalMilliseconds;
         _metricsTracker.OnFrameRendered(_currentFrame.JobId, drawCpuSubmitMs, Stopwatch.GetTimestamp());
 
+        if (_screenshotPending &&
+            !_needsRecompute &&
+            !(_compute?.HasPendingCompute ?? false) &&
+            _currentFrame is { IsComplete: true })
+        {
+            _screenshotPending = false;
+            CaptureFramebufferScreenshot();
+        }
+
         if (!_performanceSettings.VSyncEnabled &&
             !_needsRecompute &&
             !(_compute?.HasPendingCompute ?? false) &&
@@ -939,6 +972,136 @@ public sealed class MandelbrotApp : IDisposable
         MarkDirty(preservePreset: false);
         PublishHudSnapshot();
         Console.WriteLine($"Centered on ({fractalX:G17}, {fractalY:G17}) | Zoom: {_compute.Zoom:0.###e+0}x");
+    }
+
+    private ViewBookmark BuildCurrentBookmark(string name)
+    {
+        Vector3 target = _camera.Target;
+        return new ViewBookmark(
+            Version: 1,
+            Name: name,
+            SavedUtc: DateTime.UtcNow,
+            FractalKind: _iterationController.CurrentFractal.Kind,
+            CenterX: _iterationController.CenterX,
+            CenterY: _iterationController.CenterY,
+            Zoom: _iterationController.Zoom,
+            MaxIterations: _iterationController.MaxIterations,
+            AutoIterationsEnabled: _iterationController.AutoIterationsEnabled,
+            HeightScale: _iterationController.HeightScale,
+            JuliaConstantX: _iterationController.JuliaConstantX,
+            JuliaConstantY: _iterationController.JuliaConstantY,
+            PaletteIndex: _currentPalette,
+            PrecisionMode: _compute.CurrentPrecisionMode,
+            CameraAzimuth: _camera.Azimuth,
+            CameraElevation: _camera.Elevation,
+            CameraDistance: _camera.Distance,
+            CameraTargetX: target.X,
+            CameraTargetY: target.Y,
+            CameraTargetZ: target.Z,
+            IsTopDownMode: _camera.IsTopDownMode);
+    }
+
+    private void SaveCurrentBookmark()
+    {
+        try
+        {
+            string bookmarkPath = Path.Combine(Environment.CurrentDirectory, "bookmarks.json");
+            string name = $"{CurrentFractalName} @ {_iterationController.Zoom:0.###e+0}x";
+            int count = BookmarkStore.Save(bookmarkPath, BuildCurrentBookmark(name));
+            _bookmarkCycleIndex = -1;
+            _lastNotification = $"Bookmark #{count} saved ({CurrentFractalName})";
+            Console.WriteLine($"{_lastNotification} -> {bookmarkPath}");
+        }
+        catch (Exception ex)
+        {
+            _lastNotification = $"Bookmark save failed: {ex.Message}";
+            Console.Error.WriteLine(_lastNotification);
+        }
+    }
+
+    private void LoadNextBookmark()
+    {
+        string bookmarkPath = Path.Combine(Environment.CurrentDirectory, "bookmarks.json");
+        List<ViewBookmark> bookmarks = BookmarkStore.LoadAll(bookmarkPath);
+        if (bookmarks.Count == 0)
+        {
+            _lastNotification = "No bookmarks saved yet (press B to save)";
+            Console.WriteLine(_lastNotification);
+            return;
+        }
+
+        _bookmarkCycleIndex = (_bookmarkCycleIndex + 1) % bookmarks.Count;
+        int indexFromNewest = bookmarks.Count - 1 - _bookmarkCycleIndex;
+        ViewBookmark selected = bookmarks[indexFromNewest];
+
+        _iterationController.ApplyBookmark(selected);
+
+        int safePalette = ((selected.PaletteIndex % _paletteNames.Length) + _paletteNames.Length) % _paletteNames.Length;
+        if (safePalette != _currentPalette)
+        {
+            _currentPalette = safePalette;
+            _palette = ColorPalette.GeneratePalette(_currentPalette);
+            _paletteCycles = ColorPalette.GetPaletteCycles(_currentPalette);
+            _paletteDirty = true;
+        }
+
+        _compute.CurrentPrecisionMode = Enum.IsDefined(selected.PrecisionMode)
+            ? selected.PrecisionMode
+            : PrecisionMode.Auto;
+
+        _camera.RestoreState(
+            selected.CameraAzimuth,
+            selected.CameraElevation,
+            selected.CameraDistance,
+            new Vector3(selected.CameraTargetX, selected.CameraTargetY, selected.CameraTargetZ),
+            selected.IsTopDownMode);
+
+        SyncComputeFromController();
+        MarkDirty(preservePreset: false);
+        _lastNotification = $"Loaded bookmark {indexFromNewest + 1}/{bookmarks.Count}: {selected.Name}";
+        Console.WriteLine(_lastNotification);
+    }
+
+    private unsafe void CaptureFramebufferScreenshot()
+    {
+        try
+        {
+            int fbW = _window.FramebufferSize.X;
+            int fbH = _window.FramebufferSize.Y;
+            if (fbW <= 0 || fbH <= 0)
+                return;
+
+            byte[] bgraPixels = new byte[fbW * fbH * 4];
+            while (_gl.GetError() != GLEnum.NoError) { }
+            _gl.PixelStore(PixelStoreParameter.PackAlignment, 1);
+            _gl.ReadBuffer(ReadBufferMode.Back);
+            fixed (byte* ptr = bgraPixels)
+            {
+                _gl.ReadPixels(0, 0, (uint)fbW, (uint)fbH, Silk.NET.OpenGL.PixelFormat.Bgra, PixelType.UnsignedByte, ptr);
+            }
+
+            GLEnum glErr = _gl.GetError();
+            if (glErr != GLEnum.NoError)
+            {
+                _lastNotification = $"Screenshot GL error: {glErr}";
+                Console.Error.WriteLine(_lastNotification);
+                PublishHudSnapshot();
+                return;
+            }
+
+            string outputDir = Path.Combine(Environment.CurrentDirectory, "screenshots");
+            ViewBookmark metadata = BuildCurrentBookmark($"{CurrentFractalName} Capture");
+            (string pngPath, string jsonPath) = ScreenshotExporter.SaveCaptureWithMetadata(bgraPixels, fbW, fbH, metadata, outputDir);
+            _lastNotification = $"Saved PNG: {Path.GetFileName(pngPath)}";
+            Console.WriteLine($"Saved screenshot -> {pngPath} (+ {jsonPath})");
+            PublishHudSnapshot();
+        }
+        catch (Exception ex)
+        {
+            _lastNotification = $"Screenshot failed: {ex.Message}";
+            Console.Error.WriteLine(_lastNotification);
+            PublishHudSnapshot();
+        }
     }
 
     private void BeginRecomputeFractal(bool synchronous = false)

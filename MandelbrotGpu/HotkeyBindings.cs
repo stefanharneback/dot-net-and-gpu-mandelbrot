@@ -53,6 +53,8 @@ internal static class HotkeyBindings
     public static readonly IReadOnlyList<ControlLegend> UtilityControls =
     [
         new("Curated presets", "1 .. 6", "active fractal"),
+        new("Save PNG screenshot", "F12", "+ JSON metadata"),
+        new("Save / cycle bookmark", "B / F9", "Shift+B also loads"),
         new("Exit application", Exit)
     ];
 
@@ -68,6 +70,7 @@ internal static class HotkeyBindings
         $"Adaptive res: {AdaptiveResolution} | HUDs: {FocusHud} | VSync: {VSync} | Dump: {StateDump}",
         $"2D Top-Down: {ToggleTopDown} | Center: Shift+Click / 2xClick",
         "Julia c: J (jump/seed) | Q/E Z/X (edit) | Y (animate)",
+        "Capture: F12 (PNG+JSON) | Bookmarks: B (save) F9 (load)",
         $"T switches sets and lands on preset 1 | Exit: {Exit}"
     ];
 
@@ -119,6 +122,9 @@ internal static class HotkeyBindings
         [WpfKey.D4] = SilkKey.Number4,
         [WpfKey.D5] = SilkKey.Number5,
         [WpfKey.D6] = SilkKey.Number6,
+        [WpfKey.B] = SilkKey.B,
+        [WpfKey.F9] = SilkKey.F9,
+        [WpfKey.F12] = SilkKey.F12,
         [WpfKey.Space] = SilkKey.Space,
         [WpfKey.Escape] = SilkKey.Escape
     };

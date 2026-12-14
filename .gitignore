@@ -11,6 +11,9 @@ obj/
 TestResults/
 *.trx
 coverage*/
+screenshots/
+bookmarks.json
+release-staging/
 
 ## IDE
 .vs/

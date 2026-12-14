@@ -28,4 +28,5 @@ public sealed record HudSnapshot(
     PerformanceMetrics Metrics,
     bool IsComputing,
     float ComputeProgress,
-    bool IsShowingPreview);
+    bool IsShowingPreview,
+    string LastNotification);

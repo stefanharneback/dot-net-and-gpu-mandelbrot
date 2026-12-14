@@ -228,6 +228,38 @@ internal sealed class IterationController
 
     public void MarkCustom() => PresetIndex = null;
 
+    public void ApplyBookmark(ViewBookmark bookmark)
+    {
+        ArgumentNullException.ThrowIfNull(bookmark);
+
+        int targetIndex = Array.FindIndex(_definitions, d => d.Kind == bookmark.FractalKind);
+        FractalIndex = targetIndex >= 0 ? targetIndex : 0;
+
+        CenterX = double.IsFinite(bookmark.CenterX) ? bookmark.CenterX : CurrentFractal.DefaultCenterX;
+        CenterY = double.IsFinite(bookmark.CenterY) ? bookmark.CenterY : CurrentFractal.DefaultCenterY;
+        Zoom = double.IsFinite(bookmark.Zoom) && bookmark.Zoom > 0.0
+            ? bookmark.Zoom
+            : CurrentFractal.DefaultZoom;
+        HeightScale = float.IsFinite(bookmark.HeightScale)
+            ? Math.Clamp(bookmark.HeightScale, 0.05f, 3.0f)
+            : CurrentFractal.DefaultHeightScale;
+
+        AutoIterationsEnabled = bookmark.AutoIterationsEnabled;
+        MaxIterations = AutoIterationsEnabled
+            ? CalculateAutoIterations(Zoom, CurrentFractal.DefaultIterations)
+            : Math.Clamp(bookmark.MaxIterations, MinIterationLimit, MaxIterationLimit);
+
+        JuliaConstantX = double.IsFinite(bookmark.JuliaConstantX)
+            ? Math.Clamp(bookmark.JuliaConstantX, -2.0, 2.0)
+            : -0.8;
+        JuliaConstantY = double.IsFinite(bookmark.JuliaConstantY)
+            ? Math.Clamp(bookmark.JuliaConstantY, -2.0, 2.0)
+            : 0.156;
+
+        JuliaAnimationEnabled = false;
+        PresetIndex = null;
+    }
+
     public void CenterOn(double fractalX, double fractalY, double zoomFactor = 1.0)
     {
         if (!double.IsFinite(fractalX) || !double.IsFinite(fractalY))

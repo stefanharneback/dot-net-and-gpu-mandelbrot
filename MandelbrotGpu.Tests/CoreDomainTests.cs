@@ -1,4 +1,6 @@
+using System.IO;
 using System.Numerics;
+using System.Windows.Media.Imaging;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using SilkKey = Silk.NET.Input.Key;
 using WpfKey = System.Windows.Input.Key;
@@ -205,7 +207,143 @@ public sealed class CoreDomainTests
         Assert.IsTrue(HotkeyBindings.TryMapHudKey(WpfKey.Escape, out SilkKey escKey));
         Assert.AreEqual(SilkKey.Escape, escKey);
 
+        Assert.IsTrue(HotkeyBindings.TryMapHudKey(WpfKey.B, out SilkKey bKey));
+        Assert.AreEqual(SilkKey.B, bKey);
+
+        Assert.IsTrue(HotkeyBindings.TryMapHudKey(WpfKey.F9, out SilkKey f9Key));
+        Assert.AreEqual(SilkKey.F9, f9Key);
+
+        Assert.IsTrue(HotkeyBindings.TryMapHudKey(WpfKey.F12, out SilkKey f12Key));
+        Assert.AreEqual(SilkKey.F12, f12Key);
+
         Assert.IsFalse(HotkeyBindings.TryMapHudKey(WpfKey.F10, out _));
+    }
+
+    [TestMethod]
+    public void BookmarkStore_AndApplyBookmark_RoundTripAndHandleCorruptFiles()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"MandelbrotGpuTests-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            string bookmarkPath = Path.Combine(tempDir, "bookmarks.json");
+            CollectionAssert.AreEqual(Array.Empty<ViewBookmark>(), BookmarkStore.LoadAll(bookmarkPath));
+
+            var sample = new ViewBookmark(
+                Version: 1,
+                Name: "Spiral Test",
+                SavedUtc: DateTime.UtcNow,
+                FractalKind: FractalKind.Julia,
+                CenterX: -0.125,
+                CenterY: 0.45,
+                Zoom: 420.5,
+                MaxIterations: 1500,
+                AutoIterationsEnabled: true,
+                HeightScale: 1.25f,
+                JuliaConstantX: -0.7269,
+                JuliaConstantY: 0.1889,
+                PaletteIndex: 2,
+                PrecisionMode: PrecisionMode.ForceDF64,
+                CameraAzimuth: -45f,
+                CameraElevation: 35f,
+                CameraDistance: 4.2f,
+                CameraTargetX: 0.1f,
+                CameraTargetY: 0.2f,
+                CameraTargetZ: -0.1f,
+                IsTopDownMode: true);
+
+            int total = BookmarkStore.Save(bookmarkPath, sample);
+            Assert.AreEqual(1, total);
+
+            List<ViewBookmark> loaded = BookmarkStore.LoadAll(bookmarkPath);
+            Assert.AreEqual(1, loaded.Count);
+            Assert.AreEqual(sample.Name, loaded[0].Name);
+            Assert.AreEqual(FractalKind.Julia, loaded[0].FractalKind);
+            Assert.AreEqual(sample.JuliaConstantX, loaded[0].JuliaConstantX, 1e-12);
+            Assert.AreEqual(PrecisionMode.ForceDF64, loaded[0].PrecisionMode);
+            Assert.IsTrue(loaded[0].IsTopDownMode);
+
+            var controller = new IterationController(FractalCatalog.Definitions);
+            controller.ApplyBookmark(loaded[0]);
+            Assert.AreEqual(FractalKind.Julia, controller.CurrentFractal.Kind);
+            Assert.AreEqual(sample.CenterX, controller.CenterX, 1e-12);
+            Assert.AreEqual(sample.Zoom, controller.Zoom, 1e-9);
+            Assert.AreEqual(sample.HeightScale, controller.HeightScale, 1e-5f);
+            Assert.AreEqual(sample.JuliaConstantY, controller.JuliaConstantY, 1e-12);
+            Assert.IsNull(controller.PresetIndex);
+
+            // Corrupt JSON returns empty list safely
+            string badPath = Path.Combine(tempDir, "corrupt.json");
+            File.WriteAllText(badPath, "{ not valid json !!!");
+            Assert.AreEqual(0, BookmarkStore.LoadAll(badPath).Count);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public void ScreenshotExporter_SaveCaptureWithMetadata_FlipsVerticallyAndWritesValidPngAndJson()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"MandelbrotGpuShots-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            const int width = 2;
+            const int height = 2;
+            // OpenGL bottom-up rows: row 0 (bottom) = Blue; row 1 (top) = Red (BGRA bytes)
+            byte[] bottomUpBgra =
+            [
+                255, 0, 0, 255,   255, 0, 0, 255,   // bottom row: B=255, G=0, R=0
+                0, 0, 255, 255,   0, 0, 255, 255    // top row:    B=0,   G=0, R=255
+            ];
+
+            var metadata = new ViewBookmark(
+                1, "Shot", DateTime.UtcNow, FractalKind.Celtic,
+                -0.4, 0.0, 1.1, 320, false, 0.62f,
+                -0.8, 0.156, 0, PrecisionMode.Auto,
+                -90f, 45f, 3.5f, 0f, 0f, 0f, false);
+
+            (string pngPath, string jsonPath) = ScreenshotExporter.SaveCaptureWithMetadata(
+                bottomUpBgra, width, height, metadata, tempDir);
+
+            Assert.IsTrue(File.Exists(pngPath));
+            Assert.IsTrue(File.Exists(jsonPath));
+
+            byte[] pngBytes = File.ReadAllBytes(pngPath);
+            byte[] expectedMagic = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+            CollectionAssert.AreEqual(expectedMagic, pngBytes[..8]);
+
+            using (FileStream fs = File.OpenRead(pngPath))
+            {
+                var decoder = new PngBitmapDecoder(fs, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+                BitmapSource frame = decoder.Frames[0];
+                Assert.AreEqual(width, frame.PixelWidth);
+                Assert.AreEqual(height, frame.PixelHeight);
+
+                int bytesPerPixel = (frame.Format.BitsPerPixel + 7) / 8;
+                byte[] decoded = new byte[width * height * bytesPerPixel];
+                frame.CopyPixels(decoded, width * bytesPerPixel, 0);
+
+                // Row 0 of PNG (top) should be Red (R=255, B=0)
+                Assert.IsTrue(decoded[2] > 250 && decoded[0] < 5, "Top PNG row should be flipped to Red.");
+                // Row 1 of PNG (bottom) should be Blue (B=255, R=0)
+                int bottomOffset = width * bytesPerPixel;
+                Assert.IsTrue(decoded[bottomOffset] > 250 && decoded[bottomOffset + 2] < 5, "Bottom PNG row should be Blue.");
+            }
+
+            Assert.IsTrue(BookmarkStore.TryDeserialize(File.ReadAllText(jsonPath), out ViewBookmark? decodedMeta));
+            Assert.IsNotNull(decodedMeta);
+            Assert.AreEqual(FractalKind.Celtic, decodedMeta.FractalKind);
+            Assert.AreEqual("Shot", decodedMeta.Name);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
     }
 
     [TestMethod]

@@ -42,6 +42,7 @@ public sealed class StatusHUD : HudWindowBase
     private readonly TextBlock _firstFrameLatencyValue;
     private readonly TextBlock _completionLatencyValue;
     private readonly TextBlock _allocValue;
+    private readonly TextBlock _lastNotificationValue;
 
     public StatusHUD(MandelbrotApp app)
         : base(app, "Live Status HUD", 36, 36, 440, 760)
@@ -94,6 +95,7 @@ public sealed class StatusHUD : HudWindowBase
         _firstFrameLatencyValue = AddValueRow(performanceGrid, ref performanceRow, "First-frame latency", monospaceValue: true);
         _completionLatencyValue = AddValueRow(performanceGrid, ref performanceRow, "Completion latency", monospaceValue: true);
         _allocValue = AddValueRow(performanceGrid, ref performanceRow, "Managed alloc", monospaceValue: true);
+        _lastNotificationValue = AddValueRow(performanceGrid, ref performanceRow, "Last action");
         root.Children.Add(CreateCard("Performance", performanceGrid));
 
         Content = CreateScrollViewer(root);
@@ -160,5 +162,6 @@ public sealed class StatusHUD : HudWindowBase
         _firstFrameLatencyValue.Text = $"{metrics.FirstFrameLatencyMs:F2} ms";
         _completionLatencyValue.Text = $"{metrics.CompletionLatencyMs:F2} ms";
         _allocValue.Text = $"{metrics.ManagedAllocatedBytes / (1024d * 1024d):F2} MB";
+        _lastNotificationValue.Text = snapshot.LastNotification;
     }
 }
