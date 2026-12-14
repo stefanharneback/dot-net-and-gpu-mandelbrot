@@ -1,6 +1,34 @@
 # GPU fractal explorer — implementation handoff to Antigravity
 
-## Status and next action
+## Current status and next action
+
+Follow-up tasks **F1–F4** from Codex's review of `88240b3` (building on [`9e5f033`](https://github.com/stefanharneback/dot-net-and-gpu-mandelbrot/commit/9e5f033)) are implemented, verified, and committed through [revision `ac87a4e`](https://github.com/stefanharneback/dot-net-and-gpu-mandelbrot/commit/ac87a4e) (with documentation finalized in the follow-up docs commit).
+
+### Follow-up summary (F1–F4)
+
+- **F1 ([`a8cc7ad`](https://github.com/stefanharneback/dot-net-and-gpu-mandelbrot/commit/a8cc7ad)) — Active SSBO bindings on every compute path:** Extracted shared `BindComputeResources` across regular and `StepCoarsePreview` dispatches, pre-bound sized small fallback storage for `OrbitStateBuffer` (96 B) and zeroed `ActiveCountBuffer` (4 B) on single-pass/preview dispatches, and preserved full-sized orbit buffers for continuation passes. Verified by `F1_ActiveShaderStorageBlocks_BoundWithSufficientStorage_AcrossAllPrecisionsAndPaths` in [`GpuHardwareTests.cs`](../../MandelbrotGpu.Tests/GpuHardwareTests.cs).
+- **F2 ([`33146cc`](https://github.com/stefanharneback/dot-net-and-gpu-mandelbrot/commit/33146cc)) — Coalesced continuous navigation previews:** Separated hard invalidations (fractal/preset/resolution switches) from continuous navigation/Julia updates so in-flight coarse previews publish at cadence during held movement before refining the latest requested center/zoom cleanly on release. Verified by `F2_ContinuousNavigation_PublishesMultiplePreviewsAndHandlesZoomAndSwitches` in [`GpuHardwareTests.cs`](../../MandelbrotGpu.Tests/GpuHardwareTests.cs).
+- **F3 ([`3902a7b`](https://github.com/stefanharneback/dot-net-and-gpu-mandelbrot/commit/3902a7b)) — Single-dispatch fences & job-bound draw metrics:** Inserted non-blocking `SyncGpuCommandsComplete` completion fences for single-dispatch jobs as well as multi-pass jobs, tied `DrawGpuMs` updates to `_displayedJobId` (displaying `"Pending..."` via `DrawGpuMsPending` after view changes while preserving `FirstFrameLatencyMs` across preview refinement), and logged resolved compute precision in benchmark output. Verified by `F3_SingleDispatchJob_CompletesOnlyAfterFenceSignals` in [`GpuHardwareTests.cs`](../../MandelbrotGpu.Tests/GpuHardwareTests.cs) and `F3_AsyncMetricsTracker_AssociatesDrawTimeWithDisplayedJobAndMarksPendingOnViewChange` in [`ComputeAndIterationTests.cs`](../../MandelbrotGpu.Tests/ComputeAndIterationTests.cs).
+- **F4 ([`ac87a4e`](https://github.com/stefanharneback/dot-net-and-gpu-mandelbrot/commit/ac87a4e)) — Independent 2D pan & 3D orbit targets in bookmarks:** Separated `_topDownTarget` and `_orbitTarget` in `Camera` and added optional trailing `OrbitTargetX`/`Y`/`Z` fields to `ViewBookmark` (`BookmarkStore`) with clean `Vector3.Zero` fallback for legacy v1 top-down bookmarks. Verified by `Camera_AndBookmarkStore_PreserveIndependent2DAnd3DTargetsAndVersion1Fallback` in [`CoreDomainTests.cs`](../../MandelbrotGpu.Tests/CoreDomainTests.cs) and `F4_ApplicationBookmarkSaveAndLoad_Preserves2DPanAndIndependent3DOrbitState` in [`GpuHardwareTests.cs`](../../MandelbrotGpu.Tests/GpuHardwareTests.cs).
+
+### Follow-up verification on `ac87a4e`
+
+- **Environment:** NVIDIA GeForce RTX 4060/PCIe/SSE2, OpenGL `4.3.0 NVIDIA 621.47` (Windows, .NET 10).
+- **Release build (`dotnet build MandelbrotGpu.slnx -c Release --no-restore -m:1`):** `0` warnings, `0` errors.
+- **Full suite (`dotnet test MandelbrotGpu.slnx -c Release --no-build --verbosity normal -m:1`):** **48/48 passed** (`0` failed, `0` skipped, `11.16 s`), covering 31 core unit tests and 17 OpenGL hardware tests (including `MsaaDefaultFramebuffer_DepthPickingAndBgraScreenshot_SucceedWithoutGlError` from `9e5f033` and F1–F4 hardware regressions).
+- **Headless CI check (`MANDELBROTGPU_SKIP_GPU_TESTS=1`):** **31 passed, 17 skipped, 0 failed** (`1.11 s`).
+- **Framework-dependent publish (`dotnet publish MandelbrotGpu/MandelbrotGpu.csproj -c Release -o bin --self-contained false --no-restore`):** succeeded (`MandelbrotGpu -> bin/`).
+- **Measured Quality Preset 6 (`2048 × 2048`, adaptive resolution enabled, headless `MandelbrotApp`):**
+  - `Auto` (resolved `DF64`): **Preview = `132.6 ms`** | **Complete = `371.9 ms`** (vs. `~135 ms` / `0.83 s` baseline on `88240b3`).
+  - Forced `FP64`: **Preview = `14.4 ms`** | **Complete = `1900.6 ms`** (vs. `~343 ms` / `5.94 s` baseline on `88240b3`).
+- **Measured Compute & Timer suite:**
+  - Overview `768 × 768` Auto (`FP32`): Cold `FirstFrame = 45.81 ms`, `Completion = 39.39 ms`, `ComputeGPU = 1.93 ms`, `DrawGPU = 1.50 ms`; Warm `FirstFrame = 4.49 ms`, `Completion = 4.39 ms`, `ComputeGPU = 0.03 ms`, `DrawGPU = 0.15 ms`.
+  - Preset 6 `1024 × 1024` Auto (`DF64`): Cold `FirstFrame = 185.62 ms`, `Completion = 185.56 ms`, `ComputeGPU = 31.00 ms`, `DrawGPU = 0.31 ms`; Warm `FirstFrame = 41.35 ms`, `Completion = 41.27 ms`, `ComputeGPU = 30.02 ms`, `DrawGPU = 0.32 ms`.
+  - Preset 6 `1024 × 1024` Warm Precision Comparison: `FP64 = 178.78 ms` vs. `DF64 = 25.02 ms` (**`7.14×` speedup**).
+  - `4096 × 4096 @ 50M` `FP64` Probe: `TileSize = 32`, `ItersPerPass = 22888`, `PassesPerTile = 2185`, `Sample3StepsMax = 1.86 ms`.
+- **Remaining verification gaps & next action:** Interactive visual check of live WPF `StatusHUD` / `SettingsHUD` windows during continuous navigation and `"Pending..."` -> `DrawGpuMs` transitions after F1–F4, testing on non-NVIDIA OpenGL 4.3+ drivers (AMD/Intel), and executing a live `v*` GitHub Actions release tag build remain open for human/multi-GPU verification.
+
+## Original handoff status
 
 All eight tasks (Tasks 1–8) from this handoff are implemented, verified and committed through [revision `66f385c`](https://github.com/stefanharneback/dot-net-and-gpu-mandelbrot/commit/66f385c) (plus documentation updates in the follow-up docs commit).
 
@@ -109,3 +137,45 @@ dotnet run --project MandelbrotGpu -c Release
 Exercise the default Latency view, preset 6 in FP64, Auto-Iterations, Quality and Screenshot profiles, rapid cancellation, resolution changes, both HUD windows and clean exit with `Esc`. Check diagnostics for errors and stale in-progress jobs.
 
 Update the status at the top with completed task numbers, tested revision, GPU and driver, test counts, measured results, remaining gaps and the next action. Link the regression tests and any retained evidence. Keep generated binaries and logs out of Git.
+
+## Follow-up implementation plan
+
+On `88240b3`, all 41 tests passed, including 12 hardware tests on an RTX 4060 with NVIDIA driver 621.47. The local self-contained Windows ZIP contained the application, runtime and distribution docs. F12 saved a PNG and JSON in a hidden application window. Interactive WPF and other GPU vendors remain to be checked.
+
+In the hidden application at a simulated 60 updates per second, Quality preset 6 at 2048 × 2048 published a preview after about 135 ms and completed after 0.83 s with Auto selecting DF64. Forced FP64 previewed after about 343 ms and completed after 5.94 s. Use these as reference observations when retesting the same scenario. Record the preview time and full-resolution time separately.
+
+### F1. Bind every active shader storage block on each dispatch path
+
+At startup the FP32 program reports active `OrbitStateBuffer` and `ActiveCountBuffer` blocks, while indexed bindings 2 and 3 both report 0. The regular dispatch path binds them only when a tile needs continuation passes. `StepCoarsePreview` also uses the compute programs with active storage blocks. OpenGL requires a sufficiently large buffer for every active block. [Compute dispatch](../../MandelbrotGpu/MandelbrotCompute.cs) · [OpenGL 4.3 specification, §7.8](https://registry.khronos.org/OpenGL/specs/gl/glspec43.core.pdf#page=151)
+
+Share binding setup between regular dispatch and preview. Allocate enough storage for each active block in every precision. Reuse valid small buffers for dispatches that skip orbit persistence and preserve full-sized orbit storage for continuation passes.
+
+**Acceptance.** In a fresh OpenGL context, check that the active blocks have nonzero bindings backed by sufficient storage on the first overview dispatch and on the first preview dispatch. Cover FP32, DF64 and FP64, switch between dispatch paths, and compare output with the existing reference checks.
+
+### F2. Let previews finish during continuous navigation
+
+Select Quality, make sure adaptive resolution is enabled, and press `6`. Once the full view is ready, hold `D`. In 30 simulated updates the requested center moved and the displayed job ID stayed fixed. The next update after release published a preview. Each navigation update sets `_needsRecompute`. `OnUpdate` restarts the job before the earlier preview fence can be polled. [Application update loop](../../MandelbrotGpu/MandelbrotApp.cs)
+
+Keep bounded work in flight and coalesce the latest navigation input. Let an in-flight preview publish at a useful cadence while the user moves. Once movement stops, refine the latest requested view. Invalidate outdated work when switching fractals or changing resolution. Publish each texture and its own normalization bounds together.
+
+**Acceptance.** Drive Quality preset 6 through the application update path. While holding `D` for several seconds, observe multiple published previews with changing centers. After release, require a completed frame matching the latest requested center and zoom. Repeat with continuous zoom and a fractal or resolution switch during movement. Confirm that superseded work never replaces the new view and that outstanding work stays bounded.
+
+### F3. Report completion and draw time for the correct job
+
+Jobs with one dispatch bypass the fence and record completion when the CPU has queued the work. The draw branch in `ApplyGpuTiming` accepts a result from any job. [Dispatch completion](../../MandelbrotGpu/MandelbrotCompute.cs) · [Metrics tracker](../../MandelbrotGpu/PerformanceMetrics.cs)
+
+Track single-dispatch GPU completion with a fence and poll it without blocking. Associate draw results with the displayed frame so a late query from a replaced job cannot update its successor's metrics. Mark draw time pending until the first matching result arrives after a view change. Preserve the first-frame timestamp when a preview is replaced by the completed frame for the same job. Define first-frame latency through draw submission and completion latency through confirmed GPU completion.
+
+**Acceptance.** Test that a single-dispatch job records completion only after a fence signals. Deliver a delayed draw result for job A after job B becomes visible, then verify that only B's matching draw result updates its metric. Cover a B preview followed by a B full frame. In the performance test log, label the resolved precision so an Auto run reports DF64 when selected.
+
+### F4. Restore the saved camera target in 2D bookmarks
+
+Press Space for top-down mode, pan with the middle mouse button, save with `B`, then load with `F9`. The test saved a target near `(0.875, 0, -0.7)` and reloaded `(0, 0, 0)`. The bookmark stores the panned target and `Camera.RestoreState` resets it on restore in top-down mode. [Bookmark capture and load](../../MandelbrotGpu/MandelbrotApp.cs) · [Camera restore](../../MandelbrotGpu/Camera.cs)
+
+Restore the stored target for the active view. Keep the 2D pan and the saved 3D orbit target independent when toggling modes. Preserve support for existing version-1 bookmark JSON and define a fallback for the separate 3D target when loading a version-1 top-down bookmark.
+
+**Acceptance.** Use the application save and load path to round-trip a nonzero 2D pan and a 3D orbit bookmark. Verify the camera target, view mode and view matrix after load. Check that switching out of top-down mode restores the saved 3D orbit state.
+
+### Verification for the follow-up
+
+Run the [repository verification commands](#verification-and-return-handoff), including the hardware suite and the 4× MSAA depth-picking and PNG test from `9e5f033`. Exercise continuous input, preview replacement and both HUD windows in the interactive app if available. Record the tested commit, test counts, GPU and driver, Quality timings with Auto and forced FP64, and any remaining gaps. Update the current status at the top of this file with the outcome for F1–F4.
