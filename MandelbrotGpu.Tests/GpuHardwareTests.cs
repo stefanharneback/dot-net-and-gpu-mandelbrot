@@ -652,6 +652,175 @@ public sealed class GpuHardwareTests
         });
     }
 
+    [TestMethod]
+    public void AllFiveFamilies_DF64_MatchCpuFp64Reference()
+    {
+        const int width = 32;
+        const int height = 32;
+        const int iterations = 48;
+
+        GpuTestRunner.Run((gl, _, _) =>
+        {
+            using var compute = new MandelbrotCompute(gl, width, height);
+
+            foreach (FractalDefinition def in FractalCatalog.Definitions)
+            {
+                FractalPreset preset = def.DefaultPreset;
+                CpuFractalResult cpu = CpuFractalReference.Compute(
+                    def.Kind,
+                    width,
+                    height,
+                    preset.CenterX,
+                    preset.CenterY,
+                    preset.Zoom,
+                    iterations,
+                    useF64: true,
+                    def.JuliaConstantX,
+                    def.JuliaConstantY);
+
+                compute.FractalType = def.Kind;
+                compute.JuliaConstantX = def.JuliaConstantX;
+                compute.JuliaConstantY = def.JuliaConstantY;
+                compute.CenterX = preset.CenterX;
+                compute.CenterY = preset.CenterY;
+                compute.Zoom = preset.Zoom;
+                compute.MaxIterations = iterations;
+                compute.CurrentPrecisionMode = PrecisionMode.ForceDF64;
+
+                HeightFieldFrame frame = compute.Compute();
+                gl.Finish();
+
+                float[] gpuHeights = GpuTestRunner.ReadHeightTexture(gl, frame.TextureHandle, width, height);
+                (uint gpuMinBits, uint gpuMaxBits) = GpuTestRunner.ReadMinMax(gl, frame.BoundsBufferHandle);
+
+                AssertMatchesCpuReference(
+                    $"{def.DisplayName} (DF64)",
+                    cpu,
+                    gpuHeights,
+                    gpuMinBits,
+                    gpuMaxBits,
+                    heightTolerance: 5e-3f,
+                    maxBoundaryDivergenceCount: 2,
+                    fmaBoundaryTolerance: 0.1f);
+            }
+
+            Assert.AreEqual(GLEnum.NoError, gl.GetError());
+        });
+    }
+
+    [TestMethod]
+    public void Preset6_DF64_MatchesFp64AndSplitMultiPass_AndLogsSpeedup()
+    {
+        GpuTestRunner.Run((gl, _, _) =>
+        {
+            FractalPreset preset6 = FractalCatalog.Definitions[0].Presets[5];
+
+            // 1. Verify DF64 agrees closely with FP64 at deep Preset 6 coordinates (zoom = 2,500,000)
+            const int cmpWidth = 64;
+            const int cmpHeight = 64;
+            using var cmpCompute = new MandelbrotCompute(gl, cmpWidth, cmpHeight);
+            cmpCompute.FractalType = FractalKind.Mandelbrot;
+            cmpCompute.CenterX = preset6.CenterX;
+            cmpCompute.CenterY = preset6.CenterY;
+            cmpCompute.Zoom = preset6.Zoom;
+            cmpCompute.MaxIterations = 512;
+
+            cmpCompute.CurrentPrecisionMode = PrecisionMode.ForceFP64;
+            HeightFieldFrame fp64Frame = cmpCompute.Compute();
+            gl.Finish();
+            float[] fp64Pixels = GpuTestRunner.ReadHeightTexture(gl, fp64Frame.TextureHandle, cmpWidth, cmpHeight);
+
+            cmpCompute.CurrentPrecisionMode = PrecisionMode.ForceDF64;
+            HeightFieldFrame df64Frame = cmpCompute.Compute();
+            gl.Finish();
+            float[] df64Pixels = GpuTestRunner.ReadHeightTexture(gl, df64Frame.TextureHandle, cmpWidth, cmpHeight);
+
+            int mismatches = 0;
+            for (int i = 0; i < fp64Pixels.Length; i++)
+            {
+                if (MathF.Abs(fp64Pixels[i] - df64Pixels[i]) > 0.05f)
+                    mismatches++;
+            }
+            Assert.IsTrue(mismatches <= 32, $"Too many DF64 vs FP64 mismatches on deep Preset 6 ({mismatches} of {fp64Pixels.Length}).");
+
+            // 2. Verify DF64 multi-pass + partial tile split matches single-pass DF64
+            using var splitCompute = new MandelbrotCompute(gl, 37, 19);
+            splitCompute.FractalType = FractalKind.Mandelbrot;
+            splitCompute.CenterX = preset6.CenterX;
+            splitCompute.CenterY = preset6.CenterY;
+            splitCompute.Zoom = preset6.Zoom;
+            splitCompute.MaxIterations = 64;
+            splitCompute.CurrentPrecisionMode = PrecisionMode.ForceDF64;
+
+            HeightFieldFrame df64Unsplit = splitCompute.Compute();
+            gl.Finish();
+            float[] unsplitPixels = GpuTestRunner.ReadHeightTexture(gl, df64Unsplit.TextureHandle, 37, 19);
+
+            splitCompute.MaxPassWorkUnits = 32L * 19L * 16L * 8L;
+            DispatchPlan splitPlan = splitCompute.PlanDispatch();
+            Assert.IsTrue(splitPlan.TileCount > 1 && splitPlan.PassesPerTile > 1);
+            HeightFieldFrame df64Split = splitCompute.Compute();
+            gl.Finish();
+            float[] splitPixels = GpuTestRunner.ReadHeightTexture(gl, df64Split.TextureHandle, 37, 19);
+            for (int i = 0; i < unsplitPixels.Length; i++)
+                Assert.AreEqual(unsplitPixels[i], splitPixels[i], 1e-6f, $"DF64 split mismatch at pixel {i}.");
+
+            // 3. Warm GPU benchmark comparing 1024x1024 Preset 6: ForceDF64 vs ForceFP64
+            using var timerQueries = new GpuTimerQueryPool(gl);
+            using var benchCompute = new MandelbrotCompute(gl, 1024, 1024, timerQueries);
+            var timings = new List<CompletedGpuTiming>();
+
+            double MeasureWarmGpuMs(PrecisionMode mode)
+            {
+                benchCompute.FractalType = FractalKind.Mandelbrot;
+                benchCompute.CenterX = preset6.CenterX;
+                benchCompute.CenterY = preset6.CenterY;
+                benchCompute.Zoom = preset6.Zoom;
+                benchCompute.MaxIterations = preset6.Iterations;
+                benchCompute.CurrentPrecisionMode = mode;
+                benchCompute.Compute(); // warm compile
+                gl.Finish();
+                timerQueries.PollCompleted(timings);
+
+                benchCompute.CenterX = preset6.CenterX + 1e-11;
+                ulong jobId = benchCompute.BeginCompute();
+                double totalGpuMs = 0.0;
+                while (benchCompute.HasPendingCompute)
+                {
+                    benchCompute.StepCompute(12.0);
+                    timerQueries.PollCompleted(timings);
+                    foreach (CompletedGpuTiming t in timings)
+                    {
+                        if (t.JobId == jobId && t.Category == GpuTimingCategory.Compute)
+                            totalGpuMs += t.ElapsedMs;
+                    }
+                    Thread.Sleep(0);
+                }
+
+                long deadline = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 5;
+                while (Stopwatch.GetTimestamp() < deadline && totalGpuMs <= 0.0)
+                {
+                    gl.Flush();
+                    timerQueries.PollCompleted(timings);
+                    foreach (CompletedGpuTiming t in timings)
+                    {
+                        if (t.JobId == jobId && t.Category == GpuTimingCategory.Compute)
+                            totalGpuMs += t.ElapsedMs;
+                    }
+                    Thread.Sleep(1);
+                }
+
+                return totalGpuMs;
+            }
+
+            double fp64Ms = MeasureWarmGpuMs(PrecisionMode.ForceFP64);
+            double df64Ms = MeasureWarmGpuMs(PrecisionMode.ForceDF64);
+            Console.WriteLine($"[GPU Benchmark] Preset6 1024x1024 Warm | FP64={fp64Ms:F2} ms | DF64={df64Ms:F2} ms | Speedup={fp64Ms / Math.Max(df64Ms, 0.001):F2}x");
+            Assert.IsTrue(fp64Ms > 0.0 && df64Ms > 0.0);
+            Assert.AreEqual(GLEnum.NoError, gl.GetError());
+        });
+    }
+
     private static void AssertMatchesCpuReference(
         string label,
         CpuFractalResult cpu,

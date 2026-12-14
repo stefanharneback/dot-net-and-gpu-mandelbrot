@@ -11,25 +11,25 @@ public sealed class ShaderInvariantTests
     {
         foreach (FractalKind kind in Enum.GetValues<FractalKind>())
         {
-            foreach (bool useF64 in new[] { false, true })
+            foreach (ComputePrecision precision in Enum.GetValues<ComputePrecision>())
             {
-                string source = Shaders.BuildComputeShaderSource(kind, useF64);
+                string source = Shaders.BuildComputeShaderSource(kind, precision);
 
                 Assert.IsTrue(
                     source.StartsWith("#version 430 core", StringComparison.Ordinal),
-                    $"Shader for {kind} (useF64={useF64}) must start with #version 430 core.");
+                    $"Shader for {kind} ({precision}) must start with #version 430 core.");
 
                 Assert.IsTrue(
                     source.Contains($"#define ACTIVE_FRACTAL {(int)kind}", StringComparison.Ordinal),
-                    $"Shader for {kind} (useF64={useF64}) must define ACTIVE_FRACTAL.");
+                    $"Shader for {kind} ({precision}) must define ACTIVE_FRACTAL.");
 
                 int mainIndex = source.IndexOf("void main()", StringComparison.Ordinal);
-                Assert.IsTrue(mainIndex >= 0, $"Shader for {kind} (useF64={useF64}) must contain void main().");
+                Assert.IsTrue(mainIndex >= 0, $"Shader for {kind} ({precision}) must contain void main().");
                 string mainBody = source[mainIndex..];
 
                 Assert.IsFalse(
                     Regex.IsMatch(mainBody, @"\breturn\b"),
-                    $"Compute shader main() for {kind} (useF64={useF64}) must not contain early return statements before barrier().");
+                    $"Compute shader main() for {kind} ({precision}) must not contain early return statements before barrier().");
 
                 Assert.IsTrue(source.Contains("memoryBarrierShared()", StringComparison.Ordinal));
                 Assert.IsTrue(source.Contains("barrier()", StringComparison.Ordinal));
@@ -44,7 +44,17 @@ public sealed class ShaderInvariantTests
                 Assert.IsTrue(source.Contains("OrbitStateBuffer", StringComparison.Ordinal));
                 Assert.IsTrue(source.Contains("ActiveCountBuffer", StringComparison.Ordinal));
                 Assert.IsTrue(source.Contains("log2(1.0 + smoothIter)", StringComparison.Ordinal));
-                Assert.IsTrue(source.Contains("zx == oldX && zy == oldY", StringComparison.Ordinal));
+
+                if (precision == ComputePrecision.DF64)
+                {
+                    Assert.IsTrue(source.Contains("precise", StringComparison.Ordinal));
+                    Assert.IsTrue(source.Contains("fma(", StringComparison.Ordinal));
+                    Assert.IsTrue(source.Contains("zx.x == oldX.x && zx.y == oldX.y && zy.x == oldY.x && zy.y == oldY.y", StringComparison.Ordinal));
+                }
+                else
+                {
+                    Assert.IsTrue(source.Contains("zx == oldX && zy == oldY", StringComparison.Ordinal));
+                }
             }
         }
     }

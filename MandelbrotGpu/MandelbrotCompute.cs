@@ -7,17 +7,40 @@ public enum PrecisionMode
 {
     Auto,
     ForceFP32,
+    ForceDF64,
     ForceFP64
 }
 
+public enum ComputePrecision
+{
+    FP32,
+    DF64,
+    FP64
+}
+
+public enum PrecisionWarningLevel
+{
+    None,
+    Approaching,
+    Reached
+}
+
+public readonly record struct PrecisionLimitStatus(
+    PrecisionWarningLevel Level,
+    string Message,
+    double MarginRatio);
+
 public readonly record struct DispatchPlan(
-    bool UseF32,
+    ComputePrecision Precision,
     int TileSize,
     int TileCount,
     int IterationsPerPass,
     int PassesPerTile,
     int TotalPasses,
-    long MaxWorkUnitsPerPass);
+    long MaxWorkUnitsPerPass)
+{
+    public bool UseF32 => Precision == ComputePrecision.FP32;
+}
 
 /// <summary>
 /// GPU-accelerated fractal set computation using specialized OpenGL Compute Shaders.
@@ -46,8 +69,12 @@ public sealed class MandelbrotCompute : IDisposable
         int UYMin,
         int UXMax,
         int UYMax,
+        int UStepX,
+        int UStepY,
         int UMaxIterations,
-        int UJuliaC);
+        int UJuliaC,
+        int UJuliaCX,
+        int UJuliaCY);
 
     private readonly record struct InFlightPass(
         nint Fence,
@@ -157,7 +184,10 @@ public sealed class MandelbrotCompute : IDisposable
     public int LastTileSize { get; private set; }
     public int LastTileCount { get; private set; }
     public int LastPassesPerTile { get; private set; }
-    public bool LastDispatchUsedF64 { get; private set; }
+    public ComputePrecision LastDispatchPrecision { get; private set; }
+    public bool LastDispatchUsedF64 => LastDispatchPrecision == ComputePrecision.FP64;
+    public ComputePrecision ActivePrecision => ResolvePrecision(Width, Height, CenterX, CenterY, Zoom, CurrentPrecisionMode);
+    public PrecisionLimitStatus CurrentPrecisionLimit => EvaluatePrecisionLimit(Width, Height, CenterX, CenterY, Zoom, ActivePrecision);
     public HeightFieldFrame? PublishedFrame { get; private set; }
 
     public FractalKind FractalType { get; set; } = FractalKind.Mandelbrot;
@@ -174,13 +204,24 @@ public sealed class MandelbrotCompute : IDisposable
     public string PrecisionStatus => CurrentPrecisionMode switch
     {
         PrecisionMode.ForceFP32 => "FORCED FP32 (Fast)",
+        PrecisionMode.ForceDF64 => "FORCED DF64 (Fast Deep)",
         PrecisionMode.ForceFP64 => "FORCED FP64 (Precise)",
-        _ => ShouldUseF32(Width, Height, CenterX, CenterY, Zoom, CurrentPrecisionMode)
-            ? "AUTO: FP32 (Fast)"
-            : "AUTO: FP64 (Precise)"
+        _ => ActivePrecision switch
+        {
+            ComputePrecision.FP32 => "AUTO: FP32 (Fast)",
+            ComputePrecision.DF64 => "AUTO: DF64 (Fast Deep)",
+            _ => "AUTO: FP64 (Precise)"
+        }
     };
 
-    internal static bool ShouldUseF32(
+    internal static (float Hi, float Lo) SplitDouble(double value)
+    {
+        float hi = (float)value;
+        float lo = (float)(value - hi);
+        return (hi, lo);
+    }
+
+    internal static ComputePrecision ResolvePrecision(
         int width,
         int height,
         double centerX,
@@ -188,43 +229,158 @@ public sealed class MandelbrotCompute : IDisposable
         double zoom,
         PrecisionMode precisionMode)
     {
-        if (precisionMode == PrecisionMode.ForceFP32)
-            return true;
-        if (precisionMode == PrecisionMode.ForceFP64)
-            return false;
+        switch (precisionMode)
+        {
+            case PrecisionMode.ForceFP32:
+                return ComputePrecision.FP32;
+            case PrecisionMode.ForceDF64:
+                return ComputePrecision.DF64;
+            case PrecisionMode.ForceFP64:
+                return ComputePrecision.FP64;
+        }
 
         if (!double.IsFinite(zoom) || zoom <= 0.0 || !double.IsFinite(centerX) || !double.IsFinite(centerY))
-            return false;
+            return ComputePrecision.FP64;
 
+        ComputeAxisBounds(width, height, centerX, centerY, zoom, out double xMin, out double xMax, out double yMin, out double yMax, out double stepX, out double stepY);
+
+        if (CanAxisStepUseF32(xMin, xMax, stepX) && CanAxisStepUseF32(yMin, yMax, stepY))
+            return ComputePrecision.FP32;
+
+        if (CanAxisStepUseDF64(xMin, xMax, stepX) && CanAxisStepUseDF64(yMin, yMax, stepY))
+            return ComputePrecision.DF64;
+
+        return ComputePrecision.FP64;
+    }
+
+    internal static bool ShouldUseF32(
+        int width,
+        int height,
+        double centerX,
+        double centerY,
+        double zoom,
+        PrecisionMode precisionMode) =>
+        ResolvePrecision(width, height, centerX, centerY, zoom, precisionMode) == ComputePrecision.FP32;
+
+    internal static PrecisionLimitStatus EvaluatePrecisionLimit(
+        int width,
+        int height,
+        double centerX,
+        double centerY,
+        double zoom,
+        ComputePrecision activePrecision)
+    {
+        if (!double.IsFinite(zoom) || zoom <= 0.0 || !double.IsFinite(centerX) || !double.IsFinite(centerY))
+            return new PrecisionLimitStatus(PrecisionWarningLevel.Reached, "FP64 limit reached — pixel stepping expected", 0.0);
+
+        ComputeAxisBounds(width, height, centerX, centerY, zoom, out double xMin, out double xMax, out double yMin, out double yMax, out double stepX, out double stepY);
+
+        double ratio64X = GetAxisRatioF64(xMin, xMax, stepX);
+        double ratio64Y = GetAxisRatioF64(yMin, yMax, stepY);
+        double ratio64 = Math.Min(ratio64X, ratio64Y);
+
+        if (ratio64 <= 4.0)
+            return new PrecisionLimitStatus(PrecisionWarningLevel.Reached, "FP64 limit reached — pixel stepping expected", ratio64);
+
+        if (ratio64 <= 64.0)
+            return new PrecisionLimitStatus(PrecisionWarningLevel.Approaching, "Approaching FP64 precision limit (~10^13x)", ratio64);
+
+        if (activePrecision == ComputePrecision.FP32 && !(CanAxisStepUseF32(xMin, xMax, stepX) && CanAxisStepUseF32(yMin, yMax, stepY)))
+        {
+            double ratio32 = Math.Min(GetAxisRatioF32(xMin, xMax, stepX), GetAxisRatioF32(yMin, yMax, stepY));
+            return new PrecisionLimitStatus(PrecisionWarningLevel.Approaching, "Forced FP32 past pixel precision", ratio32);
+        }
+
+        if (activePrecision == ComputePrecision.DF64 && !(CanAxisStepUseDF64(xMin, xMax, stepX) && CanAxisStepUseDF64(yMin, yMax, stepY)))
+        {
+            double ratioDf64 = Math.Min(GetAxisRatioDF64(xMin, xMax, stepX), GetAxisRatioDF64(yMin, yMax, stepY));
+            return new PrecisionLimitStatus(PrecisionWarningLevel.Approaching, "Forced DF64 past pixel precision", ratioDf64);
+        }
+
+        return new PrecisionLimitStatus(PrecisionWarningLevel.None, "Nominal", ratio64);
+    }
+
+    private static void ComputeAxisBounds(
+        int width,
+        int height,
+        double centerX,
+        double centerY,
+        double zoom,
+        out double xMin,
+        out double xMax,
+        out double yMin,
+        out double yMax,
+        out double stepX,
+        out double stepY)
+    {
         int safeWidth = Math.Max(width, 1);
         int safeHeight = Math.Max(height, 1);
         double aspectRatio = (double)safeWidth / safeHeight;
         double rangeY = 2.0 / zoom;
         double rangeX = rangeY * aspectRatio;
 
-        double xMin = centerX - rangeX;
-        double xMax = centerX + rangeX;
-        double yMin = centerY - rangeY;
-        double yMax = centerY + rangeY;
+        xMin = centerX - rangeX;
+        xMax = centerX + rangeX;
+        yMin = centerY - rangeY;
+        yMax = centerY + rangeY;
 
-        double stepX = safeWidth > 1 ? (xMax - xMin) / (safeWidth - 1) : (xMax - xMin);
-        double stepY = safeHeight > 1 ? (yMax - yMin) / (safeHeight - 1) : (yMax - yMin);
-
-        return CanAxisStepUseF32(xMin, xMax, stepX) && CanAxisStepUseF32(yMin, yMax, stepY);
+        stepX = safeWidth > 1 ? (xMax - xMin) / (safeWidth - 1) : (xMax - xMin);
+        stepY = safeHeight > 1 ? (yMax - yMin) / (safeHeight - 1) : (yMax - yMin);
     }
 
     private static bool CanAxisStepUseF32(double min, double max, double step)
     {
+        double ratio = GetAxisRatioF32(min, max, step);
+        return double.IsFinite(ratio) && ratio > 4.0;
+    }
+
+    private static bool CanAxisStepUseDF64(double min, double max, double step)
+    {
+        double maxAbs = Math.Max(Math.Abs(min), Math.Abs(max));
+        if (!double.IsFinite(maxAbs) || maxAbs > 1e15 || !double.IsFinite(step) || step <= 0.0)
+            return false;
+
+        double ratio = GetAxisRatioDF64(min, max, step);
+        return double.IsFinite(ratio) && ratio > 8.0;
+    }
+
+    private static double GetAxisRatioF32(double min, double max, double step)
+    {
         double maxAbs = Math.Max(Math.Abs(min), Math.Abs(max));
         if (!double.IsFinite(maxAbs) || maxAbs > 1e30 || !double.IsFinite(step) || step <= 0.0)
-            return false;
+            return 0.0;
 
         float fMax = (float)maxAbs;
         if (!float.IsFinite(fMax))
-            return false;
+            return 0.0;
 
         double ulp = Math.Max(MathF.BitIncrement(fMax) - (double)fMax, float.Epsilon);
-        return step > ulp * 4.0;
+        return step / ulp;
+    }
+
+    private static double GetAxisRatioDF64(double min, double max, double step)
+    {
+        double maxAbs = Math.Max(Math.Abs(min), Math.Abs(max));
+        if (!double.IsFinite(maxAbs) || maxAbs > 1e15 || !double.IsFinite(step) || step <= 0.0)
+            return 0.0;
+
+        float fMax = (float)maxAbs;
+        if (!float.IsFinite(fMax))
+            return 0.0;
+
+        double ulp32 = Math.Max(MathF.BitIncrement(fMax) - (double)fMax, float.Epsilon);
+        double ulpDF64 = Math.Max(ulp32 / (double)(1 << 23), 1e-30);
+        return step / ulpDF64;
+    }
+
+    private static double GetAxisRatioF64(double min, double max, double step)
+    {
+        double maxAbs = Math.Max(Math.Abs(min), Math.Abs(max));
+        if (!double.IsFinite(maxAbs) || !double.IsFinite(step) || step <= 0.0)
+            return 0.0;
+
+        double ulp64 = Math.Max(Math.BitIncrement(maxAbs) - maxAbs, double.Epsilon);
+        return step / ulp64;
     }
 
     internal int LiveSurfaceCount =>
@@ -235,7 +391,7 @@ public sealed class MandelbrotCompute : IDisposable
 
     private readonly GL _gl;
     private readonly GpuTimerQueryPool? _timerQueries;
-    private readonly Dictionary<(FractalKind Kind, bool UseF32), ComputeProgramBinding> _programs = new();
+    private readonly Dictionary<(FractalKind Kind, ComputePrecision Precision), ComputeProgramBinding> _programs = new();
     private readonly List<RetiredSurface> _retiredSurfaces = new();
     private readonly Stack<HeightFieldSurface> _freeSurfaces = new();
     private readonly uint _ssboOrbitState;
@@ -260,7 +416,7 @@ public sealed class MandelbrotCompute : IDisposable
         Height = height;
 
         // Pre-warm default Mandelbrot FP32 shader at startup to validate compute shader support early.
-        GetOrCreateProgram(FractalKind.Mandelbrot, useF32: true);
+        GetOrCreateProgram(FractalKind.Mandelbrot, ComputePrecision.FP32);
 
         _ssboOrbitState = _gl.GenBuffer();
         _ssboActiveCount = _gl.GenBuffer();
@@ -274,13 +430,13 @@ public sealed class MandelbrotCompute : IDisposable
         Console.WriteLine("Fractal compute initialized with OpenGL Compute Shaders.");
     }
 
-    private ComputeProgramBinding GetOrCreateProgram(FractalKind kind, bool useF32)
+    private ComputeProgramBinding GetOrCreateProgram(FractalKind kind, ComputePrecision precision)
     {
-        var key = (kind, useF32);
+        var key = (kind, precision);
         if (_programs.TryGetValue(key, out ComputeProgramBinding existing))
             return existing;
 
-        string source = Shaders.BuildComputeShaderSource(kind, useF64: !useF32);
+        string source = Shaders.BuildComputeShaderSource(kind, precision);
         uint handle = CreateComputeProgram(source);
         var binding = new ComputeProgramBinding(
             handle,
@@ -296,8 +452,12 @@ public sealed class MandelbrotCompute : IDisposable
             _gl.GetUniformLocation(handle, "uYMin"),
             _gl.GetUniformLocation(handle, "uXMax"),
             _gl.GetUniformLocation(handle, "uYMax"),
+            _gl.GetUniformLocation(handle, "uStepX"),
+            _gl.GetUniformLocation(handle, "uStepY"),
             _gl.GetUniformLocation(handle, "uMaxIterations"),
-            _gl.GetUniformLocation(handle, "uJuliaC"));
+            _gl.GetUniformLocation(handle, "uJuliaC"),
+            _gl.GetUniformLocation(handle, "uJuliaCX"),
+            _gl.GetUniformLocation(handle, "uJuliaCY"));
 
         _programs[key] = binding;
         return binding;
@@ -356,9 +516,14 @@ public sealed class MandelbrotCompute : IDisposable
         PrecisionMode precisionMode,
         long maxPassWorkUnits = DefaultMaxPassWorkUnits)
     {
-        bool useF32 = ShouldUseF32(width, height, centerX, centerY, zoom, precisionMode);
+        ComputePrecision precision = ResolvePrecision(width, height, centerX, centerY, zoom, precisionMode);
 
-        long precisionWeight = useF32 ? 1L : 64L;
+        long precisionWeight = precision switch
+        {
+            ComputePrecision.FP32 => 1L,
+            ComputePrecision.DF64 => 8L,
+            _ => 64L
+        };
         int iterations = Math.Max(maxIterations, 1);
         int maxDimension = Math.Max(Math.Max(width, height), 1);
         long safeBudget = Math.Max(1L, maxPassWorkUnits);
@@ -367,7 +532,7 @@ public sealed class MandelbrotCompute : IDisposable
         if (totalWorkUnits <= safeBudget)
         {
             long exactWork = (long)width * height * iterations * precisionWeight;
-            return new DispatchPlan(useF32, maxDimension, 1, iterations, 1, 1, exactWork);
+            return new DispatchPlan(precision, maxDimension, 1, iterations, 1, 1, exactWork);
         }
 
         double pixelsPerSinglePassTile = (double)safeBudget / ((double)iterations * precisionWeight);
@@ -406,7 +571,7 @@ public sealed class MandelbrotCompute : IDisposable
         long worstTilePixels = (long)Math.Min(tileSize, width) * Math.Min(tileSize, height);
         long maxWorkUnitsPerPass = worstTilePixels * iterationsPerPass * precisionWeight;
 
-        return new DispatchPlan(useF32, tileSize, tileCount, iterationsPerPass, passesPerTile, totalPasses, maxWorkUnitsPerPass);
+        return new DispatchPlan(precision, tileSize, tileCount, iterationsPerPass, passesPerTile, totalPasses, maxWorkUnitsPerPass);
     }
 
     /// <summary>
@@ -423,7 +588,7 @@ public sealed class MandelbrotCompute : IDisposable
         double rangeX = rangeY * aspectRatio;
 
         DispatchPlan plan = PlanDispatch();
-        ComputeProgramBinding binding = GetOrCreateProgram(FractalType, plan.UseF32);
+        ComputeProgramBinding binding = GetOrCreateProgram(FractalType, plan.Precision);
         HeightFieldSurface workSurface = AcquireWorkSurface(Width, Height);
         workSurface.ClearBounds();
 
@@ -455,7 +620,7 @@ public sealed class MandelbrotCompute : IDisposable
         LastTileSize = plan.TileSize;
         LastTileCount = plan.TileCount;
         LastPassesPerTile = plan.PassesPerTile;
-        LastDispatchUsedF64 = !plan.UseF32;
+        LastDispatchPrecision = plan.Precision;
 
         HasPendingCompute = true;
         IsComputing = true;
@@ -504,23 +669,48 @@ public sealed class MandelbrotCompute : IDisposable
             _gl.Uniform1(job.Binding.UMaxIterations, job.MaxIterations);
             _gl.Uniform1(job.Binding.UPersistState, job.Plan.PassesPerTile > 1 ? 1 : 0);
 
-            if (job.Plan.UseF32)
+            switch (job.Plan.Precision)
             {
-                _gl.Uniform1(job.Binding.UXMin, (float)job.XMin);
-                _gl.Uniform1(job.Binding.UYMin, (float)job.YMin);
-                _gl.Uniform1(job.Binding.UXMax, (float)job.XMax);
-                _gl.Uniform1(job.Binding.UYMax, (float)job.YMax);
-                if (job.Binding.UJuliaC >= 0)
-                    _gl.Uniform2(job.Binding.UJuliaC, (float)job.JuliaX, (float)job.JuliaY);
-            }
-            else
-            {
-                _gl.Uniform1(job.Binding.UXMin, job.XMin);
-                _gl.Uniform1(job.Binding.UYMin, job.YMin);
-                _gl.Uniform1(job.Binding.UXMax, job.XMax);
-                _gl.Uniform1(job.Binding.UYMax, job.YMax);
-                if (job.Binding.UJuliaC >= 0)
-                    _gl.Uniform2(job.Binding.UJuliaC, job.JuliaX, job.JuliaY);
+                case ComputePrecision.FP32:
+                    _gl.Uniform1(job.Binding.UXMin, (float)job.XMin);
+                    _gl.Uniform1(job.Binding.UYMin, (float)job.YMin);
+                    _gl.Uniform1(job.Binding.UXMax, (float)job.XMax);
+                    _gl.Uniform1(job.Binding.UYMax, (float)job.YMax);
+                    if (job.Binding.UJuliaC >= 0)
+                        _gl.Uniform2(job.Binding.UJuliaC, (float)job.JuliaX, (float)job.JuliaY);
+                    break;
+
+                case ComputePrecision.DF64:
+                    double stepX = job.Surface.Width > 1 ? (job.XMax - job.XMin) / (job.Surface.Width - 1) : 0.0;
+                    double stepY = job.Surface.Height > 1 ? (job.YMax - job.YMin) / (job.Surface.Height - 1) : 0.0;
+                    (float xMinHi, float xMinLo) = SplitDouble(job.XMin);
+                    (float yMinHi, float yMinLo) = SplitDouble(job.YMin);
+                    (float stepXHi, float stepXLo) = SplitDouble(stepX);
+                    (float stepYHi, float stepYLo) = SplitDouble(stepY);
+                    _gl.Uniform2(job.Binding.UXMin, xMinHi, xMinLo);
+                    _gl.Uniform2(job.Binding.UYMin, yMinHi, yMinLo);
+                    _gl.Uniform2(job.Binding.UStepX, stepXHi, stepXLo);
+                    _gl.Uniform2(job.Binding.UStepY, stepYHi, stepYLo);
+                    if (job.Binding.UJuliaCX >= 0)
+                    {
+                        (float jxHi, float jxLo) = SplitDouble(job.JuliaX);
+                        _gl.Uniform2(job.Binding.UJuliaCX, jxHi, jxLo);
+                    }
+                    if (job.Binding.UJuliaCY >= 0)
+                    {
+                        (float jyHi, float jyLo) = SplitDouble(job.JuliaY);
+                        _gl.Uniform2(job.Binding.UJuliaCY, jyHi, jyLo);
+                    }
+                    break;
+
+                default:
+                    _gl.Uniform1(job.Binding.UXMin, job.XMin);
+                    _gl.Uniform1(job.Binding.UYMin, job.YMin);
+                    _gl.Uniform1(job.Binding.UXMax, job.XMax);
+                    _gl.Uniform1(job.Binding.UYMax, job.YMax);
+                    if (job.Binding.UJuliaC >= 0)
+                        _gl.Uniform2(job.Binding.UJuliaC, job.JuliaX, job.JuliaY);
+                    break;
             }
 
             while (!job.AllPassesSubmitted &&

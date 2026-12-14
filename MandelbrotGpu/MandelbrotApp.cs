@@ -213,7 +213,7 @@ public sealed class MandelbrotApp : IDisposable
         builder.AppendLine($"Center: {(_compute != null ? $"{_compute.CenterX:G17}, {_compute.CenterY:G17}" : "not initialized")}");
         if (_compute != null && _compute.LastTileCount > 0)
         {
-            string precisionLabel = _compute.LastDispatchUsedF64 ? "FP64" : "FP32";
+            string precisionLabel = _compute.LastDispatchPrecision.ToString();
             builder.AppendLine($"Last compute dispatch: {_compute.LastTileCount} tile(s), tile size {_compute.LastTileSize}, {precisionLabel}");
         }
         builder.AppendLine($"Last GL error: {_lastGlError}");
@@ -740,7 +740,8 @@ public sealed class MandelbrotApp : IDisposable
         _compute.CurrentPrecisionMode = _compute.CurrentPrecisionMode switch
         {
             PrecisionMode.Auto => PrecisionMode.ForceFP32,
-            PrecisionMode.ForceFP32 => PrecisionMode.ForceFP64,
+            PrecisionMode.ForceFP32 => PrecisionMode.ForceDF64,
+            PrecisionMode.ForceDF64 => PrecisionMode.ForceFP64,
             _ => PrecisionMode.Auto
         };
 

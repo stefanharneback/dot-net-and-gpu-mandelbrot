@@ -191,6 +191,55 @@ public sealed class ComputeAndIterationTests
         // Forced overrides
         Assert.IsTrue(MandelbrotCompute.ShouldUseF32(4096, 4096, -0.75, 0.0, 100_000.0, PrecisionMode.ForceFP32));
         Assert.IsFalse(MandelbrotCompute.ShouldUseF32(768, 768, -0.5, 0.0, 1.0, PrecisionMode.ForceFP64));
+        Assert.IsFalse(MandelbrotCompute.ShouldUseF32(768, 768, -0.5, 0.0, 1.0, PrecisionMode.ForceDF64));
+    }
+
+    [TestMethod]
+    public void ResolvePrecision_TransitionsSmoothlyFromFp32ToDf64ToFp64_AndEvaluatesLimitWarnings()
+    {
+        Assert.AreEqual(
+            ComputePrecision.FP32,
+            MandelbrotCompute.ResolvePrecision(1024, 1024, -0.5, 0.0, 1.0, PrecisionMode.Auto));
+
+        // Preset 6 range (~2.5e6) sits comfortably inside DF64 precision range
+        Assert.AreEqual(
+            ComputePrecision.DF64,
+            MandelbrotCompute.ResolvePrecision(1024, 1024, -0.743644786, 0.1318252536, 2_500_000.0, PrecisionMode.Auto));
+
+        // Extreme zoom exceeds DF64 step margin and promotes cleanly to hardware FP64
+        Assert.AreEqual(
+            ComputePrecision.FP64,
+            MandelbrotCompute.ResolvePrecision(1024, 1024, -0.743644786, 0.1318252536, 1e12, PrecisionMode.Auto));
+
+        // Explicit ForceDF64 override & budget weight (8x vs FP32, 8x lighter than FP64)
+        DispatchPlan df64Plan = MandelbrotCompute.CalculateDispatchPlan(
+            1024,
+            1024,
+            maxIterations: 150,
+            zoom: 1.0,
+            precisionMode: PrecisionMode.ForceDF64,
+            maxPassWorkUnits: 1024L * 1024L * 150L * 8L);
+        Assert.AreEqual(ComputePrecision.DF64, df64Plan.Precision);
+        Assert.AreEqual(1, df64Plan.TileCount);
+        Assert.AreEqual(1024L * 1024L * 150L * 8L, df64Plan.MaxWorkUnitsPerPass);
+
+        // SplitDouble preserves sum to double precision for normal complex coordinates
+        const double original = -0.743643887037151;
+        (float hi, float lo) = MandelbrotCompute.SplitDouble(original);
+        Assert.AreEqual(original, (double)hi + lo, 1e-13);
+
+        // Precision limit warnings
+        PrecisionLimitStatus nominal = MandelbrotCompute.EvaluatePrecisionLimit(1024, 1024, -0.75, 0.0, 2_500_000.0, ComputePrecision.DF64);
+        Assert.AreEqual(PrecisionWarningLevel.None, nominal.Level);
+
+        PrecisionLimitStatus approaching = MandelbrotCompute.EvaluatePrecisionLimit(1024, 1024, -0.75, 0.0, 2e12, ComputePrecision.FP64);
+        Assert.AreEqual(PrecisionWarningLevel.Approaching, approaching.Level);
+
+        PrecisionLimitStatus reached = MandelbrotCompute.EvaluatePrecisionLimit(1024, 1024, -0.75, 0.0, 1e14, ComputePrecision.FP64);
+        Assert.AreEqual(PrecisionWarningLevel.Reached, reached.Level);
+
+        PrecisionLimitStatus forcedPast = MandelbrotCompute.EvaluatePrecisionLimit(1024, 1024, -0.75, 0.0, 1e12, ComputePrecision.DF64);
+        Assert.AreEqual(PrecisionWarningLevel.Approaching, forcedPast.Level);
     }
 
     [TestMethod]

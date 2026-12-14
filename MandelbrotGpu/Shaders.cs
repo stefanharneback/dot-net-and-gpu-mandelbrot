@@ -190,9 +190,17 @@ void main()
 }
 ";
 
-    public static string BuildComputeShaderSource(FractalKind fractalKind, bool useF64)
+    public static string BuildComputeShaderSource(FractalKind fractalKind, bool useF64) =>
+        BuildComputeShaderSource(fractalKind, useF64 ? ComputePrecision.FP64 : ComputePrecision.FP32);
+
+    public static string BuildComputeShaderSource(FractalKind fractalKind, ComputePrecision precision)
     {
-        string template = useF64 ? ComputeShaderTemplateF64 : ComputeShaderTemplateF32;
+        string template = precision switch
+        {
+            ComputePrecision.FP32 => ComputeShaderTemplateF32,
+            ComputePrecision.DF64 => ComputeShaderTemplateDF64,
+            _ => ComputeShaderTemplateF64
+        };
         return $"#version 430 core\n#define ACTIVE_FRACTAL {(int)fractalKind}\n{template}";
     }
 
@@ -391,6 +399,326 @@ void main()
             if (!insideSet && iteration < uMaxIterations && (zx2 + zy2 > 4.0))
             {
                 float zn = zx2 + zy2;
+                float nu = 0.0;
+                if (!isnan(zn) && !isinf(zn) && zn > 4.0)
+                {
+                    float log2zn = max(log2(zn) * 0.5, 1.000001);
+                    nu = log2(log2zn);
+                }
+                float smoothIter = max(float(iteration) + 1.0 - nu, 1e-4);
+                float value = log2(1.0 + smoothIter);
+                imageStore(uOutputImage, pixelCoords, vec4(value, 0.0, 0.0, 0.0));
+
+                uint uVal = floatBitsToUint(value);
+                atomicMin(localMin, uVal);
+                atomicMax(localMax, uVal);
+
+                if (uPersistState != 0)
+                    states[stateIdx].status = 1u;
+            }
+            else if (insideSet || iteration >= uMaxIterations)
+            {
+                imageStore(uOutputImage, pixelCoords, vec4(0.0));
+                if (uPersistState != 0)
+                    states[stateIdx].status = 2u;
+            }
+            else
+            {
+                states[stateIdx].zx = zx;
+                states[stateIdx].zy = zy;
+                states[stateIdx].oldX = oldX;
+                states[stateIdx].oldY = oldY;
+                states[stateIdx].iteration = iteration;
+                states[stateIdx].power = power;
+                states[stateIdx].lam = lam;
+                states[stateIdx].status = 0u;
+                atomicAdd(localActive, 1u);
+            }
+        }
+    }
+
+    memoryBarrierShared();
+    barrier();
+
+    if (gl_LocalInvocationIndex == 0u)
+    {
+        if (localMin != 0xFFFFFFFFu)
+            atomicMin(bMinVal, localMin);
+        if (localMax != 0u)
+            atomicMax(bMaxVal, localMax);
+        if (uPersistState != 0 && localActive != 0u)
+            atomicAdd(bActiveCount, localActive);
+    }
+}
+";
+
+    private const string ComputeShaderTemplateDF64 = @"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, r32f) writeonly uniform image2D uOutputImage;
+
+layout(std430, binding = 1) buffer MinMaxBuffer {
+    uint bMinVal;
+    uint bMaxVal;
+};
+
+struct OrbitState {
+    vec2 zx;
+    vec2 zy;
+    vec2 oldX;
+    vec2 oldY;
+    int iteration;
+    int power;
+    int lam;
+    uint status;
+};
+
+layout(std430, binding = 2) buffer OrbitStateBuffer {
+    OrbitState states[];
+};
+
+layout(std430, binding = 3) buffer ActiveCountBuffer {
+    uint bActiveCount;
+};
+
+uniform int uWidth;
+uniform int uHeight;
+uniform ivec2 uTileOffset;
+uniform ivec2 uTileMax;
+uniform int uTileWidth;
+uniform int uPassStartIteration;
+uniform int uPassEndIteration;
+uniform int uPersistState;
+uniform vec2 uXMin;
+uniform vec2 uYMin;
+uniform vec2 uStepX;
+uniform vec2 uStepY;
+uniform int uMaxIterations;
+uniform vec2 uJuliaCX;
+uniform vec2 uJuliaCY;
+
+shared uint localMin;
+shared uint localMax;
+shared uint localActive;
+
+#define FRACTAL_MANDELBROT 0
+#define FRACTAL_JULIA 1
+#define FRACTAL_BURNING_SHIP 2
+#define FRACTAL_TRICORN 3
+#define FRACTAL_CELTIC 4
+
+vec2 df_quickTwoSum(float a, float b)
+{
+    precise float s = a + b;
+    precise float e = b - (s - a);
+    return vec2(s, e);
+}
+
+vec2 df_twoSum(float a, float b)
+{
+    precise float s = a + b;
+    precise float v = s - a;
+    precise float e = (a - (s - v)) + (b - v);
+    return vec2(s, e);
+}
+
+vec2 df_twoProd(float a, float b)
+{
+    precise float p = a * b;
+    precise float e = fma(a, b, -p);
+    return vec2(p, e);
+}
+
+vec2 df_add(vec2 a, vec2 b)
+{
+    precise vec2 s = df_twoSum(a.x, b.x);
+    precise vec2 t = df_twoSum(a.y, b.y);
+    s.y += t.x;
+    s = df_quickTwoSum(s.x, s.y);
+    s.y += t.y;
+    precise vec2 res = df_quickTwoSum(s.x, s.y);
+    return res;
+}
+
+vec2 df_sub(vec2 a, vec2 b)
+{
+    precise vec2 negB = vec2(-b.x, -b.y);
+    return df_add(a, negB);
+}
+
+vec2 df_mul(vec2 a, vec2 b)
+{
+    precise vec2 p = df_twoProd(a.x, b.x);
+    p.y += fma(a.x, b.y, a.y * b.x);
+    precise vec2 res = df_quickTwoSum(p.x, p.y);
+    return res;
+}
+
+vec2 df_sqr(vec2 a)
+{
+    precise vec2 p = df_twoProd(a.x, a.x);
+    p.y += 2.0 * a.x * a.y;
+    precise vec2 res = df_quickTwoSum(p.x, p.y);
+    return res;
+}
+
+vec2 df_mul2(vec2 a)
+{
+    return vec2(a.x * 2.0, a.y * 2.0);
+}
+
+vec2 df_abs(vec2 a)
+{
+    if (a.x < 0.0 || (a.x == 0.0 && a.y < 0.0))
+        return vec2(-a.x, -a.y);
+    return a;
+}
+
+vec2 df_neg(vec2 a)
+{
+    return vec2(-a.x, -a.y);
+}
+
+#if ACTIVE_FRACTAL == FRACTAL_BURNING_SHIP
+#define STEP_FORMULA zy = df_add(df_mul2(df_abs(df_mul(zx, zy))), cy); zx = df_add(df_sub(zx2, zy2), cx)
+#elif ACTIVE_FRACTAL == FRACTAL_TRICORN
+#define STEP_FORMULA zy = df_add(df_neg(df_mul2(df_mul(zx, zy))), cy); zx = df_add(df_sub(zx2, zy2), cx)
+#elif ACTIVE_FRACTAL == FRACTAL_CELTIC
+#define STEP_FORMULA zy = df_add(df_mul2(df_mul(zx, zy)), cy); zx = df_add(df_abs(df_sub(zx2, zy2)), cx)
+#else
+#define STEP_FORMULA zy = df_add(df_mul2(df_mul(zx, zy)), cy); zx = df_add(df_sub(zx2, zy2), cx)
+#endif
+
+#define STEP_ORBIT STEP_FORMULA; zx2 = df_sqr(zx); zy2 = df_sqr(zy); iteration++
+
+void main()
+{
+    if (gl_LocalInvocationIndex == 0u)
+    {
+        localMin = 0xFFFFFFFFu;
+        localMax = 0u;
+        localActive = 0u;
+    }
+    memoryBarrierShared();
+    barrier();
+
+    ivec2 pixelCoords = uTileOffset + ivec2(gl_GlobalInvocationID.xy);
+    bool inBounds = pixelCoords.x < uTileMax.x && pixelCoords.y < uTileMax.y;
+
+    if (inBounds)
+    {
+        precise vec2 x0 = df_add(uXMin, df_mul(uStepX, vec2(float(pixelCoords.x), 0.0)));
+        precise vec2 y0 = df_add(uYMin, df_mul(uStepY, vec2(float(pixelCoords.y), 0.0)));
+
+#if ACTIVE_FRACTAL == FRACTAL_JULIA
+        precise vec2 cx = uJuliaCX;
+        precise vec2 cy = uJuliaCY;
+#else
+        precise vec2 cx = x0;
+        precise vec2 cy = y0;
+#endif
+
+        precise vec2 zx = vec2(0.0);
+        precise vec2 zy = vec2(0.0);
+        precise vec2 oldX = vec2(0.0);
+        precise vec2 oldY = vec2(0.0);
+        int power = 1;
+        int lam = 0;
+        int iteration = 0;
+        bool alreadyDone = false;
+        bool insideSet = false;
+
+        int localX = pixelCoords.x - uTileOffset.x;
+        int localY = pixelCoords.y - uTileOffset.y;
+        int stateIdx = localY * uTileWidth + localX;
+
+        if (uPersistState != 0 && uPassStartIteration > 0)
+        {
+            OrbitState st = states[stateIdx];
+            if (st.status != 0u)
+            {
+                alreadyDone = true;
+            }
+            else
+            {
+                zx = st.zx;
+                zy = st.zy;
+                oldX = st.oldX;
+                oldY = st.oldY;
+                iteration = st.iteration;
+                power = st.power;
+                lam = st.lam;
+            }
+        }
+        else
+        {
+#if ACTIVE_FRACTAL == FRACTAL_JULIA
+            zx = x0;
+            zy = y0;
+#endif
+            oldX = zx;
+            oldY = zy;
+
+#if ACTIVE_FRACTAL == FRACTAL_MANDELBROT
+            float xf = x0.x;
+            float yf = y0.x;
+            float q = (xf - 0.25) * (xf - 0.25) + yf * yf;
+            if (q * (q + (xf - 0.25)) < 0.25 * yf * yf - 1e-4)
+                insideSet = true;
+
+            float bx = xf + 1.0;
+            if (!insideSet && (bx * bx + yf * yf < 0.0625 - 1e-4))
+                insideSet = true;
+#endif
+        }
+
+        precise vec2 zx2 = df_sqr(zx);
+        precise vec2 zy2 = df_sqr(zy);
+
+        if (!alreadyDone && !insideSet)
+        {
+            int passEnd = min(uPassEndIteration, uMaxIterations);
+            while (iteration + 4 <= passEnd)
+            {
+                if ((zx2.x + zy2.x) + (zx2.y + zy2.y) > 4.0) break;
+                STEP_ORBIT;
+
+                if ((zx2.x + zy2.x) + (zx2.y + zy2.y) > 4.0) break;
+                STEP_ORBIT;
+
+                if ((zx2.x + zy2.x) + (zx2.y + zy2.y) > 4.0) break;
+                STEP_ORBIT;
+
+                if ((zx2.x + zy2.x) + (zx2.y + zy2.y) > 4.0) break;
+                STEP_ORBIT;
+
+                if (zx.x == oldX.x && zx.y == oldX.y && zy.x == oldY.x && zy.y == oldY.y)
+                {
+                    iteration = uMaxIterations;
+                    break;
+                }
+
+                lam++;
+                if (lam == power)
+                {
+                    oldX = zx;
+                    oldY = zy;
+                    if (power < 0x40000000)
+                        power <<= 1;
+                    lam = 0;
+                }
+            }
+
+            while ((zx2.x + zy2.x) + (zx2.y + zy2.y) <= 4.0 && iteration < passEnd)
+            {
+                STEP_ORBIT;
+            }
+        }
+
+        if (!alreadyDone)
+        {
+            float zn = (zx2.x + zy2.x) + (zx2.y + zy2.y);
+            if (!insideSet && iteration < uMaxIterations && zn > 4.0)
+            {
                 float nu = 0.0;
                 if (!isnan(zn) && !isinf(zn) && zn > 4.0)
                 {
