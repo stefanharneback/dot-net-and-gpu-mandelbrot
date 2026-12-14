@@ -1,0 +1,72 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package-and-release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Restore dependencies
+        run: dotnet restore MandelbrotGpu.slnx
+
+      - name: Build Release
+        run: dotnet build MandelbrotGpu.slnx -c Release --no-restore
+
+      - name: Run unit tests
+        run: dotnet test MandelbrotGpu.slnx -c Release --no-build --verbosity normal
+
+      - name: Publish self-contained win-x64 folder
+        run: |
+          $stageDir = "./release-staging/MandelbrotGpu-win-x64"
+          if (Test-Path "./release-staging") { Remove-Item "./release-staging" -Recurse -Force }
+          dotnet publish MandelbrotGpu/MandelbrotGpu.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false --output $stageDir
+          Copy-Item README.md $stageDir/README.md
+          Copy-Item DISTRIBUTION.md $stageDir/DISTRIBUTION.md
+
+      - name: Package ZIP and SHA-256 checksum
+        shell: pwsh
+        run: |
+          $version = if ($env:GITHUB_REF -like "refs/tags/*") { $env:GITHUB_REF_NAME } else { "ci-$($env:GITHUB_RUN_NUMBER)" }
+          $zipPath = "./release-staging/MandelbrotGpu-$version-win-x64.zip"
+          Compress-Archive -Path "./release-staging/MandelbrotGpu-win-x64/*" -DestinationPath $zipPath -CompressionLevel Optimal
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  MandelbrotGpu-$version-win-x64.zip" | Out-File -FilePath "$zipPath.sha256" -Encoding ascii
+          echo "RELEASE_VERSION=$version" >> $env:GITHUB_ENV
+          echo "RELEASE_ZIP=$zipPath" >> $env:GITHUB_ENV
+          echo "RELEASE_SHA=$zipPath.sha256" >> $env:GITHUB_ENV
+
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MandelbrotGpu-${{ env.RELEASE_VERSION }}-win-x64
+          path: |
+            ${{ env.RELEASE_ZIP }}
+            ${{ env.RELEASE_SHA }}
+
+      - name: Create GitHub Release for version tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$env:GITHUB_REF_NAME" `
+            "$env:RELEASE_ZIP" `
+            "$env:RELEASE_SHA" `
+            --title "GPU Fractal 3D Explorer $($env:GITHUB_REF_NAME)" `
+            --generate-notes

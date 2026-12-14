@@ -22,7 +22,10 @@ dotnet publish -c Release -r win-x64 --self-contained true -p:PublishSingleFile=
 3. Send this ZIP to your friends.
 4. They just need to **Extract All** and run the `MandelbrotGpu.exe` inside the folder.
 
-## 3. Requirements for your Friends
+## 3. Automated GitHub Releases
+Tagging a commit (e.g., `git tag v1.0.0 && git push origin v1.0.0`) or manually triggering the **Release** GitHub Actions workflow (`workflow_dispatch`) builds, tests, packages a self-contained `MandelbrotGpu-<version>-win-x64.zip` folder archive with a `.sha256` checksum, uploads it as a workflow artifact, and publishes a GitHub Release for `v*` tags.
+
+## 4. Requirements for your Friends
 - **OS**: Windows 10/11 (64-bit).
 - **GPU**: Must support **OpenGL 4.3** Core Profile with **`GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS >= 1`** (Standard on most desktop/laptop GPUs from the last 10 years).
 - **Drivers**: They should have up-to-date GPU drivers installed.
