@@ -416,6 +416,8 @@ public sealed class MandelbrotCompute : IDisposable
 
     internal uint LastDispatchedProgramHandle { get; private set; }
     internal ulong ActiveJobId => _activeJob?.JobId ?? 0;
+    internal int ActiveInFlightFenceCount => (_activeJob?.InFlight.Count ?? 0) + (_activeJob is { PreviewFence: not 0 } ? 1 : 0);
+    internal bool LastCompletedJobConfirmedByFence { get; private set; }
     internal bool IsAwaitingInitialFrame => _activeJob != null &&
         ((_activeJob.PreviewPlan != null && !_activeJob.PreviewPublished) ||
          (_activeJob.Plan.TotalPasses == 1 && !_activeJob.PreviewPublished));
@@ -708,6 +710,7 @@ public sealed class MandelbrotCompute : IDisposable
         LastTileCount = plan.TileCount;
         LastPassesPerTile = plan.PassesPerTile;
         LastDispatchPrecision = plan.Precision;
+        LastCompletedJobConfirmedByFence = false;
 
         HasPendingCompute = true;
         IsComputing = true;
@@ -805,20 +808,13 @@ public sealed class MandelbrotCompute : IDisposable
                 if (isMultiPass)
                     _gl.MemoryBarrier(MemoryBarrierMask.ShaderStorageBarrierBit | MemoryBarrierMask.BufferUpdateBarrierBit);
 
-                if (job.Plan.TotalPasses > 1)
-                {
-                    nint fence = _gl.FenceSync(SyncCondition.SyncGpuCommandsComplete, (SyncBehaviorFlags)0);
-                    _gl.Flush();
-                    bool isFinalPass = passEnd >= job.MaxIterations;
-                    job.InFlight.Add(new InFlightPass(fence, isMultiPass, isFinalPass, 1));
-                }
+                nint fence = _gl.FenceSync(SyncCondition.SyncGpuCommandsComplete, (SyncBehaviorFlags)0);
+                _gl.Flush();
+                bool isFinalPass = passEnd >= job.MaxIterations;
+                job.InFlight.Add(new InFlightPass(fence, isMultiPass, isFinalPass, 1));
 
                 if (!isMultiPass)
-                {
                     AdvanceTileCursor(job);
-                    if (job.Plan.TotalPasses == 1)
-                        job.CompletedPasses = 1;
-                }
 
                 submittedThisStep++;
             }
@@ -826,7 +822,9 @@ public sealed class MandelbrotCompute : IDisposable
             job.AccumulatedSubmitMs += Stopwatch.GetElapsedTime(submitStart).TotalMilliseconds;
         }
 
-        bool jobCompleted = job.AllPassesSubmitted && job.InFlight.Count == 0;
+        bool jobCompleted = job.AllPassesSubmitted &&
+                            job.InFlight.Count == 0 &&
+                            job.CompletedPasses >= job.Plan.TotalPasses;
         if (jobCompleted)
         {
             long barrierStart = Stopwatch.GetTimestamp();
@@ -848,6 +846,7 @@ public sealed class MandelbrotCompute : IDisposable
             HasPendingCompute = false;
             IsComputing = false;
             ComputeProgress = 1f;
+            LastCompletedJobConfirmedByFence = true;
 
             var completedFrame = new HeightFieldFrame(
                 null,

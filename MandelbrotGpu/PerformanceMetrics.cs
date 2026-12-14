@@ -12,7 +12,8 @@ public readonly record struct PerformanceMetrics(
     double GridBuildMs,
     double FirstFrameLatencyMs,
     double CompletionLatencyMs,
-    long ManagedAllocatedBytes)
+    long ManagedAllocatedBytes,
+    bool DrawGpuMsPending = false)
 {
     public static PerformanceMetrics Empty => new();
 }
@@ -27,6 +28,7 @@ internal sealed class AsyncMetricsTracker
     private ulong _activeJobId;
     private ulong _previewJobId;
     private ulong _publishedJobId;
+    private ulong _displayedJobId;
     private ulong _firstFrameRecordedJobId;
     private double _activeComputeGpuMs;
     private double _publishedComputeGpuMs;
@@ -59,9 +61,13 @@ internal sealed class AsyncMetricsTracker
         if (jobId != _activeJobId || jobId == 0)
             return;
 
+        bool viewChanged = _displayedJobId != jobId;
+        _displayedJobId = jobId;
         _previewJobId = jobId;
         _previewInputTimestamp = _activeInputTimestamp;
         _firstFramePending = _firstFrameRecordedJobId != jobId;
+        if (viewChanged)
+            _latest = _latest with { DrawGpuMs = 0.0, DrawGpuMsPending = true };
         _ = nowTimestamp;
     }
 
@@ -73,7 +79,9 @@ internal sealed class AsyncMetricsTracker
         long allocatedBytes,
         long nowTimestamp)
     {
+        bool viewChanged = _displayedJobId != jobId;
         _publishedJobId = jobId;
+        _displayedJobId = jobId;
         _publishedComputeGpuMs = _activeComputeGpuMs;
         _publishedInputTimestamp = _activeInputTimestamp;
         _firstFramePending = _firstFrameRecordedJobId != jobId;
@@ -94,7 +102,9 @@ internal sealed class AsyncMetricsTracker
             ComputeGpuMs = _publishedComputeGpuMs,
             GridBuildMs = gridBuildMs,
             CompletionLatencyMs = completionMs,
-            ManagedAllocatedBytes = allocatedBytes
+            ManagedAllocatedBytes = allocatedBytes,
+            DrawGpuMs = viewChanged ? 0.0 : _latest.DrawGpuMs,
+            DrawGpuMsPending = viewChanged || _latest.DrawGpuMsPending
         };
     }
 
@@ -124,7 +134,10 @@ internal sealed class AsyncMetricsTracker
     {
         if (timing.Category == GpuTimingCategory.Draw)
         {
-            _latest = _latest with { DrawGpuMs = timing.ElapsedMs };
+            if (timing.JobId == 0 || timing.JobId != _displayedJobId)
+                return false;
+
+            _latest = _latest with { DrawGpuMs = timing.ElapsedMs, DrawGpuMsPending = false };
             return true;
         }
 

@@ -157,7 +157,7 @@ public sealed class StatusHUD : HudWindowBase
         _computeCpuWaitValue.Text = $"{metrics.ComputeCpuWaitMs:F2} ms";
         _computeGpuValue.Text = $"{metrics.ComputeGpuMs:F2} ms";
         _drawCpuSubmitValue.Text = $"{metrics.DrawCpuSubmitMs:F2} ms";
-        _drawGpuValue.Text = $"{metrics.DrawGpuMs:F2} ms";
+        _drawGpuValue.Text = metrics.DrawGpuMsPending ? "Pending..." : $"{metrics.DrawGpuMs:F2} ms";
         _gridBuildValue.Text = $"{metrics.GridBuildMs:F2} ms";
         _firstFrameLatencyValue.Text = $"{metrics.FirstFrameLatencyMs:F2} ms";
         _completionLatencyValue.Text = $"{metrics.CompletionLatencyMs:F2} ms";

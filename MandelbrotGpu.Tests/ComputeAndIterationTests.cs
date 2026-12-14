@@ -485,4 +485,52 @@ public sealed class ComputeAndIterationTests
         Assert.IsFalse(ctrl.JuliaAnimationEnabled);
         Assert.IsFalse(ctrl.TryApplyFractalCommand(new AppCommand(SilkKey.Y, false, InputSource.MainWindow), out _));
     }
+
+    [TestMethod]
+    public void F3_AsyncMetricsTracker_AssociatesDrawTimeWithDisplayedJobAndMarksPendingOnViewChange()
+    {
+        var tracker = new AsyncMetricsTracker();
+        long freq = Stopwatch.Frequency;
+
+        // Job 1 (overview) publishes and finishes drawing
+        tracker.RecordPendingInput(1000);
+        tracker.OnJobStarted(1, 1000);
+        tracker.OnJobPublished(1, cpuSubmitMs: 0.5, cpuWaitMs: 0.1, gridBuildMs: 0.0, allocatedBytes: 0, nowTimestamp: 1000 + freq / 200);
+        tracker.OnFrameRendered(1, drawCpuSubmitMs: 0.2, nowTimestamp: 1000 + freq / 100);
+        Assert.IsTrue(tracker.Latest.DrawGpuMsPending);
+        Assert.IsTrue(tracker.ApplyGpuTiming(new CompletedGpuTiming(1, GpuTimingCategory.Draw, 1.15)));
+        Assert.IsFalse(tracker.Latest.DrawGpuMsPending);
+        Assert.AreEqual(1.15, tracker.Latest.DrawGpuMs, 1e-6);
+
+        // Job 2 publishes coarse preview -> DrawGpuMs becomes pending and zeroed until matching Job 2 draw arrives
+        tracker.RecordPendingInput(2000);
+        tracker.OnJobStarted(2, 2000);
+        tracker.OnPreviewPublished(2, 2000 + freq / 100);
+        Assert.IsTrue(tracker.Latest.DrawGpuMsPending);
+        Assert.AreEqual(0.0, tracker.Latest.DrawGpuMs, 1e-9);
+
+        // Stale draw timing from Job 1 must NOT clear Job 2 pending state or overwrite DrawGpuMs
+        Assert.IsFalse(tracker.ApplyGpuTiming(new CompletedGpuTiming(1, GpuTimingCategory.Draw, 9.99)));
+        Assert.IsTrue(tracker.Latest.DrawGpuMsPending);
+        Assert.AreEqual(0.0, tracker.Latest.DrawGpuMs, 1e-9);
+
+        // Matching Job 2 preview render + draw query updates FirstFrameLatencyMs and DrawGpuMs
+        tracker.OnFrameRendered(2, drawCpuSubmitMs: 0.3, nowTimestamp: 2000 + (freq * 15) / 1000);
+        double firstFrameMs = tracker.Latest.FirstFrameLatencyMs;
+        Assert.IsTrue(firstFrameMs >= 14.0);
+        Assert.IsTrue(tracker.ApplyGpuTiming(new CompletedGpuTiming(2, GpuTimingCategory.Draw, 0.85)));
+        Assert.IsFalse(tracker.Latest.DrawGpuMsPending);
+        Assert.AreEqual(0.85, tracker.Latest.DrawGpuMs, 1e-6);
+
+        // Job 2 full frame publishes: preserves preview FirstFrameLatencyMs and updates CompletionLatencyMs
+        tracker.OnJobPublished(2, cpuSubmitMs: 2.0, cpuWaitMs: 0.5, gridBuildMs: 0.0, allocatedBytes: 512, nowTimestamp: 2000 + (freq * 120) / 1000);
+        tracker.OnFrameRendered(2, drawCpuSubmitMs: 0.4, nowTimestamp: 2000 + (freq * 125) / 1000);
+        Assert.AreEqual(firstFrameMs, tracker.Latest.FirstFrameLatencyMs, 1e-6);
+        Assert.IsTrue(tracker.Latest.CompletionLatencyMs >= 119.0);
+
+        // Stale Job 1 draw still rejected; matching Job 2 draw accepted
+        Assert.IsFalse(tracker.ApplyGpuTiming(new CompletedGpuTiming(1, GpuTimingCategory.Draw, 7.77)));
+        Assert.IsTrue(tracker.ApplyGpuTiming(new CompletedGpuTiming(2, GpuTimingCategory.Draw, 1.45)));
+        Assert.AreEqual(1.45, tracker.Latest.DrawGpuMs, 1e-6);
+    }
 }

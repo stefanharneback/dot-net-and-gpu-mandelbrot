@@ -543,7 +543,7 @@ public sealed class GpuHardwareTests
 
                     PerformanceMetrics m = tracker.Latest;
                     Console.WriteLine(
-                        $"[GPU Benchmark] {label} | Steps={stepCount} | MaxStep={maxStepMs:F2} ms | CpuSubmit={m.ComputeCpuSubmitMs:F2} ms | " +
+                        $"[GPU Benchmark] {label} | Precision={compute.LastDispatchPrecision} | Steps={stepCount} | MaxStep={maxStepMs:F2} ms | CpuSubmit={m.ComputeCpuSubmitMs:F2} ms | " +
                         $"CpuWait={m.ComputeCpuWaitMs:F2} ms | ComputeGPU={m.ComputeGpuMs:F2} ms | DrawCPU={m.DrawCpuSubmitMs:F2} ms | " +
                         $"DrawGPU={m.DrawGpuMs:F2} ms | FirstFrame={m.FirstFrameLatencyMs:F2} ms | Completion={m.CompletionLatencyMs:F2} ms");
                     return m;
@@ -552,7 +552,7 @@ public sealed class GpuHardwareTests
                 Console.WriteLine($"[GPU Info] Vendor={info.Vendor} | Renderer={info.Renderer} | Version={info.Version}");
 
                 FractalPreset overview = FractalCatalog.Definitions[0].Presets[0];
-                PerformanceMetrics overviewCold = RunAndMeasure("Overview 768x768 FP32 (Cold)", () =>
+                PerformanceMetrics overviewCold = RunAndMeasure("Overview 768x768 Auto (Cold)", () =>
                 {
                     compute.Resize(768, 768);
                     compute.FractalType = FractalKind.Mandelbrot;
@@ -563,13 +563,13 @@ public sealed class GpuHardwareTests
                     compute.MaxIterations = overview.Iterations;
                 }, 64, 64);
 
-                PerformanceMetrics overviewWarm = RunAndMeasure("Overview 768x768 FP32 (Warm)", () =>
+                PerformanceMetrics overviewWarm = RunAndMeasure("Overview 768x768 Auto (Warm)", () =>
                 {
                     compute.CenterX = overview.CenterX + 0.001;
                 }, 64, 64);
 
                 FractalPreset preset6 = FractalCatalog.Definitions[0].Presets[5];
-                PerformanceMetrics preset6Cold = RunAndMeasure("Preset6 1024x1024 FP64 (Cold)", () =>
+                PerformanceMetrics preset6Cold = RunAndMeasure("Preset6 1024x1024 Auto (Cold)", () =>
                 {
                     compute.Resize(1024, 1024);
                     renderer.SetRenderMeshResolution(768);
@@ -581,7 +581,7 @@ public sealed class GpuHardwareTests
                     compute.MaxIterations = preset6.Iterations;
                 }, 64, 64);
 
-                PerformanceMetrics preset6Warm = RunAndMeasure("Preset6 1024x1024 FP64 (Warm)", () =>
+                PerformanceMetrics preset6Warm = RunAndMeasure("Preset6 1024x1024 Auto (Warm)", () =>
                 {
                     compute.CenterX = preset6.CenterX + 1e-10;
                 }, 64, 64);
@@ -1052,7 +1052,7 @@ public sealed class GpuHardwareTests
             FractalPreset overview = FractalCatalog.Definitions[0].Presets[0];
             FractalPreset preset6 = FractalCatalog.Definitions[0].Presets[5];
 
-            // 1. Fresh context first overview dispatch (single-pass FP32)
+            // 1. Fresh context first overview dispatch (single-pass FP32 — now tracked by fence!)
             compute.FractalType = FractalKind.Mandelbrot;
             compute.CenterX = overview.CenterX;
             compute.CenterY = overview.CenterY;
@@ -1060,9 +1060,17 @@ public sealed class GpuHardwareTests
             compute.MaxIterations = 48;
             compute.CurrentPrecisionMode = PrecisionMode.Auto;
             compute.BeginCompute();
-            HeightFieldFrame? fp32Frame = compute.StepCompute(double.MaxValue);
-            Assert.IsNotNull(fp32Frame);
+            Assert.IsNull(compute.StepCompute(0), "Single-dispatch job should wait for GPU fence before reporting completion.");
             AssertActiveStorageBlocksBound(gl, compute.LastDispatchedProgramHandle);
+            HeightFieldFrame? fp32Frame = null;
+            for (int step = 0; step < 500 && fp32Frame == null; step++)
+            {
+                fp32Frame = compute.StepCompute(0);
+                if (fp32Frame == null)
+                    Thread.Sleep(1);
+            }
+            Assert.IsNotNull(fp32Frame);
+            Assert.IsTrue(compute.LastCompletedJobConfirmedByFence);
             gl.Finish();
 
             CpuFractalResult cpuFp32 = CpuFractalReference.Compute(
@@ -1140,9 +1148,16 @@ public sealed class GpuHardwareTests
             compute.MaxPassWorkUnits = MandelbrotCompute.DefaultMaxPassWorkUnits;
             compute.CurrentPrecisionMode = PrecisionMode.ForceFP32;
             compute.BeginCompute();
-            HeightFieldFrame? singleAgain = compute.StepCompute(double.MaxValue);
-            Assert.IsNotNull(singleAgain);
+            Assert.IsNull(compute.StepCompute(0));
             AssertActiveStorageBlocksBound(gl, compute.LastDispatchedProgramHandle);
+            HeightFieldFrame? singleAgain = null;
+            for (int step = 0; step < 500 && singleAgain == null; step++)
+            {
+                singleAgain = compute.StepCompute(0);
+                if (singleAgain == null)
+                    Thread.Sleep(1);
+            }
+            Assert.IsNotNull(singleAgain);
             Assert.AreEqual(GLEnum.NoError, gl.GetError());
         });
     }
@@ -1347,6 +1362,49 @@ public sealed class GpuHardwareTests
             Assert.AreEqual(FractalKind.Julia, finalFrame.FractalType);
             Assert.AreEqual(expectedResolution, finalFrame.Width);
             Assert.IsTrue(app.LiveComputeSurfaceCount <= 6, $"Live surface count did not stabilize: {app.LiveComputeSurfaceCount}");
+            Assert.AreEqual(GLEnum.NoError, gl.GetError());
+        });
+    }
+
+    [TestMethod]
+    public void F3_SingleDispatchJob_CompletesOnlyAfterFenceSignals()
+    {
+        GpuTestRunner.Run((gl, _, _) =>
+        {
+            using var compute = new MandelbrotCompute(gl, 256, 256);
+            FractalPreset overview = FractalCatalog.Definitions[0].Presets[0];
+            compute.FractalType = FractalKind.Mandelbrot;
+            compute.CenterX = overview.CenterX;
+            compute.CenterY = overview.CenterY;
+            compute.Zoom = overview.Zoom;
+            compute.MaxIterations = overview.Iterations;
+            compute.CurrentPrecisionMode = PrecisionMode.ForceFP32;
+
+            DispatchPlan plan = compute.PlanDispatch();
+            Assert.AreEqual(1, plan.TotalPasses);
+
+            compute.BeginCompute();
+            Assert.IsFalse(compute.LastCompletedJobConfirmedByFence);
+
+            HeightFieldFrame? firstStep = compute.StepCompute(0);
+            Assert.IsNull(firstStep, "Single-dispatch job must not complete before fence signals.");
+            Assert.IsTrue(compute.HasPendingCompute);
+            Assert.AreEqual(1, compute.ActiveInFlightFenceCount);
+            Assert.IsFalse(compute.LastCompletedJobConfirmedByFence);
+
+            HeightFieldFrame? completed = null;
+            for (int i = 0; i < 1000 && completed == null; i++)
+            {
+                completed = compute.StepCompute(0);
+                if (completed == null)
+                    Thread.Sleep(1);
+            }
+
+            Assert.IsNotNull(completed);
+            Assert.IsTrue(completed.IsComplete);
+            Assert.IsFalse(compute.HasPendingCompute);
+            Assert.AreEqual(0, compute.ActiveInFlightFenceCount);
+            Assert.IsTrue(compute.LastCompletedJobConfirmedByFence);
             Assert.AreEqual(GLEnum.NoError, gl.GetError());
         });
     }
