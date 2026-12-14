@@ -181,7 +181,8 @@ public sealed class MandelbrotApp : IDisposable
             GridVisible,
             _metricsTracker.Latest,
             _compute?.HasPendingCompute ?? false,
-            _compute?.ComputeProgress ?? 1f);
+            _compute?.ComputeProgress ?? 1f,
+            _currentFrame?.IsPreview ?? false);
     }
 
     private void MarkInteractionActivity()
@@ -276,7 +277,10 @@ public sealed class MandelbrotApp : IDisposable
         _gl.ClearColor(0.02f, 0.02f, 0.05f, 1.0f);
 
         _timerQueries = new GpuTimerQueryPool(_gl);
-        _compute = new MandelbrotCompute(_gl, _performanceSettings.ComputeResolution, _performanceSettings.ComputeResolution, _timerQueries);
+        _compute = new MandelbrotCompute(_gl, _performanceSettings.ComputeResolution, _performanceSettings.ComputeResolution, _timerQueries)
+        {
+            EnableCoarsePreview = true
+        };
         ApplyFractalDefinition(0, logToConsole: false);
         _palette = ColorPalette.GeneratePalette(_currentPalette);
         _paletteCycles = ColorPalette.GetPaletteCycles(_currentPalette);
@@ -560,7 +564,9 @@ public sealed class MandelbrotApp : IDisposable
     private void UpdateWindowTitle()
     {
         string computeStatus = _compute.HasPendingCompute
-            ? $" | Computing {_compute.ComputeProgress * 100f:F0}%"
+            ? (_currentFrame?.IsPreview == true
+                ? $" | Preview -> Refining {_compute.ComputeProgress * 100f:F0}%"
+                : $" | Computing {_compute.ComputeProgress * 100f:F0}%")
             : string.Empty;
 
         PerformanceMetrics metrics = _metricsTracker.Latest;
@@ -663,6 +669,12 @@ public sealed class MandelbrotApp : IDisposable
             return;
 
         _currentFrame = frame;
+
+        if (frame.IsPreview)
+        {
+            _metricsTracker.OnPreviewPublished(frame.JobId, Stopwatch.GetTimestamp());
+            return;
+        }
 
         if (_activeRecomputeHeavy || !_checkedInitialGlHealth)
         {

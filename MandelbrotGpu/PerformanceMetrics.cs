@@ -25,11 +25,14 @@ internal sealed class AsyncMetricsTracker
 {
     private PerformanceMetrics _latest = PerformanceMetrics.Empty;
     private ulong _activeJobId;
+    private ulong _previewJobId;
     private ulong _publishedJobId;
+    private ulong _firstFrameRecordedJobId;
     private double _activeComputeGpuMs;
     private double _publishedComputeGpuMs;
     private long _pendingInputTimestamp;
     private long _activeInputTimestamp;
+    private long _previewInputTimestamp;
     private long _publishedInputTimestamp;
     private bool _firstFramePending;
 
@@ -44,9 +47,22 @@ internal sealed class AsyncMetricsTracker
     public void OnJobStarted(ulong jobId, long fallbackTimestamp)
     {
         _activeJobId = jobId;
+        _previewJobId = 0;
+        _firstFramePending = false;
         _activeComputeGpuMs = 0.0;
         _activeInputTimestamp = _pendingInputTimestamp != 0 ? _pendingInputTimestamp : fallbackTimestamp;
         _pendingInputTimestamp = 0;
+    }
+
+    public void OnPreviewPublished(ulong jobId, long nowTimestamp)
+    {
+        if (jobId != _activeJobId || jobId == 0)
+            return;
+
+        _previewJobId = jobId;
+        _previewInputTimestamp = _activeInputTimestamp;
+        _firstFramePending = _firstFrameRecordedJobId != jobId;
+        _ = nowTimestamp;
     }
 
     public void OnJobPublished(
@@ -60,8 +76,9 @@ internal sealed class AsyncMetricsTracker
         _publishedJobId = jobId;
         _publishedComputeGpuMs = _activeComputeGpuMs;
         _publishedInputTimestamp = _activeInputTimestamp;
-        _firstFramePending = true;
+        _firstFramePending = _firstFrameRecordedJobId != jobId;
 
+        _previewJobId = 0;
         _activeJobId = 0;
         _activeComputeGpuMs = 0.0;
 
@@ -84,11 +101,15 @@ internal sealed class AsyncMetricsTracker
     public void OnFrameRendered(ulong renderedJobId, double drawCpuSubmitMs, long nowTimestamp)
     {
         double firstFrameMs = _latest.FirstFrameLatencyMs;
-        if (_firstFramePending && renderedJobId == _publishedJobId && _publishedJobId != 0)
+        bool matchesPublished = _publishedJobId != 0 && renderedJobId == _publishedJobId;
+        bool matchesPreview = _previewJobId != 0 && renderedJobId == _previewJobId;
+        if (_firstFramePending && (matchesPublished || matchesPreview) && _firstFrameRecordedJobId != renderedJobId)
         {
             _firstFramePending = false;
-            firstFrameMs = _publishedInputTimestamp != 0
-                ? Stopwatch.GetElapsedTime(_publishedInputTimestamp, nowTimestamp).TotalMilliseconds
+            _firstFrameRecordedJobId = renderedJobId;
+            long inputTs = matchesPublished ? _publishedInputTimestamp : _previewInputTimestamp;
+            firstFrameMs = inputTs != 0
+                ? Stopwatch.GetElapsedTime(inputTs, nowTimestamp).TotalMilliseconds
                 : 0.0;
         }
 

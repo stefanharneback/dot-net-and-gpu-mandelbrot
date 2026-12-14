@@ -25,4 +25,5 @@ public sealed record HudSnapshot(
     bool GridVisible,
     PerformanceMetrics Metrics,
     bool IsComputing,
-    float ComputeProgress);
+    float ComputeProgress,
+    bool IsShowingPreview);

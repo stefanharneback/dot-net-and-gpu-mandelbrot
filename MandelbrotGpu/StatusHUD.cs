@@ -135,7 +135,9 @@ public sealed class StatusHUD : HudWindowBase
         _msaaValue.Text = settings.MsaaSamples > 0 ? $"{settings.MsaaSamples}x" : "OFF";
 
         _computeStatusValue.Text = snapshot.IsComputing
-            ? $"Computing {snapshot.ComputeProgress * 100f:F0}%"
+            ? (snapshot.IsShowingPreview
+                ? $"Preview -> Refining {snapshot.ComputeProgress * 100f:F0}%"
+                : $"Computing {snapshot.ComputeProgress * 100f:F0}%")
             : "Ready";
         _computeCpuSubmitValue.Text = $"{metrics.ComputeCpuSubmitMs:F2} ms";
         _computeCpuWaitValue.Text = $"{metrics.ComputeCpuWaitMs:F2} ms";

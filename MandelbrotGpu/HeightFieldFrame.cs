@@ -56,6 +56,8 @@ public sealed class HeightFieldFrame
 
     public double TextureUploadMs { get; internal set; }
 
+    public bool IsPreview { get; init; }
+
     public bool IsComplete { get; init; } = true;
 
     public float Progress { get; init; } = 1f;

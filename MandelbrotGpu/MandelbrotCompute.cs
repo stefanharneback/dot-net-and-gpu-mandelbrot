@@ -30,6 +30,12 @@ public readonly record struct PrecisionLimitStatus(
     string Message,
     double MarginRatio);
 
+public readonly record struct CoarsePreviewPlan(
+    int Width,
+    int Height,
+    int MaxIterations,
+    DispatchPlan Dispatch);
+
 public readonly record struct DispatchPlan(
     ComputePrecision Precision,
     int TileSize,
@@ -166,6 +172,11 @@ public sealed class MandelbrotCompute : IDisposable
         public required double YMax { get; init; }
         public required double JuliaX { get; init; }
         public required double JuliaY { get; init; }
+        public CoarsePreviewPlan? PreviewPlan { get; init; }
+        public HeightFieldSurface? PreviewSurface { get; set; }
+        public bool PreviewSubmitted { get; set; }
+        public bool PreviewPublished { get; set; }
+        public nint PreviewFence { get; set; }
         public int NextTileX { get; set; }
         public int NextTileY { get; set; }
         public int CurrentPassIndex { get; set; }
@@ -178,6 +189,7 @@ public sealed class MandelbrotCompute : IDisposable
     }
 
     public PrecisionMode CurrentPrecisionMode { get; set; } = PrecisionMode.Auto;
+    public bool EnableCoarsePreview { get; set; }
     public bool IsComputing { get; private set; }
     public bool HasPendingCompute { get; private set; }
     public float ComputeProgress { get; private set; } = 1f;
@@ -386,6 +398,8 @@ public sealed class MandelbrotCompute : IDisposable
     internal int LiveSurfaceCount =>
         (_publishedSurface is { Disposed: false } ? 1 : 0) +
         (_activeJob?.Surface is { Disposed: false } ? 1 : 0) +
+        (_activeJob?.PreviewSurface is { Disposed: false } ? 1 : 0) +
+        (_cachedPreviewSurface is { Disposed: false } ? 1 : 0) +
         _retiredSurfaces.Count +
         _freeSurfaces.Count;
 
@@ -399,6 +413,7 @@ public sealed class MandelbrotCompute : IDisposable
     private nuint _orbitStateCapacityBytes;
 
     private HeightFieldSurface? _publishedSurface;
+    private HeightFieldSurface? _cachedPreviewSurface;
     private ComputeJobState? _activeJob;
     private ulong _nextJobId = 1;
     private bool _disposed;
@@ -574,6 +589,52 @@ public sealed class MandelbrotCompute : IDisposable
         return new DispatchPlan(precision, tileSize, tileCount, iterationsPerPass, passesPerTile, totalPasses, maxWorkUnitsPerPass);
     }
 
+    internal static CoarsePreviewPlan? PlanCoarsePreview(
+        int width,
+        int height,
+        int maxIterations,
+        double centerX,
+        double centerY,
+        double zoom,
+        PrecisionMode precisionMode,
+        DispatchPlan fullPlan,
+        long maxPassWorkUnits = DefaultMaxPassWorkUnits)
+    {
+        if (fullPlan.TotalPasses <= 1 || width < 384 || height < 384)
+            return null;
+
+        int maxDim = Math.Max(width, height);
+        double scale = Math.Min(1.0, 192.0 / maxDim);
+        int prevW = Math.Clamp(((int)Math.Round(width * scale) / WorkgroupSize) * WorkgroupSize, 64, 192);
+        int prevH = Math.Clamp(((int)Math.Round(height * scale) / WorkgroupSize) * WorkgroupSize, 64, 192);
+
+        long weight = fullPlan.Precision switch
+        {
+            ComputePrecision.FP32 => 1L,
+            ComputePrecision.DF64 => 8L,
+            _ => 64L
+        };
+
+        int maxCap = Math.Min(Math.Max(maxIterations, 1), 4096);
+        long rawCap = Math.Max(1L, maxPassWorkUnits) / Math.Max(1L, (long)prevW * prevH * weight);
+        int previewIters = (int)Math.Clamp(rawCap, Math.Min(64, maxCap), Math.Max(Math.Min(64, maxCap), maxCap));
+
+        DispatchPlan previewDispatch = CalculateDispatchPlan(
+            prevW,
+            prevH,
+            previewIters,
+            centerX,
+            centerY,
+            zoom,
+            precisionMode,
+            maxPassWorkUnits);
+
+        if (previewDispatch.TotalPasses != 1)
+            return null;
+
+        return new CoarsePreviewPlan(prevW, prevH, previewIters, previewDispatch);
+    }
+
     /// <summary>
     /// Starts (or restarts) a compute job on an isolated work surface.
     /// Any in-progress job is retired immediately without affecting the currently published display surface.
@@ -588,6 +649,9 @@ public sealed class MandelbrotCompute : IDisposable
         double rangeX = rangeY * aspectRatio;
 
         DispatchPlan plan = PlanDispatch();
+        CoarsePreviewPlan? previewPlan = EnableCoarsePreview
+            ? PlanCoarsePreview(Width, Height, MaxIterations, CenterX, CenterY, Zoom, CurrentPrecisionMode, plan, MaxPassWorkUnits)
+            : null;
         ComputeProgramBinding binding = GetOrCreateProgram(FractalType, plan.Precision);
         HeightFieldSurface workSurface = AcquireWorkSurface(Width, Height);
         workSurface.ClearBounds();
@@ -614,6 +678,7 @@ public sealed class MandelbrotCompute : IDisposable
             YMax = CenterY + rangeY,
             JuliaX = JuliaConstantX,
             JuliaY = JuliaConstantY,
+            PreviewPlan = previewPlan,
             AllocatedBefore = GC.GetTotalAllocatedBytes(false)
         };
 
@@ -644,6 +709,22 @@ public sealed class MandelbrotCompute : IDisposable
 
         long stepStart = Stopwatch.GetTimestamp();
 
+        if (job.PreviewPlan is { } previewPlan && !job.PreviewPublished)
+        {
+            HeightFieldFrame? previewFrame = StepCoarsePreview(job, previewPlan);
+            if (!job.PreviewPublished)
+            {
+                ComputeProgress = 0.02f;
+                return null;
+            }
+
+            if (previewFrame != null)
+            {
+                ComputeProgress = 0.05f;
+                return previewFrame;
+            }
+        }
+
         long waitStart = Stopwatch.GetTimestamp();
         PollJobFences(job);
         job.AccumulatedWaitMs += Stopwatch.GetElapsedTime(waitStart).TotalMilliseconds;
@@ -669,49 +750,17 @@ public sealed class MandelbrotCompute : IDisposable
             _gl.Uniform1(job.Binding.UMaxIterations, job.MaxIterations);
             _gl.Uniform1(job.Binding.UPersistState, job.Plan.PassesPerTile > 1 ? 1 : 0);
 
-            switch (job.Plan.Precision)
-            {
-                case ComputePrecision.FP32:
-                    _gl.Uniform1(job.Binding.UXMin, (float)job.XMin);
-                    _gl.Uniform1(job.Binding.UYMin, (float)job.YMin);
-                    _gl.Uniform1(job.Binding.UXMax, (float)job.XMax);
-                    _gl.Uniform1(job.Binding.UYMax, (float)job.YMax);
-                    if (job.Binding.UJuliaC >= 0)
-                        _gl.Uniform2(job.Binding.UJuliaC, (float)job.JuliaX, (float)job.JuliaY);
-                    break;
-
-                case ComputePrecision.DF64:
-                    double stepX = job.Surface.Width > 1 ? (job.XMax - job.XMin) / (job.Surface.Width - 1) : 0.0;
-                    double stepY = job.Surface.Height > 1 ? (job.YMax - job.YMin) / (job.Surface.Height - 1) : 0.0;
-                    (float xMinHi, float xMinLo) = SplitDouble(job.XMin);
-                    (float yMinHi, float yMinLo) = SplitDouble(job.YMin);
-                    (float stepXHi, float stepXLo) = SplitDouble(stepX);
-                    (float stepYHi, float stepYLo) = SplitDouble(stepY);
-                    _gl.Uniform2(job.Binding.UXMin, xMinHi, xMinLo);
-                    _gl.Uniform2(job.Binding.UYMin, yMinHi, yMinLo);
-                    _gl.Uniform2(job.Binding.UStepX, stepXHi, stepXLo);
-                    _gl.Uniform2(job.Binding.UStepY, stepYHi, stepYLo);
-                    if (job.Binding.UJuliaCX >= 0)
-                    {
-                        (float jxHi, float jxLo) = SplitDouble(job.JuliaX);
-                        _gl.Uniform2(job.Binding.UJuliaCX, jxHi, jxLo);
-                    }
-                    if (job.Binding.UJuliaCY >= 0)
-                    {
-                        (float jyHi, float jyLo) = SplitDouble(job.JuliaY);
-                        _gl.Uniform2(job.Binding.UJuliaCY, jyHi, jyLo);
-                    }
-                    break;
-
-                default:
-                    _gl.Uniform1(job.Binding.UXMin, job.XMin);
-                    _gl.Uniform1(job.Binding.UYMin, job.YMin);
-                    _gl.Uniform1(job.Binding.UXMax, job.XMax);
-                    _gl.Uniform1(job.Binding.UYMax, job.YMax);
-                    if (job.Binding.UJuliaC >= 0)
-                        _gl.Uniform2(job.Binding.UJuliaC, job.JuliaX, job.JuliaY);
-                    break;
-            }
+            BindPrecisionUniforms(
+                job.Binding,
+                job.Plan.Precision,
+                job.Surface.Width,
+                job.Surface.Height,
+                job.XMin,
+                job.XMax,
+                job.YMin,
+                job.YMax,
+                job.JuliaX,
+                job.JuliaY);
 
             while (!job.AllPassesSubmitted &&
                    job.InFlight.Count < maxInFlight &&
@@ -818,7 +867,177 @@ public sealed class MandelbrotCompute : IDisposable
         }
 
         ComputeProgress = Math.Clamp((float)job.CompletedPasses / Math.Max(job.Plan.TotalPasses, 1), 0f, 0.999f);
+        if (job.PreviewPublished)
+            ComputeProgress = Math.Max(ComputeProgress, 0.05f);
+
         return null;
+    }
+
+    private HeightFieldFrame? StepCoarsePreview(ComputeJobState job, CoarsePreviewPlan previewPlan)
+    {
+        if (!job.PreviewSubmitted)
+        {
+            long submitStart = Stopwatch.GetTimestamp();
+            ComputeProgramBinding previewBinding = GetOrCreateProgram(job.FractalType, previewPlan.Dispatch.Precision);
+            HeightFieldSurface previewSurface = AcquirePreviewSurface(previewPlan.Width, previewPlan.Height);
+            previewSurface.ClearBounds();
+            job.PreviewSurface = previewSurface;
+
+            _gl.BindBufferBase(BufferTargetARB.ShaderStorageBuffer, 1, previewSurface.BoundsBuffer);
+            _gl.BindImageTexture(0, previewSurface.HeightTexture, 0, false, 0, GLEnum.WriteOnly, GLEnum.R32f);
+            _gl.UseProgram(previewBinding.Handle);
+            _gl.Uniform1(previewBinding.UWidth, previewPlan.Width);
+            _gl.Uniform1(previewBinding.UHeight, previewPlan.Height);
+            _gl.Uniform1(previewBinding.UMaxIterations, previewPlan.MaxIterations);
+            _gl.Uniform1(previewBinding.UPersistState, 0);
+
+            BindPrecisionUniforms(
+                previewBinding,
+                previewPlan.Dispatch.Precision,
+                previewPlan.Width,
+                previewPlan.Height,
+                job.XMin,
+                job.XMax,
+                job.YMin,
+                job.YMax,
+                job.JuliaX,
+                job.JuliaY);
+
+            _gl.Uniform2(previewBinding.UTileOffset, 0, 0);
+            _gl.Uniform2(previewBinding.UTileMax, previewPlan.Width, previewPlan.Height);
+            _gl.Uniform1(previewBinding.UTileWidth, previewPlan.Width);
+            _gl.Uniform1(previewBinding.UPassStartIteration, 0);
+            _gl.Uniform1(previewBinding.UPassEndIteration, previewPlan.MaxIterations);
+
+            uint numGroupsX = (uint)((previewPlan.Width + WorkgroupSize - 1) / WorkgroupSize);
+            uint numGroupsY = (uint)((previewPlan.Height + WorkgroupSize - 1) / WorkgroupSize);
+
+            bool queryStarted = _timerQueries?.Begin(job.JobId, GpuTimingCategory.Compute) ?? false;
+            _gl.DispatchCompute(numGroupsX, numGroupsY, 1);
+            if (queryStarted)
+                _timerQueries!.End();
+
+            job.PreviewFence = _gl.FenceSync(SyncCondition.SyncGpuCommandsComplete, (SyncBehaviorFlags)0);
+            _gl.Flush();
+            job.PreviewSubmitted = true;
+            job.AccumulatedSubmitMs += Stopwatch.GetElapsedTime(submitStart).TotalMilliseconds;
+            return null;
+        }
+
+        if (job.PreviewFence != 0)
+        {
+            long waitStart = Stopwatch.GetTimestamp();
+            GLEnum status = _gl.ClientWaitSync(job.PreviewFence, (SyncObjectMask)0, 0);
+            job.AccumulatedWaitMs += Stopwatch.GetElapsedTime(waitStart).TotalMilliseconds;
+            if (status != GLEnum.AlreadySignaled && status != GLEnum.ConditionSatisfied)
+                return null;
+
+            _gl.DeleteSync(job.PreviewFence);
+            job.PreviewFence = 0;
+        }
+
+        HeightFieldSurface? surface = job.PreviewSurface;
+        job.PreviewSurface = null;
+        job.PreviewPublished = true;
+        if (surface == null)
+            return null;
+
+        _gl.MemoryBarrier(
+            MemoryBarrierMask.ShaderImageAccessBarrierBit |
+            MemoryBarrierMask.TextureFetchBarrierBit |
+            MemoryBarrierMask.ShaderStorageBarrierBit);
+
+        if (_publishedSurface != null)
+        {
+            nint retireFence = _gl.FenceSync(SyncCondition.SyncGpuCommandsComplete, (SyncBehaviorFlags)0);
+            _gl.Flush();
+            _retiredSurfaces.Add(new RetiredSurface(_publishedSurface, retireFence));
+        }
+
+        _publishedSurface = surface;
+
+        var previewFrame = new HeightFieldFrame(
+            null,
+            surface.Width,
+            surface.Height,
+            job.PrecisionStatus,
+            job.AccumulatedSubmitMs,
+            job.AccumulatedWaitMs,
+            0.0,
+            0)
+        {
+            JobId = job.JobId,
+            FractalType = job.FractalType,
+            CenterX = job.CenterX,
+            CenterY = job.CenterY,
+            Zoom = job.Zoom,
+            MaxIterations = previewPlan.MaxIterations,
+            TextureHandle = surface.HeightTexture,
+            BoundsBufferHandle = surface.BoundsBuffer,
+            IsPreview = true,
+            IsComplete = false,
+            Progress = 0.05f
+        };
+
+        PublishedFrame = previewFrame;
+        return previewFrame;
+    }
+
+    private void BindPrecisionUniforms(
+        ComputeProgramBinding binding,
+        ComputePrecision precision,
+        int width,
+        int height,
+        double xMin,
+        double xMax,
+        double yMin,
+        double yMax,
+        double juliaX,
+        double juliaY)
+    {
+        switch (precision)
+        {
+            case ComputePrecision.FP32:
+                _gl.Uniform1(binding.UXMin, (float)xMin);
+                _gl.Uniform1(binding.UYMin, (float)yMin);
+                _gl.Uniform1(binding.UXMax, (float)xMax);
+                _gl.Uniform1(binding.UYMax, (float)yMax);
+                if (binding.UJuliaC >= 0)
+                    _gl.Uniform2(binding.UJuliaC, (float)juliaX, (float)juliaY);
+                break;
+
+            case ComputePrecision.DF64:
+                double stepX = width > 1 ? (xMax - xMin) / (width - 1) : 0.0;
+                double stepY = height > 1 ? (yMax - yMin) / (height - 1) : 0.0;
+                (float xMinHi, float xMinLo) = SplitDouble(xMin);
+                (float yMinHi, float yMinLo) = SplitDouble(yMin);
+                (float stepXHi, float stepXLo) = SplitDouble(stepX);
+                (float stepYHi, float stepYLo) = SplitDouble(stepY);
+                _gl.Uniform2(binding.UXMin, xMinHi, xMinLo);
+                _gl.Uniform2(binding.UYMin, yMinHi, yMinLo);
+                _gl.Uniform2(binding.UStepX, stepXHi, stepXLo);
+                _gl.Uniform2(binding.UStepY, stepYHi, stepYLo);
+                if (binding.UJuliaCX >= 0)
+                {
+                    (float jxHi, float jxLo) = SplitDouble(juliaX);
+                    _gl.Uniform2(binding.UJuliaCX, jxHi, jxLo);
+                }
+                if (binding.UJuliaCY >= 0)
+                {
+                    (float jyHi, float jyLo) = SplitDouble(juliaY);
+                    _gl.Uniform2(binding.UJuliaCY, jyHi, jyLo);
+                }
+                break;
+
+            default:
+                _gl.Uniform1(binding.UXMin, xMin);
+                _gl.Uniform1(binding.UYMin, yMin);
+                _gl.Uniform1(binding.UXMax, xMax);
+                _gl.Uniform1(binding.UYMax, yMax);
+                if (binding.UJuliaC >= 0)
+                    _gl.Uniform2(binding.UJuliaC, juliaX, juliaY);
+                break;
+        }
     }
 
     /// <summary>
@@ -830,7 +1049,7 @@ public sealed class MandelbrotCompute : IDisposable
         while (true)
         {
             HeightFieldFrame? frame = StepCompute(double.MaxValue);
-            if (frame != null)
+            if (frame != null && frame.IsComplete)
                 return frame;
 
             Thread.Sleep(0);
@@ -930,6 +1149,23 @@ public sealed class MandelbrotCompute : IDisposable
             _gl.Flush();
         }
 
+        if (job.PreviewSurface != null)
+        {
+            nint previewRetireFence = job.PreviewFence != 0
+                ? job.PreviewFence
+                : _gl.FenceSync(SyncCondition.SyncGpuCommandsComplete, (SyncBehaviorFlags)0);
+            if (job.PreviewFence == 0)
+                _gl.Flush();
+            job.PreviewFence = 0;
+            _retiredSurfaces.Add(new RetiredSurface(job.PreviewSurface, previewRetireFence));
+            job.PreviewSurface = null;
+        }
+        else if (job.PreviewFence != 0)
+        {
+            _gl.DeleteSync(job.PreviewFence);
+            job.PreviewFence = 0;
+        }
+
         _retiredSurfaces.Add(new RetiredSurface(job.Surface, retireFence));
     }
 
@@ -954,11 +1190,31 @@ public sealed class MandelbrotCompute : IDisposable
             {
                 _freeSurfaces.Push(retired.Surface);
             }
+            else if (retired.Surface.Width <= 192 && retired.Surface.Height <= 192)
+            {
+                _cachedPreviewSurface?.Dispose();
+                _cachedPreviewSurface = retired.Surface;
+            }
             else
             {
                 retired.Surface.Dispose();
             }
         }
+    }
+
+    private HeightFieldSurface AcquirePreviewSurface(int width, int height)
+    {
+        if (_cachedPreviewSurface != null)
+        {
+            HeightFieldSurface cached = _cachedPreviewSurface;
+            _cachedPreviewSurface = null;
+            if (cached.Width == width && cached.Height == height)
+                return cached;
+
+            cached.Dispose();
+        }
+
+        return new HeightFieldSurface(_gl, width, height);
     }
 
     private HeightFieldSurface AcquireWorkSurface(int width, int height)
@@ -1015,6 +1271,10 @@ public sealed class MandelbrotCompute : IDisposable
             foreach (InFlightPass pass in _activeJob.InFlight)
                 _gl.DeleteSync(pass.Fence);
 
+            if (_activeJob.PreviewFence != 0)
+                _gl.DeleteSync(_activeJob.PreviewFence);
+            _activeJob.PreviewSurface?.Dispose();
+
             _activeJob.InFlight.Clear();
             _activeJob.Surface.Dispose();
             _activeJob = null;
@@ -1030,6 +1290,9 @@ public sealed class MandelbrotCompute : IDisposable
 
         while (_freeSurfaces.Count > 0)
             _freeSurfaces.Pop().Dispose();
+
+        _cachedPreviewSurface?.Dispose();
+        _cachedPreviewSurface = null;
 
         _publishedSurface?.Dispose();
         _publishedSurface = null;

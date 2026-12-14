@@ -821,6 +821,99 @@ public sealed class GpuHardwareTests
         });
     }
 
+    [TestMethod]
+    public void TwoStageCoarsePreview_PublishesIsolatedPreviewThenRefinesAndCancelsCleanly()
+    {
+        GpuTestRunner.Run((gl, _, _) =>
+        {
+            using var compute = new MandelbrotCompute(gl, 768, 768) { EnableCoarsePreview = true };
+
+            FractalPreset overview = FractalCatalog.Definitions[0].Presets[0];
+            compute.FractalType = FractalKind.Mandelbrot;
+            compute.CenterX = overview.CenterX;
+            compute.CenterY = overview.CenterY;
+            compute.Zoom = overview.Zoom;
+            compute.MaxIterations = overview.Iterations;
+            compute.CurrentPrecisionMode = PrecisionMode.Auto;
+            HeightFieldFrame overviewFrame = compute.Compute();
+            Assert.IsFalse(overviewFrame.IsPreview);
+            Assert.IsTrue(overviewFrame.IsComplete);
+
+            // Start a heavy multi-pass job and verify Stage 1 coarse preview publishes before Stage 2 finishes
+            FractalPreset preset6 = FractalCatalog.Definitions[0].Presets[5];
+            compute.CenterX = preset6.CenterX;
+            compute.CenterY = preset6.CenterY;
+            compute.Zoom = preset6.Zoom;
+            compute.MaxIterations = 16_384;
+            compute.CurrentPrecisionMode = PrecisionMode.ForceFP64;
+
+            ulong jobId = compute.BeginCompute();
+            HeightFieldFrame? previewFrame = null;
+            for (int step = 0; step < 50 && previewFrame == null; step++)
+            {
+                previewFrame = compute.StepCompute(12.0);
+                if (previewFrame == null)
+                    Thread.Sleep(2);
+            }
+
+            Assert.IsNotNull(previewFrame, "Expected Stage 1 coarse preview frame to publish cleanly.");
+            Assert.IsTrue(previewFrame.IsPreview);
+            Assert.IsFalse(previewFrame.IsComplete);
+            Assert.AreEqual(jobId, previewFrame.JobId);
+            Assert.AreNotEqual(overviewFrame.TextureHandle, previewFrame.TextureHandle);
+            Assert.IsTrue(previewFrame.Width >= 64 && previewFrame.Width <= 192);
+
+            // Pump Stage 2 to completion and verify full-resolution replacement
+            HeightFieldFrame? fullFrame = null;
+            for (int step = 0; step < 2000 && fullFrame == null; step++)
+            {
+                HeightFieldFrame? result = compute.StepCompute(12.0);
+                if (result != null)
+                {
+                    Assert.IsTrue(result.IsComplete);
+                    Assert.IsFalse(result.IsPreview);
+                    fullFrame = result;
+                }
+                else
+                {
+                    Thread.Sleep(1);
+                }
+            }
+
+            Assert.IsNotNull(fullFrame, "Expected Stage 2 full-resolution frame to complete.");
+            Assert.AreEqual(768, fullFrame.Width);
+            Assert.AreEqual(768, fullFrame.Height);
+            Assert.AreEqual(jobId, fullFrame.JobId);
+
+            // Repeated cancellations mid-preview / mid-stage-2 stabilize live GL surface count
+            for (int cycle = 0; cycle < 6; cycle++)
+            {
+                compute.CenterX = preset6.CenterX;
+                compute.CenterY = preset6.CenterY;
+                compute.Zoom = preset6.Zoom;
+                compute.MaxIterations = 50_000_000;
+                compute.CurrentPrecisionMode = PrecisionMode.ForceFP64;
+                compute.BeginCompute();
+                compute.StepCompute(12.0);
+                Thread.Sleep(2);
+                compute.StepCompute(12.0);
+
+                compute.CenterX = overview.CenterX;
+                compute.CenterY = overview.CenterY;
+                compute.Zoom = overview.Zoom;
+                compute.MaxIterations = overview.Iterations;
+                compute.CurrentPrecisionMode = PrecisionMode.Auto;
+                HeightFieldFrame recovered = compute.Compute();
+                Assert.IsTrue(recovered.IsComplete);
+            }
+
+            gl.Finish();
+            compute.StepCompute(0);
+            Assert.IsTrue(compute.LiveSurfaceCount <= 5, $"Surface count did not stabilize: {compute.LiveSurfaceCount}");
+            Assert.AreEqual(GLEnum.NoError, gl.GetError());
+        });
+    }
+
     private static void AssertMatchesCpuReference(
         string label,
         CpuFractalResult cpu,

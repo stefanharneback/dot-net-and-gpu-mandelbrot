@@ -352,4 +352,55 @@ public sealed class ComputeAndIterationTests
         Assert.AreEqual(6.25, tracker.Latest.ComputeGpuMs, 1e-6);
         Assert.AreEqual(1.75, tracker.Latest.DrawGpuMs, 1e-6);
     }
+
+    [TestMethod]
+    public void PlanCoarsePreview_OnlyTriggersOnHeavyMultiPassJobsAndFitsSinglePass()
+    {
+        // Fast single-pass overview does not trigger coarse preview
+        DispatchPlan fastPlan = MandelbrotCompute.CalculateDispatchPlan(768, 768, 256, -0.5, 0.0, 1.0, PrecisionMode.Auto);
+        Assert.IsNull(MandelbrotCompute.PlanCoarsePreview(768, 768, 256, -0.5, 0.0, 1.0, PrecisionMode.Auto, fastPlan));
+
+        // Heavy multi-pass FP64 job at 1024x1024 triggers a single-pass <= 192px preview
+        DispatchPlan heavyPlan = MandelbrotCompute.CalculateDispatchPlan(1024, 1024, 16_384, -0.743644786, 0.1318252536, 2_500_000.0, PrecisionMode.ForceFP64);
+        Assert.IsTrue(heavyPlan.TotalPasses > 1);
+
+        CoarsePreviewPlan? preview = MandelbrotCompute.PlanCoarsePreview(
+            1024,
+            1024,
+            16_384,
+            -0.743644786,
+            0.1318252536,
+            2_500_000.0,
+            PrecisionMode.ForceFP64,
+            heavyPlan);
+
+        Assert.IsNotNull(preview);
+        Assert.AreEqual(192, preview.Value.Width);
+        Assert.AreEqual(192, preview.Value.Height);
+        Assert.AreEqual(1, preview.Value.Dispatch.TotalPasses);
+        Assert.IsTrue(preview.Value.MaxIterations >= 64 && preview.Value.MaxIterations <= 4096);
+    }
+
+    [TestMethod]
+    public void AsyncMetricsTracker_PreservesPreviewFirstFrameLatencyAcrossFinalPublication()
+    {
+        var tracker = new AsyncMetricsTracker();
+        long freq = Stopwatch.Frequency;
+
+        tracker.RecordPendingInput(1000);
+        tracker.OnJobStarted(5, 1000);
+
+        // Preview publishes quickly at +5ms and renders at +8ms
+        tracker.OnPreviewPublished(5, 1000 + freq / 200);
+        tracker.OnFrameRendered(5, drawCpuSubmitMs: 0.3, nowTimestamp: 1000 + (freq * 8) / 1000);
+        double previewFirstFrameMs = tracker.Latest.FirstFrameLatencyMs;
+        Assert.IsTrue(previewFirstFrameMs >= 7.5 && previewFirstFrameMs < 20.0);
+
+        // Final full-resolution job finishes at +120ms and renders at +125ms
+        tracker.OnJobPublished(5, cpuSubmitMs: 2.0, cpuWaitMs: 0.5, gridBuildMs: 0.0, allocatedBytes: 512, nowTimestamp: 1000 + (freq * 120) / 1000);
+        tracker.OnFrameRendered(5, drawCpuSubmitMs: 0.4, nowTimestamp: 1000 + (freq * 125) / 1000);
+
+        Assert.AreEqual(previewFirstFrameMs, tracker.Latest.FirstFrameLatencyMs, 1e-6);
+        Assert.IsTrue(tracker.Latest.CompletionLatencyMs >= 119.0);
+    }
 }
