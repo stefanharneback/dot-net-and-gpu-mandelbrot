@@ -10,7 +10,7 @@ internal static class GpuTestRunner
 {
     public sealed record GpuContextInfo(string Vendor, string Renderer, string Version);
 
-    public static void Run(Action<GL, IWindow, GpuContextInfo> action, int samples = 0)
+    public static void Run(Action<GL, IWindow, GpuContextInfo> action, int samples = 0, int width = 64, int height = 64)
     {
         if (string.Equals(Environment.GetEnvironmentVariable("MANDELBROTGPU_SKIP_GPU_TESTS"), "1", StringComparison.Ordinal))
             Assert.Inconclusive("Skipped GPU test because MANDELBROTGPU_SKIP_GPU_TESTS=1.");
@@ -25,7 +25,7 @@ internal static class GpuTestRunner
             try
             {
                 var options = WindowOptions.Default;
-                options.Size = new Vector2D<int>(64, 64);
+                options.Size = new Vector2D<int>(width, height);
                 options.Title = "MandelbrotGpu Hardware Test Host";
                 options.IsVisible = false;
                 options.ShouldSwapAutomatically = false;

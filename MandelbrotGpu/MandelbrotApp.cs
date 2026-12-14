@@ -190,6 +190,19 @@ public sealed class MandelbrotApp : IDisposable
 
     internal Camera ActiveCamera => _camera;
 
+    internal (int TileCount, int PassesPerTile) LastDispatchShape =>
+        (_compute?.LastTileCount ?? 0, _compute?.LastPassesPerTile ?? 0);
+
+    internal void QueueTestTerrainPick(Vector2 mousePos, double zoomFactor = 1.0) =>
+        _pendingTerrainPick = new PendingTerrainPick(mousePos, zoomFactor);
+
+    internal void TriggerTestResize(int width, int height)
+    {
+        if (_window != null)
+            _window.Size = new Vector2D<int>(width, height);
+        OnResize(new Vector2D<int>(width, height));
+    }
+
     internal void SetSyntheticHeldKey(Key key, bool held)
     {
         if (held)
@@ -349,6 +362,11 @@ public sealed class MandelbrotApp : IDisposable
 
         if (enableInput)
             _input = _window.CreateInput();
+
+        int initialFbW = _window.FramebufferSize.X > 0 ? _window.FramebufferSize.X : _window.Size.X;
+        int initialFbH = _window.FramebufferSize.Y > 0 ? _window.FramebufferSize.Y : _window.Size.Y;
+        if (initialFbW > 0 && initialFbH > 0)
+            _gl.Viewport(0, 0, (uint)initialFbW, (uint)initialFbH);
 
         _gl.Enable(EnableCap.DepthTest);
         _gl.Enable(EnableCap.Blend);
@@ -974,7 +992,8 @@ public sealed class MandelbrotApp : IDisposable
             CaptureFramebufferScreenshot();
         }
 
-        if (!_performanceSettings.VSyncEnabled &&
+        if (_ownsWindowResources &&
+            !_performanceSettings.VSyncEnabled &&
             !_needsRecompute &&
             !(_compute?.HasPendingCompute ?? false) &&
             !_iterationController.JuliaAnimationEnabled &&

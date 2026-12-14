@@ -3,6 +3,7 @@ using System.IO;
 using System.Numerics;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Silk.NET.OpenGL;
+using Silk.NET.Windowing;
 using SilkKey = Silk.NET.Input.Key;
 
 namespace MandelbrotGpu.Tests;
@@ -1515,6 +1516,299 @@ public sealed class GpuHardwareTests
             if (Directory.Exists(tempDir))
                 Directory.Delete(tempDir, recursive: true);
         }
+    }
+
+    [TestMethod]
+    public void PerfProposal_MatchedBaselineBenchmark()
+    {
+        GpuTestRunner.Run((gl, window, gpuInfo) =>
+        {
+            int fbW = window.FramebufferSize.X > 0 ? window.FramebufferSize.X : window.Size.X;
+            int fbH = window.FramebufferSize.Y > 0 ? window.FramebufferSize.Y : window.Size.Y;
+            Assert.IsTrue(fbW >= 640 && fbH >= 360, $"Expected representative framebuffer, got {fbW}x{fbH}.");
+
+            Console.WriteLine(
+                $"[Matched Benchmark] GPU={gpuInfo.Renderer} | Driver={gpuInfo.Version} | " +
+                $"Window={window.Size.X}x{window.Size.Y} | ActualFB={fbW}x{fbH} | MSAA=4x | VSync=OFF");
+
+            using var app = new MandelbrotApp();
+            app.InitializeHeadless(gl, window);
+            if (app.CurrentPerformanceSettings.VSyncEnabled)
+                app.DispatchTestCommand(SilkKey.V);
+
+            static double Percentile(List<double> values, double percentile)
+            {
+                if (values.Count == 0)
+                    return 0.0;
+
+                double[] sorted = values.ToArray();
+                Array.Sort(sorted);
+                double index = (sorted.Length - 1) * percentile;
+                int lo = (int)Math.Floor(index);
+                int hi = (int)Math.Ceiling(index);
+                if (lo == hi)
+                    return sorted[lo];
+                double t = index - lo;
+                return sorted[lo] * (1.0 - t) + sorted[hi] * t;
+            }
+
+            static (double MedianDrawMs, double P95DrawMs, double MeanDrawMs) MeasureSettledDrawGpuMs(
+                MandelbrotApp appInstance,
+                GL glContext,
+                int warmupFrames = 6,
+                int measuredFrames = 30)
+            {
+                for (int i = 0; i < warmupFrames; i++)
+                {
+                    appInstance.StepHeadlessFrame(1.0 / 60.0);
+                    glContext.Finish();
+                }
+
+                var samples = new List<double>(measuredFrames);
+                for (int i = 0; i < measuredFrames; i++)
+                {
+                    appInstance.StepHeadlessFrame(1.0 / 60.0);
+                    glContext.Finish();
+                    PerformanceMetrics m = appInstance.LatestPerformanceMetrics;
+                    if (!m.DrawGpuMsPending && m.DrawGpuMs > 0.0)
+                        samples.Add(m.DrawGpuMs);
+                }
+
+                return (Percentile(samples, 0.5), Percentile(samples, 0.95), samples.Count > 0 ? samples.Average() : 0.0);
+            }
+
+            static (double PreviewMs, double CompleteMs, double ComputeGpuMs, int Steps, int Tiles, int PassesPerTile, double GpuUtilPct)
+                RunComputeBenchmark(MandelbrotApp appInstance, IWindow hostWindow, double paceMs)
+            {
+                ulong initialJobId = appInstance.CurrentDisplayedFrame?.JobId ?? 0;
+                long startTs = Stopwatch.GetTimestamp();
+                double previewMs = -1.0;
+                int steps = 0;
+                double frameDt = paceMs > 0.0 ? paceMs / 1000.0 : 1.0 / 60.0;
+
+                while (Stopwatch.GetElapsedTime(startTs).TotalSeconds < 25.0)
+                {
+                    long stepStart = Stopwatch.GetTimestamp();
+                    steps++;
+                    appInstance.StepHeadlessFrame(frameDt);
+                    hostWindow.SwapBuffers();
+
+                    HeightFieldFrame? displayed = appInstance.CurrentDisplayedFrame;
+                    if (previewMs < 0.0 && displayed != null && displayed.JobId != initialJobId && displayed.IsPreview)
+                        previewMs = Stopwatch.GetElapsedTime(startTs).TotalMilliseconds;
+
+                    HudSnapshot snap = appInstance.GetHudSnapshot();
+                    if (!snap.IsComputing && displayed is { IsComplete: true } && displayed.JobId != initialJobId)
+                    {
+                        double completeMs = Stopwatch.GetElapsedTime(startTs).TotalMilliseconds;
+                        if (previewMs < 0.0)
+                            previewMs = completeMs;
+
+                        // Pump briefly so async compute GL_TIME_ELAPSED queries drain completely.
+                        double computeGpuMs = snap.Metrics.ComputeGpuMs;
+                        for (int q = 0; q < 20; q++)
+                        {
+                            appInstance.StepHeadlessFrame(1.0 / 120.0);
+                            hostWindow.SwapBuffers();
+                            computeGpuMs = appInstance.LatestPerformanceMetrics.ComputeGpuMs;
+                            if (computeGpuMs > 0.0)
+                                break;
+                        }
+
+                        (int tiles, int passesPerTile) = appInstance.LastDispatchShape;
+                        double gpuUtilPct = completeMs > 0.0 ? Math.Clamp(100.0 * computeGpuMs / completeMs, 0.0, 100.0) : 0.0;
+                        return (previewMs, completeMs, computeGpuMs, steps, tiles, passesPerTile, gpuUtilPct);
+                    }
+
+                    if (paceMs > 0.0)
+                    {
+                        double elapsedMs = Stopwatch.GetElapsedTime(stepStart).TotalMilliseconds;
+                        int sleepMs = (int)Math.Floor(paceMs - elapsedMs);
+                        if (sleepMs > 0)
+                            Thread.Sleep(sleepMs);
+                    }
+                }
+
+                Assert.Fail($"Timed out waiting for compute completion in matched benchmark after {steps} steps.");
+                return default;
+            }
+
+            static (double FrameP95Ms, double FrameMedianMs, double DrawMedianMs, double DrawP95Ms, int Previews, int Frames, int MinMesh, int MaxMesh)
+                RunNavBenchmark(MandelbrotApp appInstance, IWindow hostWindow, bool orbitDuringNav, double durationMs = 1000.0, int minFrames = 90)
+            {
+                ulong lastJobId = appInstance.CurrentDisplayedFrame?.JobId ?? 0;
+                int previews = 0;
+                int minMesh = int.MaxValue;
+                int maxMesh = 0;
+                var frameIntervals = new List<double>(256);
+                var drawSamples = new List<double>(256);
+
+                appInstance.SetSyntheticHeldKey(SilkKey.D, true);
+                long benchStartTs = Stopwatch.GetTimestamp();
+                long prevTs = benchStartTs;
+                int frames = 0;
+                while (frames < minFrames || Stopwatch.GetElapsedTime(benchStartTs).TotalMilliseconds < durationMs)
+                {
+                    long nowTs = Stopwatch.GetTimestamp();
+                    double rawDt = Stopwatch.GetElapsedTime(prevTs, nowTs).TotalSeconds;
+                    prevTs = nowTs;
+                    double dt = frames == 0 ? 1.0 / 60.0 : Math.Clamp(rawDt, 0.001, 0.05);
+
+                    if (orbitDuringNav)
+                        appInstance.ActiveCamera.Orbit(0.4f, 0.05f);
+
+                    appInstance.StepHeadlessFrame(dt);
+                    hostWindow.SwapBuffers();
+
+                    double intervalMs = Stopwatch.GetElapsedTime(nowTs).TotalMilliseconds;
+                    frameIntervals.Add(intervalMs);
+                    frames++;
+
+                    HeightFieldFrame? cur = appInstance.CurrentDisplayedFrame;
+                    if (cur != null && cur.JobId != lastJobId && cur.IsPreview)
+                    {
+                        lastJobId = cur.JobId;
+                        previews++;
+                    }
+
+                    int activeMesh = appInstance.RenderMeshResolution;
+                    if (activeMesh < minMesh) minMesh = activeMesh;
+                    if (activeMesh > maxMesh) maxMesh = activeMesh;
+
+                    PerformanceMetrics m = appInstance.LatestPerformanceMetrics;
+                    if (!m.DrawGpuMsPending && m.DrawGpuMs > 0.0)
+                        drawSamples.Add(m.DrawGpuMs);
+                }
+
+                appInstance.SetSyntheticHeldKey(SilkKey.D, false);
+                RunComputeBenchmark(appInstance, hostWindow, paceMs: 0.0);
+
+                return (
+                    Percentile(frameIntervals, 0.95),
+                    Percentile(frameIntervals, 0.5),
+                    Percentile(drawSamples, 0.5),
+                    Percentile(drawSamples, 0.95),
+                    previews,
+                    frames,
+                    minMesh,
+                    maxMesh);
+            }
+
+            static void PerturbCenterBeforePreset6(MandelbrotApp appInstance)
+            {
+                appInstance.SetSyntheticHeldKey(SilkKey.D, true);
+                appInstance.StepHeadlessFrame(1.0 / 60.0);
+                appInstance.SetSyntheticHeldKey(SilkKey.D, false);
+            }
+
+            // 1. Default Overview (Latency 768x768, Auto=FP32)
+            for (int q = 0; q < 10; q++)
+            {
+                app.StepHeadlessFrame(1.0 / 60.0);
+                gl.Finish();
+            }
+            PerformanceMetrics coldOverview = app.LatestPerformanceMetrics;
+            var ovDraw3D = MeasureSettledDrawGpuMs(app, gl);
+            app.DispatchTestCommand(SilkKey.Space);
+            var ovDraw2D = MeasureSettledDrawGpuMs(app, gl);
+            app.DispatchTestCommand(SilkKey.Space);
+            app.DispatchTestCommand(SilkKey.Number2);
+            RunComputeBenchmark(app, window, paceMs: 0.0);
+            app.DispatchTestCommand(SilkKey.R);
+            var warmOverview = RunComputeBenchmark(app, window, paceMs: 0.0);
+
+            Console.WriteLine(
+                $"[Matched Overview] Latency {app.ComputeResolution}x{app.ComputeResolution} Auto(FP32) | " +
+                $"ColdCompletion={coldOverview.CompletionLatencyMs:F2} ms | ColdComputeGPU={coldOverview.ComputeGpuMs:F2} ms | " +
+                $"WarmComplete={warmOverview.CompleteMs:F2} ms | WarmComputeGPU={warmOverview.ComputeGpuMs:F2} ms | " +
+                $"Draw3DMedian={ovDraw3D.MedianDrawMs:F3} ms (P95={ovDraw3D.P95DrawMs:F3} ms) | " +
+                $"Draw2DMedian={ovDraw2D.MedianDrawMs:F3} ms (P95={ovDraw2D.P95DrawMs:F3} ms)");
+
+            // 2. Switch to Quality + VSync OFF + Preset 6 (2048x2048, Auto -> DF64)
+            while (app.CurrentPerformanceSettings.Profile != PerformanceProfile.Quality)
+                app.DispatchTestCommand(SilkKey.N);
+            if (app.CurrentPerformanceSettings.VSyncEnabled)
+                app.DispatchTestCommand(SilkKey.V);
+
+            app.DispatchTestCommand(SilkKey.Number6);
+            var qAutoCold = RunComputeBenchmark(app, window, paceMs: 0.0);
+
+            PerturbCenterBeforePreset6(app);
+            app.DispatchTestCommand(SilkKey.Number6);
+            var qAutoWarmUncapped = RunComputeBenchmark(app, window, paceMs: 0.0);
+
+            PerturbCenterBeforePreset6(app);
+            app.DispatchTestCommand(SilkKey.Number6);
+            var qAutoWarm60Hz = RunComputeBenchmark(app, window, paceMs: 16.67);
+
+            Console.WriteLine(
+                $"[Matched Quality Preset6 Auto(DF64)] ColdUncapped: Preview={qAutoCold.PreviewMs:F1} ms | Complete={qAutoCold.CompleteMs:F1} ms | " +
+                $"ComputeGPU={qAutoCold.ComputeGpuMs:F2} ms | Steps={qAutoCold.Steps} | Tiles={qAutoCold.Tiles}x{qAutoCold.PassesPerTile} | GpuUtil={qAutoCold.GpuUtilPct:F1}%");
+            Console.WriteLine(
+                $"[Matched Quality Preset6 Auto(DF64)] WarmUncapped: Preview={qAutoWarmUncapped.PreviewMs:F1} ms | Complete={qAutoWarmUncapped.CompleteMs:F1} ms | " +
+                $"ComputeGPU={qAutoWarmUncapped.ComputeGpuMs:F2} ms | Steps={qAutoWarmUncapped.Steps} | GpuUtil={qAutoWarmUncapped.GpuUtilPct:F1}%");
+            Console.WriteLine(
+                $"[Matched Quality Preset6 Auto(DF64)] Warm60HzPaced: Preview={qAutoWarm60Hz.PreviewMs:F1} ms | Complete={qAutoWarm60Hz.CompleteMs:F1} ms | " +
+                $"ComputeGPU={qAutoWarm60Hz.ComputeGpuMs:F2} ms | Steps={qAutoWarm60Hz.Steps} | GpuUtil={qAutoWarm60Hz.GpuUtilPct:F1}%");
+
+            // 3. Quality Preset 6 Forced FP64 (Cold + Warm Uncapped + Warm 60Hz)
+            while (app.CurrentPrecisionMode != PrecisionMode.ForceFP64)
+                app.DispatchTestCommand(SilkKey.M);
+            var qFp64Cold = RunComputeBenchmark(app, window, paceMs: 0.0);
+
+            PerturbCenterBeforePreset6(app);
+            app.DispatchTestCommand(SilkKey.Number6);
+            var qFp64WarmUncapped = RunComputeBenchmark(app, window, paceMs: 0.0);
+
+            PerturbCenterBeforePreset6(app);
+            app.DispatchTestCommand(SilkKey.Number6);
+            var qFp64Warm60Hz = RunComputeBenchmark(app, window, paceMs: 16.67);
+
+            Console.WriteLine(
+                $"[Matched Quality Preset6 ForcedFP64] ColdUncapped: Preview={qFp64Cold.PreviewMs:F1} ms | Complete={qFp64Cold.CompleteMs:F1} ms | " +
+                $"ComputeGPU={qFp64Cold.ComputeGpuMs:F2} ms | Steps={qFp64Cold.Steps} | Tiles={qFp64Cold.Tiles}x{qFp64Cold.PassesPerTile} | GpuUtil={qFp64Cold.GpuUtilPct:F1}%");
+            Console.WriteLine(
+                $"[Matched Quality Preset6 ForcedFP64] WarmUncapped: Preview={qFp64WarmUncapped.PreviewMs:F1} ms | Complete={qFp64WarmUncapped.CompleteMs:F1} ms | " +
+                $"ComputeGPU={qFp64WarmUncapped.ComputeGpuMs:F2} ms | Steps={qFp64WarmUncapped.Steps} | GpuUtil={qFp64WarmUncapped.GpuUtilPct:F1}%");
+            Console.WriteLine(
+                $"[Matched Quality Preset6 ForcedFP64] Warm60HzPaced: Preview={qFp64Warm60Hz.PreviewMs:F1} ms | Complete={qFp64Warm60Hz.CompleteMs:F1} ms | " +
+                $"ComputeGPU={qFp64Warm60Hz.ComputeGpuMs:F2} ms | Steps={qFp64Warm60Hz.Steps} | GpuUtil={qFp64Warm60Hz.GpuUtilPct:F1}%");
+
+            // Restore Auto DF64 Preset 6
+            while (app.CurrentPrecisionMode != PrecisionMode.Auto)
+                app.DispatchTestCommand(SilkKey.M);
+            app.DispatchTestCommand(SilkKey.Number6);
+            RunComputeBenchmark(app, window, paceMs: 0.0);
+
+            // 4. Settled + Continuous Navigation in 3D & 2D Top-Down (Quality Preset 6 DF64, Shading=Full for before/after parity)
+            while (app.CurrentPerformanceSettings.ShadingMode != ShadingMode.Full)
+                app.DispatchTestCommand(SilkKey.L);
+
+            var settled3D = MeasureSettledDrawGpuMs(app, gl);
+            int settledMesh3D = app.RenderMeshResolution;
+            var nav3D = RunNavBenchmark(app, window, orbitDuringNav: true);
+
+            app.DispatchTestCommand(SilkKey.Number6);
+            RunComputeBenchmark(app, window, paceMs: 0.0);
+            app.DispatchTestCommand(SilkKey.Space); // Enter 2D Top-Down
+            var settled2D = MeasureSettledDrawGpuMs(app, gl);
+            var nav2D = RunNavBenchmark(app, window, orbitDuringNav: false);
+            app.DispatchTestCommand(SilkKey.Space); // Restore 3D
+
+            Console.WriteLine(
+                $"[Matched Draw 3D Quality Preset6 Shading=Full] SettledMesh={settledMesh3D} | " +
+                $"SettledDrawMedian={settled3D.MedianDrawMs:F3} ms (P95={settled3D.P95DrawMs:F3} ms) | " +
+                $"NavFrames={nav3D.Frames} | NavFrameP95={nav3D.FrameP95Ms:F2} ms | NavFrameMedian={nav3D.FrameMedianMs:F2} ms | " +
+                $"NavDrawMedian={nav3D.DrawMedianMs:F3} ms (P95={nav3D.DrawP95Ms:F3} ms) | " +
+                $"Previews={nav3D.Previews} | MeshRange={nav3D.MinMesh}..{nav3D.MaxMesh}");
+            Console.WriteLine(
+                $"[Matched Draw 2D Quality Preset6] SettledDrawMedian={settled2D.MedianDrawMs:F3} ms (P95={settled2D.P95DrawMs:F3} ms) | " +
+                $"NavFrames={nav2D.Frames} | NavFrameP95={nav2D.FrameP95Ms:F2} ms | NavFrameMedian={nav2D.FrameMedianMs:F2} ms | " +
+                $"NavDrawMedian={nav2D.DrawMedianMs:F3} ms (P95={nav2D.DrawP95Ms:F3} ms) | " +
+                $"Previews={nav2D.Previews}");
+
+            Assert.AreEqual(GLEnum.NoError, gl.GetError());
+        }, samples: 4, width: 1280, height: 720);
     }
 
     private static void AssertMatchesCpuReference(
