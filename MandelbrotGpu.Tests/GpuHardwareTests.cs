@@ -2636,4 +2636,172 @@ public sealed class GpuHardwareTests
         gl.DeleteShader(fs);
         return prog;
     }
+
+    [TestMethod]
+    public void R1_RapidRestartsAndResizeStress_BoundsSurfacesMemoryAndWork()
+    {
+        static void AssertAndRecord(
+            MandelbrotCompute compute,
+            string phase,
+            ref (int Surfaces, long Bytes, int Dispatches, long Work) scenarioPeak)
+        {
+            ComputeResourceLimits limits = compute.ResourceLimits;
+            int liveSurfaces = compute.LiveSurfaceCount;
+            long liveBytes = compute.LiveSurfaceBytes;
+            int outDispatches = compute.GlobalOutstandingDispatches;
+            long outWork = compute.GlobalOutstandingWorkUnits;
+
+            Assert.IsTrue(liveSurfaces <= limits.MaxLiveSurfaces,
+                $"{phase}: LiveSurfaceCount={liveSurfaces} exceeded {limits.MaxLiveSurfaces}");
+            Assert.IsTrue(liveBytes <= limits.MaxLiveSurfaceBytes,
+                $"{phase}: LiveSurfaceBytes={liveBytes} exceeded {limits.MaxLiveSurfaceBytes}");
+            Assert.IsTrue(outDispatches <= limits.MaxGlobalOutstandingDispatches,
+                $"{phase}: GlobalOutstandingDispatches={outDispatches} exceeded {limits.MaxGlobalOutstandingDispatches}");
+            Assert.IsTrue(outWork <= limits.MaxGlobalOutstandingWorkUnits,
+                $"{phase}: GlobalOutstandingWorkUnits={outWork} exceeded {limits.MaxGlobalOutstandingWorkUnits}");
+
+            scenarioPeak = (
+                Math.Max(scenarioPeak.Surfaces, liveSurfaces),
+                Math.Max(scenarioPeak.Bytes, liveBytes),
+                Math.Max(scenarioPeak.Dispatches, outDispatches),
+                Math.Max(scenarioPeak.Work, outWork));
+        }
+
+        static void DrainAndAssertSettled(
+            MandelbrotCompute compute,
+            string phase,
+            ref (int Surfaces, long Bytes, int Dispatches, long Work) scenarioPeak)
+        {
+            var sw = Stopwatch.StartNew();
+            while (compute.HasPendingCompute || compute.RetiredSurfaceCount > 0)
+            {
+                compute.StepCompute(4.0);
+                AssertAndRecord(compute, $"{phase} drain", ref scenarioPeak);
+                Assert.IsTrue(sw.Elapsed < TimeSpan.FromSeconds(20), $"{phase}: timed out draining compute/retired work.");
+                Thread.Sleep(0);
+            }
+
+            Assert.AreEqual(0, compute.GlobalOutstandingDispatches, $"{phase}: outstanding dispatches remained after drain.");
+            Assert.AreEqual(0L, compute.GlobalOutstandingWorkUnits, $"{phase}: outstanding work units remained after drain.");
+            Assert.AreEqual(0, compute.RetiredSurfaceCount, $"{phase}: retired surfaces remained after drain.");
+            Assert.IsTrue(compute.LiveSurfaceCount <= 4, $"{phase}: settled LiveSurfaceCount={compute.LiveSurfaceCount} > 4");
+        }
+
+        static void LogScenario(string name, MandelbrotCompute compute, (int Surfaces, long Bytes, int Dispatches, long Work) peak)
+        {
+            ComputeResourceLimits limits = compute.ResourceLimits;
+            Console.WriteLine(
+                $"[R1 Stress {name}] PeakSurfaces={peak.Surfaces}/{limits.MaxLiveSurfaces}, " +
+                $"PeakBytes={peak.Bytes / (1024.0 * 1024.0):F2}/{limits.MaxLiveSurfaceBytes / (1024.0 * 1024.0):F0}MB, " +
+                $"PeakDispatches={peak.Dispatches}/{limits.MaxGlobalOutstandingDispatches}, " +
+                $"PeakWork={peak.Work:N0}/{limits.MaxGlobalOutstandingWorkUnits:N0}, " +
+                $"SettledSurfaces={compute.LiveSurfaceCount}");
+        }
+
+        GpuTestRunner.Run((gl, _, _) =>
+        {
+            using var compute = new MandelbrotCompute(gl, 1024, 1024);
+
+            // Scenario A & B: Exact Codex 24-restart repro (1024x1024, Preset 6 ForceFP64 3200 iter, zero sleep)
+            // with previews ON and OFF.
+            foreach (bool enablePreview in new[] { true, false })
+            {
+                compute.Resize(1024, 1024);
+                compute.FractalType = FractalKind.Mandelbrot;
+                compute.CurrentPrecisionMode = PrecisionMode.ForceFP64;
+                compute.MaxIterations = 3200;
+                compute.EnableCoarsePreview = enablePreview;
+                compute.CenterX = -0.743644786;
+                compute.CenterY = 0.1318252536;
+                compute.Zoom = 2_500_000.0;
+
+                compute.Compute();
+                gl.Finish();
+                var warmupPeak = default((int, long, int, long));
+                DrainAndAssertSettled(compute, $"CodexReproWarmup Preview={enablePreview}", ref warmupPeak);
+
+                var peak = default((int Surfaces, long Bytes, int Dispatches, long Work));
+                double finalCenterX = compute.CenterX;
+                for (int i = 1; i <= 24; i++)
+                {
+                    compute.CenterX += 0.0001 / compute.Zoom;
+                    finalCenterX = compute.CenterX;
+
+                    compute.BeginCompute();
+                    AssertAndRecord(compute, $"CodexRepro Preview={enablePreview} Begin {i}", ref peak);
+                    compute.StepCompute(12.0);
+                    AssertAndRecord(compute, $"CodexRepro Preview={enablePreview} Step12 {i}", ref peak);
+                }
+
+                DrainAndAssertSettled(compute, $"CodexRepro Preview={enablePreview}", ref peak);
+                Assert.IsNotNull(compute.PublishedFrame);
+                Assert.IsTrue(compute.PublishedFrame.IsComplete);
+                Assert.AreEqual(finalCenterX, compute.PublishedFrame.CenterX, 1e-12);
+                Assert.AreEqual(compute.Zoom, compute.PublishedFrame.Zoom, 1e-9);
+                LogScenario($"Codex24(Preview={enablePreview})", compute, peak);
+            }
+
+            // Scenario C: Rapid preset changes across Presets 1..6.
+            var presetPeak = default((int Surfaces, long Bytes, int Dispatches, long Work));
+            IReadOnlyList<FractalPreset> presets = FractalCatalog.Definitions[0].Presets;
+            compute.Resize(1024, 1024);
+            compute.CurrentPrecisionMode = PrecisionMode.Auto;
+            compute.EnableCoarsePreview = true;
+            for (int p = 0; p < presets.Count; p++)
+            {
+                FractalPreset preset = presets[p];
+                compute.CenterX = preset.CenterX;
+                compute.CenterY = preset.CenterY;
+                compute.Zoom = preset.Zoom;
+                compute.MaxIterations = preset.Iterations;
+                compute.BeginCompute();
+                AssertAndRecord(compute, $"Preset {p + 1} Begin", ref presetPeak);
+                compute.StepCompute(12.0);
+                AssertAndRecord(compute, $"Preset {p + 1} Step", ref presetPeak);
+            }
+            DrainAndAssertSettled(compute, "RapidPresetChanges", ref presetPeak);
+            Assert.AreEqual(presets[^1].CenterX, compute.PublishedFrame!.CenterX, 1e-12);
+            LogScenario("RapidPresets", compute, presetPeak);
+
+            // Scenario D: Rapid resizes up to 4096x4096 @ 50M cancellation and recovery.
+            var resizePeak = default((int Surfaces, long Bytes, int Dispatches, long Work));
+            int[] sizes = { 1280, 720, 2560, 1440, 4096, 4096, 1920, 1080 };
+            for (int i = 0; i < sizes.Length; i += 2)
+            {
+                compute.Resize(sizes[i], sizes[i + 1]);
+                compute.CurrentPrecisionMode = PrecisionMode.Auto;
+                compute.MaxIterations = 50_000_000;
+                compute.EnableCoarsePreview = true;
+                compute.CenterX = -0.743643887037151;
+                compute.CenterY = 0.13182590420533;
+                compute.Zoom = 4.0 + i;
+
+                compute.BeginCompute();
+                AssertAndRecord(compute, $"50M Resize {sizes[i]}x{sizes[i + 1]} Begin", ref resizePeak);
+                compute.StepCompute(1.0);
+                AssertAndRecord(compute, $"50M Resize {sizes[i]}x{sizes[i + 1]} Step1", ref resizePeak);
+                compute.StepCompute(1.0);
+                AssertAndRecord(compute, $"50M Resize {sizes[i]}x{sizes[i + 1]} Step2", ref resizePeak);
+            }
+
+            // Finish a normal settle frame cleanly after cancelling 50M work.
+            compute.Resize(1280, 720);
+            compute.CurrentPrecisionMode = PrecisionMode.Auto;
+            compute.MaxIterations = 1200;
+            compute.CenterX = -0.743643887037151;
+            compute.CenterY = 0.13182590420533;
+            compute.Zoom = 80.0;
+            compute.BeginCompute();
+            DrainAndAssertSettled(compute, "Post-50M Recovery", ref resizePeak);
+
+            gl.Finish();
+            AssertAndRecord(compute, "Final", ref resizePeak);
+            LogScenario("Resize50MCancel", compute, resizePeak);
+            Console.WriteLine(
+                $"[R1 Stress Overall] PeakSurfaces={compute.PeakLiveSurfaces}/{compute.ResourceLimits.MaxLiveSurfaces}, " +
+                $"PeakBytes={compute.PeakLiveSurfaceBytes / (1024.0 * 1024.0):F2}/{compute.ResourceLimits.MaxLiveSurfaceBytes / (1024.0 * 1024.0):F0}MB, " +
+                $"PeakDispatches={compute.PeakGlobalOutstandingDispatches}/{compute.ResourceLimits.MaxGlobalOutstandingDispatches}, " +
+                $"PeakWork={compute.PeakGlobalOutstandingWorkUnits:N0}/{compute.ResourceLimits.MaxGlobalOutstandingWorkUnits:N0}");
+        });
+    }
 }

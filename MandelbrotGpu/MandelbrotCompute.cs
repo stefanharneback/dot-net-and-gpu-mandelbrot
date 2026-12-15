@@ -87,11 +87,34 @@ public sealed class MandelbrotCompute : IDisposable
         nint Fence,
         bool IsMultiPassTile,
         bool IsFinalPassOfTile,
-        int PassCountSpan);
+        int PassCountSpan,
+        long WorkUnits);
 
     private readonly record struct RetiredSurface(
         HeightFieldSurface Surface,
-        nint Fence);
+        nint Fence,
+        int OutstandingDispatches,
+        long OutstandingWorkUnits);
+
+    private readonly record struct ComputeRequestSnapshot(
+        ulong JobId,
+        int Width,
+        int Height,
+        int MaxIterations,
+        double CenterX,
+        double CenterY,
+        double Zoom,
+        double JuliaX,
+        double JuliaY,
+        FractalKind FractalType,
+        string PrecisionStatus,
+        double XMin,
+        double XMax,
+        double YMin,
+        double YMax,
+        DispatchPlan Plan,
+        CoarsePreviewPlan? PreviewPlan,
+        long AllocatedBefore);
 
     private sealed unsafe class HeightFieldSurface : IDisposable
     {
@@ -158,7 +181,9 @@ public sealed class MandelbrotCompute : IDisposable
     private sealed class ComputeJobState
     {
         public required ulong JobId { get; init; }
-        public required HeightFieldSurface Surface { get; init; }
+        public required int Width { get; init; }
+        public required int Height { get; init; }
+        public HeightFieldSurface? Surface { get; set; }
         public required DispatchPlan Plan { get; init; }
         public required ComputeProgramBinding Binding { get; init; }
         public required FractalKind FractalType { get; init; }
@@ -178,6 +203,7 @@ public sealed class MandelbrotCompute : IDisposable
         public bool PreviewSubmitted { get; set; }
         public bool PreviewPublished { get; set; }
         public nint PreviewFence { get; set; }
+        public long PreviewWorkUnits { get; set; }
         public int NextTileX { get; set; }
         public int NextTileY { get; set; }
         public int CurrentPassIndex { get; set; }
@@ -396,6 +422,16 @@ public sealed class MandelbrotCompute : IDisposable
         return step / ulp64;
     }
 
+    internal const int MaxLiveSurfaces = ComputeResourceLimiter.DefaultMaxLiveSurfaces;
+    internal const long MaxLiveSurfaceBytes = ComputeResourceLimiter.DefaultMaxLiveSurfaceBytes;
+    internal const int MaxGlobalOutstandingDispatches = ComputeResourceLimiter.DefaultMaxGlobalOutstandingDispatches;
+
+    internal ComputeResourceLimits ResourceLimits => ComputeResourceLimiter.CreateLimits(
+        MaxPassWorkUnits,
+        MaxLiveSurfaces,
+        MaxLiveSurfaceBytes,
+        MaxGlobalOutstandingDispatches);
+
     internal int LiveSurfaceCount =>
         (_publishedSurface is { Disposed: false } ? 1 : 0) +
         (_activeJob?.Surface is { Disposed: false } ? 1 : 0) +
@@ -403,6 +439,82 @@ public sealed class MandelbrotCompute : IDisposable
         (_cachedPreviewSurface is { Disposed: false } ? 1 : 0) +
         _retiredSurfaces.Count +
         _freeSurfaces.Count;
+
+    internal long LiveSurfaceBytes
+    {
+        get
+        {
+            long total = 0;
+            if (_publishedSurface is { Disposed: false })
+                total += ComputeResourceLimiter.CalculateSurfaceBytes(_publishedSurface.Width, _publishedSurface.Height);
+            if (_activeJob?.Surface is { Disposed: false } workSurface)
+                total += ComputeResourceLimiter.CalculateSurfaceBytes(workSurface.Width, workSurface.Height);
+            if (_activeJob?.PreviewSurface is { Disposed: false } previewSurface)
+                total += ComputeResourceLimiter.CalculateSurfaceBytes(previewSurface.Width, previewSurface.Height);
+            if (_cachedPreviewSurface is { Disposed: false })
+                total += ComputeResourceLimiter.CalculateSurfaceBytes(_cachedPreviewSurface.Width, _cachedPreviewSurface.Height);
+
+            for (int i = 0; i < _retiredSurfaces.Count; i++)
+            {
+                HeightFieldSurface retiredSurface = _retiredSurfaces[i].Surface;
+                if (!retiredSurface.Disposed)
+                    total += ComputeResourceLimiter.CalculateSurfaceBytes(retiredSurface.Width, retiredSurface.Height);
+            }
+
+            foreach (HeightFieldSurface free in _freeSurfaces)
+            {
+                if (!free.Disposed)
+                    total += ComputeResourceLimiter.CalculateSurfaceBytes(free.Width, free.Height);
+            }
+
+            return total;
+        }
+    }
+
+    internal int GlobalOutstandingDispatches
+    {
+        get
+        {
+            int count = 0;
+            if (_activeJob != null)
+            {
+                if (_activeJob.PreviewFence != 0)
+                    count++;
+                count += CountInFlightTiles(_activeJob);
+            }
+
+            for (int i = 0; i < _retiredSurfaces.Count; i++)
+                count += _retiredSurfaces[i].OutstandingDispatches;
+
+            return count;
+        }
+    }
+
+    internal long GlobalOutstandingWorkUnits
+    {
+        get
+        {
+            long work = 0;
+            if (_activeJob != null)
+            {
+                if (_activeJob.PreviewFence != 0)
+                    work += _activeJob.PreviewWorkUnits;
+                for (int i = 0; i < _activeJob.InFlight.Count; i++)
+                    work += _activeJob.InFlight[i].WorkUnits;
+            }
+
+            for (int i = 0; i < _retiredSurfaces.Count; i++)
+                work += _retiredSurfaces[i].OutstandingWorkUnits;
+
+            return work;
+        }
+    }
+
+    internal int RetiredSurfaceCount => _retiredSurfaces.Count;
+    internal int PeakLiveSurfaces { get; private set; }
+    internal long PeakLiveSurfaceBytes { get; private set; }
+    internal int PeakGlobalOutstandingDispatches { get; private set; }
+    internal long PeakGlobalOutstandingWorkUnits { get; private set; }
 
     private readonly GL _gl;
     private readonly GpuTimerQueryPool? _timerQueries;
@@ -415,16 +527,17 @@ public sealed class MandelbrotCompute : IDisposable
     private nuint _orbitStateCapacityBytes;
 
     internal uint LastDispatchedProgramHandle { get; private set; }
-    internal ulong ActiveJobId => _activeJob?.JobId ?? 0;
+    internal ulong ActiveJobId => _activeJob?.JobId ?? _pendingRequest?.JobId ?? 0;
     internal int ActiveInFlightFenceCount => (_activeJob?.InFlight.Count ?? 0) + (_activeJob is { PreviewFence: not 0 } ? 1 : 0);
     internal bool LastCompletedJobConfirmedByFence { get; private set; }
-    internal bool IsAwaitingInitialFrame => _activeJob != null &&
+    internal bool IsAwaitingInitialFrame => _pendingRequest.HasValue || (_activeJob != null &&
         ((_activeJob.PreviewPlan != null && !_activeJob.PreviewPublished) ||
-         (_activeJob.Plan.TotalPasses == 1 && !_activeJob.PreviewPublished));
+         (_activeJob.Plan.TotalPasses == 1 && !_activeJob.PreviewPublished)));
 
     private HeightFieldSurface? _publishedSurface;
     private HeightFieldSurface? _cachedPreviewSurface;
     private ComputeJobState? _activeJob;
+    private ComputeRequestSnapshot? _pendingRequest;
     private ulong _nextJobId = 1;
     private bool _disposed;
 
@@ -545,6 +658,16 @@ public sealed class MandelbrotCompute : IDisposable
         long maxPassWorkUnits = DefaultMaxPassWorkUnits) =>
         CalculateDispatchPlan(width, height, maxIterations, 0.0, 0.0, zoom, precisionMode, maxPassWorkUnits);
 
+    internal static long GetPrecisionWeight(ComputePrecision precision) => precision switch
+    {
+        ComputePrecision.FP32 => 1L,
+        ComputePrecision.DF64 => 8L,
+        _ => 64L
+    };
+
+    internal static long CalculateDispatchWorkUnits(int width, int height, int iterations, ComputePrecision precision) =>
+        (long)Math.Max(width, 1) * Math.Max(height, 1) * Math.Max(iterations, 1) * GetPrecisionWeight(precision);
+
     internal static DispatchPlan CalculateDispatchPlan(
         int width,
         int height,
@@ -557,12 +680,7 @@ public sealed class MandelbrotCompute : IDisposable
     {
         ComputePrecision precision = ResolvePrecision(width, height, centerX, centerY, zoom, precisionMode);
 
-        long precisionWeight = precision switch
-        {
-            ComputePrecision.FP32 => 1L,
-            ComputePrecision.DF64 => 8L,
-            _ => 64L
-        };
+        long precisionWeight = GetPrecisionWeight(precision);
         int iterations = Math.Max(maxIterations, 1);
         int maxDimension = Math.Max(Math.Max(width, height), 1);
         long safeBudget = Math.Max(1L, maxPassWorkUnits);
@@ -632,12 +750,7 @@ public sealed class MandelbrotCompute : IDisposable
         int prevW = Math.Clamp(((int)Math.Round(width * scale) / WorkgroupSize) * WorkgroupSize, 64, 192);
         int prevH = Math.Clamp(((int)Math.Round(height * scale) / WorkgroupSize) * WorkgroupSize, 64, 192);
 
-        long weight = fullPlan.Precision switch
-        {
-            ComputePrecision.FP32 => 1L,
-            ComputePrecision.DF64 => 8L,
-            _ => 64L
-        };
+        long weight = GetPrecisionWeight(fullPlan.Precision);
 
         int maxCap = Math.Min(Math.Max(maxIterations, 1), 4096);
         long rawCap = Math.Max(1L, maxPassWorkUnits) / Math.Max(1L, (long)prevW * prevH * weight);
@@ -676,35 +789,27 @@ public sealed class MandelbrotCompute : IDisposable
         CoarsePreviewPlan? previewPlan = EnableCoarsePreview
             ? PlanCoarsePreview(Width, Height, MaxIterations, CenterX, CenterY, Zoom, CurrentPrecisionMode, plan, MaxPassWorkUnits)
             : null;
-        ComputeProgramBinding binding = GetOrCreateProgram(FractalType, plan.Precision);
-        HeightFieldSurface workSurface = AcquireWorkSurface(Width, Height);
-        workSurface.ClearBounds();
-
-        if (plan.PassesPerTile > 1)
-            EnsureOrbitStateCapacity(Math.Min(plan.TileSize, Width) * Math.Min(plan.TileSize, Height));
 
         ulong jobId = _nextJobId++;
-        _activeJob = new ComputeJobState
-        {
-            JobId = jobId,
-            Surface = workSurface,
-            Plan = plan,
-            Binding = binding,
-            FractalType = FractalType,
-            CenterX = CenterX,
-            CenterY = CenterY,
-            Zoom = Zoom,
-            MaxIterations = Math.Max(MaxIterations, 1),
-            PrecisionStatus = PrecisionStatus,
-            XMin = CenterX - rangeX,
-            XMax = CenterX + rangeX,
-            YMin = CenterY - rangeY,
-            YMax = CenterY + rangeY,
-            JuliaX = JuliaConstantX,
-            JuliaY = JuliaConstantY,
-            PreviewPlan = previewPlan,
-            AllocatedBefore = GC.GetTotalAllocatedBytes(false)
-        };
+        _pendingRequest = new ComputeRequestSnapshot(
+            jobId,
+            Width,
+            Height,
+            Math.Max(MaxIterations, 1),
+            CenterX,
+            CenterY,
+            Zoom,
+            JuliaConstantX,
+            JuliaConstantY,
+            FractalType,
+            PrecisionStatus,
+            CenterX - rangeX,
+            CenterX + rangeX,
+            CenterY - rangeY,
+            CenterY + rangeY,
+            plan,
+            previewPlan,
+            GC.GetTotalAllocatedBytes(false));
 
         LastTileSize = plan.TileSize;
         LastTileCount = plan.TileCount;
@@ -715,7 +820,74 @@ public sealed class MandelbrotCompute : IDisposable
         HasPendingCompute = true;
         IsComputing = true;
         ComputeProgress = 0f;
+
+        TryActivatePendingRequest();
+        RecordResourcePeaks();
         return jobId;
+    }
+
+    private bool TryActivatePendingRequest()
+    {
+        if (_activeJob != null || !_pendingRequest.HasValue)
+            return false;
+
+        ComputeResourceLimits limits = ResourceLimits;
+        if (GlobalOutstandingDispatches >= limits.MaxGlobalOutstandingDispatches ||
+            GlobalOutstandingWorkUnits >= limits.MaxGlobalOutstandingWorkUnits)
+        {
+            return false;
+        }
+
+        ComputeRequestSnapshot request = _pendingRequest.Value;
+        bool hasPreview = request.PreviewPlan.HasValue;
+        int initialW = hasPreview ? request.PreviewPlan!.Value.Width : request.Width;
+        int initialH = hasPreview ? request.PreviewPlan!.Value.Height : request.Height;
+        long initialBytes = ComputeResourceLimiter.CalculateSurfaceBytes(initialW, initialH);
+
+        bool hasMatchingPooled = hasPreview
+            ? (_cachedPreviewSurface is { Disposed: false } cached && cached.Width == initialW && cached.Height == initialH)
+            : HasMatchingFreeSurface(initialW, initialH);
+
+        if (!hasMatchingPooled)
+        {
+            TrimIdleSurfaces(initialBytes);
+            if (!ComputeResourceLimiter.CanAllocateSurface(LiveSurfaceCount, LiveSurfaceBytes, initialBytes, limits))
+                return false;
+        }
+
+        _pendingRequest = null;
+        ComputeProgramBinding binding = GetOrCreateProgram(request.FractalType, request.Plan.Precision);
+        _activeJob = new ComputeJobState
+        {
+            JobId = request.JobId,
+            Width = request.Width,
+            Height = request.Height,
+            Surface = null,
+            Plan = request.Plan,
+            Binding = binding,
+            FractalType = request.FractalType,
+            CenterX = request.CenterX,
+            CenterY = request.CenterY,
+            Zoom = request.Zoom,
+            MaxIterations = request.MaxIterations,
+            PrecisionStatus = request.PrecisionStatus,
+            XMin = request.XMin,
+            XMax = request.XMax,
+            YMin = request.YMin,
+            YMax = request.YMax,
+            JuliaX = request.JuliaX,
+            JuliaY = request.JuliaY,
+            PreviewPlan = request.PreviewPlan,
+            AllocatedBefore = request.AllocatedBefore
+        };
+
+        LastTileSize = request.Plan.TileSize;
+        LastTileCount = request.Plan.TileCount;
+        LastPassesPerTile = request.Plan.PassesPerTile;
+        LastDispatchPrecision = request.Plan.Precision;
+        HasPendingCompute = true;
+        IsComputing = true;
+        return true;
     }
 
     /// <summary>
@@ -728,9 +900,16 @@ public sealed class MandelbrotCompute : IDisposable
     {
         ReclaimRetiredSurfaces();
 
+        if (_activeJob == null && _pendingRequest.HasValue)
+            TryActivatePendingRequest();
+
         ComputeJobState? job = _activeJob;
         if (job == null)
+        {
+            UpdatePendingStatusFlags();
+            RecordResourcePeaks();
             return null;
+        }
 
         long stepStart = Stopwatch.GetTimestamp();
 
@@ -740,12 +919,14 @@ public sealed class MandelbrotCompute : IDisposable
             if (!job.PreviewPublished)
             {
                 ComputeProgress = 0.02f;
+                RecordResourcePeaks();
                 return null;
             }
 
             if (previewFrame != null)
             {
                 ComputeProgress = 0.05f;
+                RecordResourcePeaks();
                 return previewFrame;
             }
         }
@@ -772,6 +953,23 @@ public sealed class MandelbrotCompute : IDisposable
 
         if (!job.AllPassesSubmitted && inFlightTiles < maxInFlightTiles)
         {
+            if (job.Surface == null)
+            {
+                if (!TryAcquireWorkSurface(job.Width, job.Height, out HeightFieldSurface? workSurface) || workSurface == null)
+                {
+                    ComputeProgress = Math.Max(ComputeProgress, job.PreviewPublished ? 0.05f : 0.01f);
+                    RecordResourcePeaks();
+                    return null;
+                }
+
+                workSurface.ClearBounds();
+                if (isMultiPass)
+                    EnsureOrbitStateCapacity(Math.Min(job.Plan.TileSize, job.Width) * Math.Min(job.Plan.TileSize, job.Height));
+
+                job.Surface = workSurface;
+            }
+
+            ComputeResourceLimits limits = ResourceLimits;
             long submitStart = Stopwatch.GetTimestamp();
 
             BindComputeResources(
@@ -790,16 +988,34 @@ public sealed class MandelbrotCompute : IDisposable
             if (isSinglePassMultiTile)
             {
                 int batchCount = 0;
-                bool queryStarted = _timerQueries?.Begin(job.JobId, GpuTimingCategory.Compute) ?? false;
+                long batchWorkUnits = 0;
+                int baseGlobalDispatches = GlobalOutstandingDispatches;
+                long baseGlobalWorkUnits = GlobalOutstandingWorkUnits;
+                bool queryStarted = false;
 
                 while (!job.AllPassesSubmitted &&
                        inFlightTiles < maxInFlightTiles &&
                        batchCount < maxBatchTiles &&
                        (submittedThisStep == 0 || Stopwatch.GetElapsedTime(stepStart).TotalMilliseconds < targetBudgetMs))
                 {
+                    (int tileW, int tileH) = GetCurrentTileDimensions(job);
+                    long tileWorkUnits = CalculateDispatchWorkUnits(tileW, tileH, job.MaxIterations, job.Plan.Precision);
+                    if (!ComputeResourceLimiter.CanSubmitDispatch(
+                            baseGlobalDispatches + batchCount,
+                            baseGlobalWorkUnits + batchWorkUnits,
+                            tileWorkUnits,
+                            limits))
+                    {
+                        break;
+                    }
+
+                    if (!queryStarted)
+                        queryStarted = _timerQueries?.Begin(job.JobId, GpuTimingCategory.Compute) ?? false;
+
                     DispatchTileUniformsAndKernel(job, 0, job.MaxIterations);
                     AdvanceTileCursor(job);
                     batchCount++;
+                    batchWorkUnits += tileWorkUnits;
                     inFlightTiles++;
                     submittedThisStep++;
                 }
@@ -811,7 +1027,7 @@ public sealed class MandelbrotCompute : IDisposable
                 {
                     nint fence = _gl.FenceSync(SyncCondition.SyncGpuCommandsComplete, (SyncBehaviorFlags)0);
                     _gl.Flush();
-                    job.InFlight.Add(new InFlightPass(fence, IsMultiPassTile: false, IsFinalPassOfTile: false, batchCount));
+                    job.InFlight.Add(new InFlightPass(fence, IsMultiPassTile: false, IsFinalPassOfTile: false, batchCount, batchWorkUnits));
                 }
             }
             else
@@ -822,6 +1038,17 @@ public sealed class MandelbrotCompute : IDisposable
                 {
                     int passStart = job.CurrentPassIndex * job.Plan.IterationsPerPass;
                     int passEnd = Math.Min(job.MaxIterations, passStart + job.Plan.IterationsPerPass);
+                    (int tileW, int tileH) = GetCurrentTileDimensions(job);
+                    long passWorkUnits = CalculateDispatchWorkUnits(tileW, tileH, Math.Max(1, passEnd - passStart), job.Plan.Precision);
+
+                    if (!ComputeResourceLimiter.CanSubmitDispatch(
+                            GlobalOutstandingDispatches,
+                            GlobalOutstandingWorkUnits,
+                            passWorkUnits,
+                            limits))
+                    {
+                        break;
+                    }
 
                     if (isMultiPass)
                     {
@@ -841,7 +1068,7 @@ public sealed class MandelbrotCompute : IDisposable
                     nint fence = _gl.FenceSync(SyncCondition.SyncGpuCommandsComplete, (SyncBehaviorFlags)0);
                     _gl.Flush();
                     bool isFinalPass = passEnd >= job.MaxIterations;
-                    job.InFlight.Add(new InFlightPass(fence, isMultiPass, isFinalPass, 1));
+                    job.InFlight.Add(new InFlightPass(fence, isMultiPass, isFinalPass, 1, passWorkUnits));
 
                     if (!isMultiPass)
                         AdvanceTileCursor(job);
@@ -854,11 +1081,13 @@ public sealed class MandelbrotCompute : IDisposable
             job.AccumulatedSubmitMs += Stopwatch.GetElapsedTime(submitStart).TotalMilliseconds;
         }
 
-        bool jobCompleted = job.AllPassesSubmitted &&
+        bool jobCompleted = job.Surface != null &&
+                            job.AllPassesSubmitted &&
                             job.InFlight.Count == 0 &&
                             job.CompletedPasses >= job.Plan.TotalPasses;
         if (jobCompleted)
         {
+            HeightFieldSurface completedSurface = job.Surface!;
             long barrierStart = Stopwatch.GetTimestamp();
             _gl.MemoryBarrier(
                 MemoryBarrierMask.ShaderImageAccessBarrierBit |
@@ -870,20 +1099,20 @@ public sealed class MandelbrotCompute : IDisposable
             {
                 nint retireFence = _gl.FenceSync(SyncCondition.SyncGpuCommandsComplete, (SyncBehaviorFlags)0);
                 _gl.Flush();
-                _retiredSurfaces.Add(new RetiredSurface(_publishedSurface, retireFence));
+                _retiredSurfaces.Add(new RetiredSurface(_publishedSurface, retireFence, 0, 0));
             }
 
-            _publishedSurface = job.Surface;
+            _publishedSurface = completedSurface;
+            job.Surface = null;
             _activeJob = null;
-            HasPendingCompute = false;
-            IsComputing = false;
+            UpdatePendingStatusFlags();
             ComputeProgress = 1f;
             LastCompletedJobConfirmedByFence = true;
 
             var completedFrame = new HeightFieldFrame(
                 null,
-                job.Surface.Width,
-                job.Surface.Height,
+                completedSurface.Width,
+                completedSurface.Height,
                 job.PrecisionStatus,
                 job.AccumulatedSubmitMs,
                 job.AccumulatedWaitMs,
@@ -896,13 +1125,14 @@ public sealed class MandelbrotCompute : IDisposable
                 CenterY = job.CenterY,
                 Zoom = job.Zoom,
                 MaxIterations = job.MaxIterations,
-                TextureHandle = job.Surface.HeightTexture,
-                BoundsBufferHandle = job.Surface.BoundsBuffer,
+                TextureHandle = completedSurface.HeightTexture,
+                BoundsBufferHandle = completedSurface.BoundsBuffer,
                 IsComplete = true,
                 Progress = 1f
             };
 
             PublishedFrame = completedFrame;
+            RecordResourcePeaks();
             return completedFrame;
         }
 
@@ -910,6 +1140,7 @@ public sealed class MandelbrotCompute : IDisposable
         if (job.PreviewPublished)
             ComputeProgress = Math.Max(ComputeProgress, 0.05f);
 
+        RecordResourcePeaks();
         return null;
     }
 
@@ -917,11 +1148,32 @@ public sealed class MandelbrotCompute : IDisposable
     {
         if (!job.PreviewSubmitted)
         {
+            long previewWorkUnits = CalculateDispatchWorkUnits(
+                previewPlan.Width,
+                previewPlan.Height,
+                previewPlan.MaxIterations,
+                previewPlan.Dispatch.Precision);
+
+            if (!ComputeResourceLimiter.CanSubmitDispatch(
+                    GlobalOutstandingDispatches,
+                    GlobalOutstandingWorkUnits,
+                    previewWorkUnits,
+                    ResourceLimits))
+            {
+                return null;
+            }
+
+            if (!TryAcquirePreviewSurface(previewPlan.Width, previewPlan.Height, out HeightFieldSurface? previewSurface) ||
+                previewSurface == null)
+            {
+                return null;
+            }
+
             long submitStart = Stopwatch.GetTimestamp();
             ComputeProgramBinding previewBinding = GetOrCreateProgram(job.FractalType, previewPlan.Dispatch.Precision);
-            HeightFieldSurface previewSurface = AcquirePreviewSurface(previewPlan.Width, previewPlan.Height);
             previewSurface.ClearBounds();
             job.PreviewSurface = previewSurface;
+            job.PreviewWorkUnits = previewWorkUnits;
 
             BindComputeResources(
                 previewBinding,
@@ -984,7 +1236,7 @@ public sealed class MandelbrotCompute : IDisposable
         {
             nint retireFence = _gl.FenceSync(SyncCondition.SyncGpuCommandsComplete, (SyncBehaviorFlags)0);
             _gl.Flush();
-            _retiredSurfaces.Add(new RetiredSurface(_publishedSurface, retireFence));
+            _retiredSurfaces.Add(new RetiredSurface(_publishedSurface, retireFence, 0, 0));
         }
 
         _publishedSurface = surface;
@@ -1134,7 +1386,10 @@ public sealed class MandelbrotCompute : IDisposable
 
         Width = width;
         Height = height;
+        _pendingRequest = null;
         RetireActiveJob();
+        UpdatePendingStatusFlags();
+        RecordResourcePeaks();
     }
 
     private void PollJobFences(ComputeJobState job)
@@ -1181,10 +1436,13 @@ public sealed class MandelbrotCompute : IDisposable
         }
     }
 
+    private static (int TileWidth, int TileHeight) GetCurrentTileDimensions(ComputeJobState job) =>
+        (Math.Min(job.Plan.TileSize, job.Width - job.NextTileX),
+         Math.Min(job.Plan.TileSize, job.Height - job.NextTileY));
+
     private void DispatchTileUniformsAndKernel(ComputeJobState job, int passStart, int passEnd)
     {
-        int tileW = Math.Min(job.Plan.TileSize, job.Surface.Width - job.NextTileX);
-        int tileH = Math.Min(job.Plan.TileSize, job.Surface.Height - job.NextTileY);
+        (int tileW, int tileH) = GetCurrentTileDimensions(job);
 
         _gl.Uniform2(job.Binding.UTileOffset, job.NextTileX, job.NextTileY);
         _gl.Uniform2(job.Binding.UTileMax, job.NextTileX + tileW, job.NextTileY + tileH);
@@ -1209,11 +1467,11 @@ public sealed class MandelbrotCompute : IDisposable
     {
         job.CurrentPassIndex = 0;
         job.NextTileX += job.Plan.TileSize;
-        if (job.NextTileX >= job.Surface.Width)
+        if (job.NextTileX >= job.Width)
         {
             job.NextTileX = 0;
             job.NextTileY += job.Plan.TileSize;
-            if (job.NextTileY >= job.Surface.Height)
+            if (job.NextTileY >= job.Height)
                 job.AllPassesSubmitted = true;
         }
     }
@@ -1225,34 +1483,18 @@ public sealed class MandelbrotCompute : IDisposable
 
         ComputeJobState job = _activeJob;
         _activeJob = null;
-        HasPendingCompute = false;
-        IsComputing = false;
-        ComputeProgress = PublishedFrame != null ? 1f : 0f;
-
-        nint retireFence = 0;
-        if (job.InFlight.Count > 0)
-        {
-            for (int i = 0; i < job.InFlight.Count - 1; i++)
-                _gl.DeleteSync(job.InFlight[i].Fence);
-
-            retireFence = job.InFlight[^1].Fence;
-            job.InFlight.Clear();
-        }
-        else
-        {
-            retireFence = _gl.FenceSync(SyncCondition.SyncGpuCommandsComplete, (SyncBehaviorFlags)0);
-            _gl.Flush();
-        }
 
         if (job.PreviewSurface != null)
         {
-            nint previewRetireFence = job.PreviewFence != 0
-                ? job.PreviewFence
-                : _gl.FenceSync(SyncCondition.SyncGpuCommandsComplete, (SyncBehaviorFlags)0);
-            if (job.PreviewFence == 0)
-                _gl.Flush();
-            job.PreviewFence = 0;
-            _retiredSurfaces.Add(new RetiredSurface(job.PreviewSurface, previewRetireFence));
+            if (job.PreviewFence != 0)
+            {
+                _retiredSurfaces.Add(new RetiredSurface(job.PreviewSurface, job.PreviewFence, 1, job.PreviewWorkUnits));
+                job.PreviewFence = 0;
+            }
+            else
+            {
+                ReturnPreviewSurfaceToPool(job.PreviewSurface);
+            }
             job.PreviewSurface = null;
         }
         else if (job.PreviewFence != 0)
@@ -1261,7 +1503,38 @@ public sealed class MandelbrotCompute : IDisposable
             job.PreviewFence = 0;
         }
 
-        _retiredSurfaces.Add(new RetiredSurface(job.Surface, retireFence));
+        if (job.Surface != null)
+        {
+            if (job.InFlight.Count > 0)
+            {
+                int workDispatches = CountInFlightTiles(job);
+                long workUnits = 0;
+                for (int i = 0; i < job.InFlight.Count; i++)
+                    workUnits += job.InFlight[i].WorkUnits;
+
+                for (int i = 0; i < job.InFlight.Count - 1; i++)
+                    _gl.DeleteSync(job.InFlight[i].Fence);
+
+                nint retireFence = job.InFlight[^1].Fence;
+                job.InFlight.Clear();
+                _retiredSurfaces.Add(new RetiredSurface(job.Surface, retireFence, workDispatches, workUnits));
+            }
+            else
+            {
+                ReturnWorkSurfaceToPool(job.Surface);
+            }
+
+            job.Surface = null;
+        }
+        else
+        {
+            for (int i = 0; i < job.InFlight.Count; i++)
+                _gl.DeleteSync(job.InFlight[i].Fence);
+            job.InFlight.Clear();
+        }
+
+        UpdatePendingStatusFlags();
+        RecordResourcePeaks();
     }
 
     private void ReclaimRetiredSurfaces()
@@ -1279,51 +1552,150 @@ public sealed class MandelbrotCompute : IDisposable
             }
 
             _retiredSurfaces.RemoveAt(i);
-            if (retired.Surface.Width == Width &&
-                retired.Surface.Height == Height &&
-                _freeSurfaces.Count < MaxPooledFreeSurfaces)
-            {
-                _freeSurfaces.Push(retired.Surface);
-            }
+            if (retired.Surface.Width == Width && retired.Surface.Height == Height)
+                ReturnWorkSurfaceToPool(retired.Surface);
             else if (retired.Surface.Width <= 192 && retired.Surface.Height <= 192)
-            {
-                _cachedPreviewSurface?.Dispose();
-                _cachedPreviewSurface = retired.Surface;
-            }
+                ReturnPreviewSurfaceToPool(retired.Surface);
             else
-            {
                 retired.Surface.Dispose();
-            }
         }
     }
 
-    private HeightFieldSurface AcquirePreviewSurface(int width, int height)
+    private bool HasMatchingFreeSurface(int width, int height)
+    {
+        foreach (HeightFieldSurface candidate in _freeSurfaces)
+        {
+            if (!candidate.Disposed && candidate.Width == width && candidate.Height == height)
+                return true;
+        }
+        return false;
+    }
+
+    private bool TryAcquirePreviewSurface(int width, int height, out HeightFieldSurface? surface)
     {
         if (_cachedPreviewSurface != null)
         {
             HeightFieldSurface cached = _cachedPreviewSurface;
             _cachedPreviewSurface = null;
-            if (cached.Width == width && cached.Height == height)
-                return cached;
+            if (!cached.Disposed && cached.Width == width && cached.Height == height)
+            {
+                surface = cached;
+                return true;
+            }
 
             cached.Dispose();
         }
 
-        return new HeightFieldSurface(_gl, width, height);
+        long neededBytes = ComputeResourceLimiter.CalculateSurfaceBytes(width, height);
+        TrimIdleSurfaces(neededBytes);
+        if (!ComputeResourceLimiter.CanAllocateSurface(LiveSurfaceCount, LiveSurfaceBytes, neededBytes, ResourceLimits))
+        {
+            surface = null;
+            return false;
+        }
+
+        surface = new HeightFieldSurface(_gl, width, height);
+        return true;
     }
 
-    private HeightFieldSurface AcquireWorkSurface(int width, int height)
+    private bool TryAcquireWorkSurface(int width, int height, out HeightFieldSurface? surface)
     {
         while (_freeSurfaces.Count > 0)
         {
             HeightFieldSurface candidate = _freeSurfaces.Pop();
-            if (candidate.Width == width && candidate.Height == height)
-                return candidate;
+            if (!candidate.Disposed && candidate.Width == width && candidate.Height == height)
+            {
+                surface = candidate;
+                return true;
+            }
 
             candidate.Dispose();
         }
 
-        return new HeightFieldSurface(_gl, width, height);
+        long neededBytes = ComputeResourceLimiter.CalculateSurfaceBytes(width, height);
+        TrimIdleSurfaces(neededBytes);
+        if (!ComputeResourceLimiter.CanAllocateSurface(LiveSurfaceCount, LiveSurfaceBytes, neededBytes, ResourceLimits))
+        {
+            surface = null;
+            return false;
+        }
+
+        surface = new HeightFieldSurface(_gl, width, height);
+        return true;
+    }
+
+    private void ReturnWorkSurfaceToPool(HeightFieldSurface surface)
+    {
+        if (surface.Disposed)
+            return;
+
+        long bytes = ComputeResourceLimiter.CalculateSurfaceBytes(surface.Width, surface.Height);
+        if (surface.Width == Width &&
+            surface.Height == Height &&
+            _freeSurfaces.Count < MaxPooledFreeSurfaces &&
+            LiveSurfaceCount < MaxLiveSurfaces &&
+            LiveSurfaceBytes + bytes <= MaxLiveSurfaceBytes)
+        {
+            _freeSurfaces.Push(surface);
+            return;
+        }
+
+        surface.Dispose();
+    }
+
+    private void ReturnPreviewSurfaceToPool(HeightFieldSurface surface)
+    {
+        if (surface.Disposed)
+            return;
+
+        _cachedPreviewSurface?.Dispose();
+        _cachedPreviewSurface = null;
+
+        long bytes = ComputeResourceLimiter.CalculateSurfaceBytes(surface.Width, surface.Height);
+        if (LiveSurfaceCount < MaxLiveSurfaces &&
+            LiveSurfaceBytes + bytes <= MaxLiveSurfaceBytes)
+        {
+            _cachedPreviewSurface = surface;
+            return;
+        }
+
+        surface.Dispose();
+    }
+
+    private void TrimIdleSurfaces(long additionalNeededBytes)
+    {
+        ComputeResourceLimits limits = ResourceLimits;
+        while (_freeSurfaces.Count > 0 &&
+               (LiveSurfaceCount >= limits.MaxLiveSurfaces ||
+                LiveSurfaceBytes + additionalNeededBytes > limits.MaxLiveSurfaceBytes))
+        {
+            _freeSurfaces.Pop().Dispose();
+        }
+
+        if (_cachedPreviewSurface != null &&
+            (LiveSurfaceCount >= limits.MaxLiveSurfaces ||
+             LiveSurfaceBytes + additionalNeededBytes > limits.MaxLiveSurfaceBytes))
+        {
+            _cachedPreviewSurface.Dispose();
+            _cachedPreviewSurface = null;
+        }
+    }
+
+    private void UpdatePendingStatusFlags()
+    {
+        bool pending = _activeJob != null || _pendingRequest.HasValue;
+        HasPendingCompute = pending;
+        IsComputing = pending;
+        if (!pending)
+            ComputeProgress = PublishedFrame != null ? 1f : 0f;
+    }
+
+    private void RecordResourcePeaks()
+    {
+        PeakLiveSurfaces = Math.Max(PeakLiveSurfaces, LiveSurfaceCount);
+        PeakLiveSurfaceBytes = Math.Max(PeakLiveSurfaceBytes, LiveSurfaceBytes);
+        PeakGlobalOutstandingDispatches = Math.Max(PeakGlobalOutstandingDispatches, GlobalOutstandingDispatches);
+        PeakGlobalOutstandingWorkUnits = Math.Max(PeakGlobalOutstandingWorkUnits, GlobalOutstandingWorkUnits);
     }
 
     private unsafe void EnsureOrbitStateCapacity(int maxTilePixels)
@@ -1371,9 +1743,10 @@ public sealed class MandelbrotCompute : IDisposable
             _activeJob.PreviewSurface?.Dispose();
 
             _activeJob.InFlight.Clear();
-            _activeJob.Surface.Dispose();
+            _activeJob.Surface?.Dispose();
             _activeJob = null;
         }
+        _pendingRequest = null;
 
         foreach (RetiredSurface retired in _retiredSurfaces)
         {

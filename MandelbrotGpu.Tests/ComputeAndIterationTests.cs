@@ -533,4 +533,83 @@ public sealed class ComputeAndIterationTests
         Assert.IsTrue(tracker.ApplyGpuTiming(new CompletedGpuTiming(2, GpuTimingCategory.Draw, 1.45)));
         Assert.AreEqual(1.45, tracker.Latest.DrawGpuMs, 1e-6);
     }
+
+    [TestMethod]
+    public void R1_ResourceLimiter_BoundsSurfacesBytesAndWorkUnderDelayedFencesAndCoalescesLatestRequest()
+    {
+        Assert.AreEqual(6, ComputeResourceLimiter.DefaultMaxLiveSurfaces);
+        Assert.AreEqual(200L * 1024L * 1024L, ComputeResourceLimiter.DefaultMaxLiveSurfaceBytes);
+        Assert.AreEqual(12, ComputeResourceLimiter.DefaultMaxGlobalOutstandingDispatches);
+        Assert.AreEqual(64L * 1024L * 1024L, ComputeResourceLimiter.CalculateSurfaceBytes(4096, 4096));
+
+        ComputeResourceLimits limits = ComputeResourceLimiter.CreateLimits();
+
+        // When capacity is idle, P5 6-tile batching is preserved without unnecessary throttling.
+        Assert.AreEqual(6, ComputeResourceLimiter.CalculateAllowedDispatchBatch(0, 0, 1_000_000_000L, 6, limits));
+        Assert.AreEqual(2, ComputeResourceLimiter.CalculateAllowedDispatchBatch(10, 0, 1_000_000_000L, 6, limits));
+        Assert.AreEqual(0, ComputeResourceLimiter.CalculateAllowedDispatchBatch(12, 0, 1_000_000_000L, 6, limits));
+
+        // Part A: 24 rapid restarts with coarse preview under completely delayed fences.
+        var restartTracker = new ComputeCapacityTracker<int>(limits);
+        for (int i = 1; i <= 24; i++)
+        {
+            restartTracker.SubmitRestart(new TrackedComputeRequest<int>(
+                Width: 1024,
+                Height: 1024,
+                PreviewWidth: 192,
+                PreviewHeight: 192,
+                TileCount: 36,
+                WorkUnitsPerTile: 1_200_000_000L,
+                PreviewWorkUnits: 150_000_000L,
+                Payload: i));
+
+            restartTracker.Step(desiredBatchTiles: 6);
+            restartTracker.Step(desiredBatchTiles: 6);
+
+            Assert.IsTrue(restartTracker.LiveSurfaceCount <= limits.MaxLiveSurfaces,
+                $"Restart {i}: LiveSurfaceCount={restartTracker.LiveSurfaceCount} exceeded {limits.MaxLiveSurfaces}");
+            Assert.IsTrue(restartTracker.LiveSurfaceBytes <= limits.MaxLiveSurfaceBytes,
+                $"Restart {i}: LiveSurfaceBytes={restartTracker.LiveSurfaceBytes} exceeded {limits.MaxLiveSurfaceBytes}");
+            Assert.IsTrue(restartTracker.OutstandingDispatches <= limits.MaxGlobalOutstandingDispatches,
+                $"Restart {i}: OutstandingDispatches={restartTracker.OutstandingDispatches} exceeded {limits.MaxGlobalOutstandingDispatches}");
+            Assert.IsTrue(restartTracker.OutstandingWorkUnits <= limits.MaxGlobalOutstandingWorkUnits,
+                $"Restart {i}: OutstandingWorkUnits={restartTracker.OutstandingWorkUnits} exceeded {limits.MaxGlobalOutstandingWorkUnits}");
+        }
+
+        Assert.IsTrue(restartTracker.DeferredCoalesceCount > 0, "Delayed restarts should coalesce stale deferred requests.");
+        Assert.IsTrue(restartTracker.TotalWorkSurfacesAllocated < 24, "Full-res surfaces must allocate lazily.");
+
+        restartTracker.DrainAll(desiredBatchTiles: 6);
+        Assert.IsFalse(restartTracker.HasPendingRequest);
+        Assert.AreEqual(24, restartTracker.LastPublishedPayload);
+        Assert.IsTrue(restartTracker.LastPublishedComplete);
+        Assert.AreEqual(0, restartTracker.OutstandingDispatches);
+        Assert.AreEqual(0L, restartTracker.OutstandingWorkUnits);
+        Assert.IsTrue(restartTracker.LiveSurfaceCount <= 4);
+
+        // Part B: 4096x4096 (64 MB per surface) rapid restarts must stay strictly under the 200 MB cap.
+        var largeTracker = new ComputeCapacityTracker<int>(limits);
+        for (int i = 1; i <= 10; i++)
+        {
+            largeTracker.SubmitRestart(new TrackedComputeRequest<int>(
+                Width: 4096,
+                Height: 4096,
+                PreviewWidth: 0,
+                PreviewHeight: 0,
+                TileCount: 64,
+                WorkUnitsPerTile: 1_000_000_000L,
+                PreviewWorkUnits: 0L,
+                Payload: i));
+            largeTracker.Step(desiredBatchTiles: 6);
+
+            Assert.IsTrue(largeTracker.LiveSurfaceBytes <= limits.MaxLiveSurfaceBytes,
+                $"Large restart {i}: LiveSurfaceBytes={largeTracker.LiveSurfaceBytes} exceeded 200 MB");
+        }
+
+        largeTracker.DrainAll(desiredBatchTiles: 6);
+        Assert.AreEqual(10, largeTracker.LastPublishedPayload);
+        Assert.IsTrue(largeTracker.LastPublishedComplete);
+        Assert.AreEqual(0, largeTracker.OutstandingDispatches);
+        Assert.IsTrue(largeTracker.PeakLiveSurfaceBytes <= limits.MaxLiveSurfaceBytes);
+    }
 }
