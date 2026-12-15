@@ -158,3 +158,116 @@ internal sealed class AsyncMetricsTracker
         return false;
     }
 }
+
+internal readonly record struct DrawSubmissionRecord(
+    ulong DrawId,
+    ulong JobId,
+    bool IsTopDownMode,
+    bool IsPreviewFrame);
+
+internal readonly record struct DrawTimingGroupStats(
+    int Submitted,
+    int Measured,
+    int Missing,
+    double MedianMs,
+    double P95Ms);
+
+/// <summary>
+/// Captures raw per-draw GPU timing completions before interactive HUD job-ID filtering
+/// so benchmarks observe every submitted navigation draw across delayed and out-of-order arrivals.
+/// </summary>
+internal sealed class NavigationDrawTimingCollector
+{
+    private readonly Dictionary<ulong, DrawSubmissionRecord> _submittedByDrawId = new();
+    private readonly Dictionary<ulong, double> _measuredByDrawId = new();
+    private bool _windowOpen;
+
+    public int TotalSubmitted => _submittedByDrawId.Count;
+
+    public int TotalMeasured => _measuredByDrawId.Count;
+
+    public int TotalMissing => TotalSubmitted - TotalMeasured;
+
+    public bool AllMeasured => TotalSubmitted == TotalMeasured;
+
+    public void BeginWindow()
+    {
+        _submittedByDrawId.Clear();
+        _measuredByDrawId.Clear();
+        _windowOpen = true;
+    }
+
+    public void EndWindow()
+    {
+        _windowOpen = false;
+    }
+
+    public void RecordSubmission(DrawSubmissionRecord submission)
+    {
+        if (!_windowOpen || submission.DrawId == 0)
+            return;
+
+        _submittedByDrawId.TryAdd(submission.DrawId, submission);
+    }
+
+    public bool OnRawTiming(CompletedGpuTiming timing)
+    {
+        if (timing.Category != GpuTimingCategory.Draw || timing.DrawId == 0)
+            return false;
+
+        if (!_submittedByDrawId.ContainsKey(timing.DrawId))
+            return false;
+
+        // Ignore repeated arrivals so each submitted draw is counted strictly once.
+        return _measuredByDrawId.TryAdd(timing.DrawId, timing.ElapsedMs);
+    }
+
+    public DrawTimingGroupStats GetGroupStats(bool isTopDownMode, bool isPreviewFrame) =>
+        ComputeStats(record => record.IsTopDownMode == isTopDownMode && record.IsPreviewFrame == isPreviewFrame);
+
+    public DrawTimingGroupStats GetViewStats(bool isTopDownMode) =>
+        ComputeStats(record => record.IsTopDownMode == isTopDownMode);
+
+    private DrawTimingGroupStats ComputeStats(Func<DrawSubmissionRecord, bool> predicate)
+    {
+        int submitted = 0;
+        var samples = new List<double>();
+        foreach (DrawSubmissionRecord record in _submittedByDrawId.Values)
+        {
+            if (!predicate(record))
+                continue;
+
+            submitted++;
+            if (_measuredByDrawId.TryGetValue(record.DrawId, out double elapsedMs))
+                samples.Add(elapsedMs);
+        }
+
+        int measured = samples.Count;
+        int missing = submitted - measured;
+        if (measured == 0)
+            return new DrawTimingGroupStats(submitted, 0, missing, 0.0, 0.0);
+
+        samples.Sort();
+        return new DrawTimingGroupStats(
+            submitted,
+            measured,
+            missing,
+            CalculatePercentile(samples, 0.5),
+            CalculatePercentile(samples, 0.95));
+    }
+
+    private static double CalculatePercentile(List<double> sorted, double percentile)
+    {
+        if (sorted.Count == 0)
+            return 0.0;
+
+        double index = (sorted.Count - 1) * percentile;
+        int lo = (int)Math.Floor(index);
+        int hi = (int)Math.Ceiling(index);
+        if (lo == hi)
+            return sorted[lo];
+
+        double t = index - lo;
+        return sorted[lo] * (1.0 - t) + sorted[hi] * t;
+    }
+}

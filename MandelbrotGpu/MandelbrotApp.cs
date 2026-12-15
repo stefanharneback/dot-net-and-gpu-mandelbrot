@@ -202,6 +202,12 @@ public sealed class MandelbrotApp : IDisposable
                 _iterationController.Zoom,
                 CurrentPrecisionMode));
 
+    internal event Action<DrawSubmissionRecord>? DrawSubmitted;
+
+    internal event Action<CompletedGpuTiming>? RawGpuTimingPolled;
+
+    internal int PendingGpuTimerQueryCount => _timerQueries?.PendingQueryCount ?? 0;
+
     internal HeightFieldFrame? CurrentDisplayedFrame => _currentFrame;
 
     internal int LiveComputeSurfaceCount => _compute?.LiveSurfaceCount ?? 0;
@@ -257,7 +263,10 @@ public sealed class MandelbrotApp : IDisposable
 
         _timerQueries.PollCompleted(_completedGpuTimings);
         foreach (CompletedGpuTiming timing in _completedGpuTimings)
+        {
+            RawGpuTimingPolled?.Invoke(timing);
             _metricsTracker.ApplyGpuTiming(timing);
+        }
     }
 
     internal void RenderHeadlessOnly(double deltaTime) => OnRender(deltaTime);
@@ -815,6 +824,7 @@ public sealed class MandelbrotApp : IDisposable
             _timerQueries.PollCompleted(_completedGpuTimings);
             foreach (CompletedGpuTiming timing in _completedGpuTimings)
             {
+                RawGpuTimingPolled?.Invoke(timing);
                 if (_metricsTracker.ApplyGpuTiming(timing))
                     stateChanged = true;
             }
@@ -981,13 +991,25 @@ public sealed class MandelbrotApp : IDisposable
             return;
 
         long drawStart = Stopwatch.GetTimestamp();
-        bool drawQueryStarted = _timerQueries?.Begin(_currentFrame.JobId, GpuTimingCategory.Draw) ?? false;
+        ulong drawId = 0;
+        bool drawQueryStarted = _timerQueries?.BeginDraw(
+            _currentFrame.JobId,
+            _camera.IsTopDownMode,
+            _currentFrame.IsPreview,
+            out drawId) ?? false;
 
         float aspect = (float)_window.Size.X / _window.Size.Y;
         RenderScene(aspect, linearOutput: false);
 
         if (drawQueryStarted)
+        {
             _timerQueries!.End();
+            DrawSubmitted?.Invoke(new DrawSubmissionRecord(
+                drawId,
+                _currentFrame.JobId,
+                _camera.IsTopDownMode,
+                _currentFrame.IsPreview));
+        }
 
         double drawCpuSubmitMs = Stopwatch.GetElapsedTime(drawStart).TotalMilliseconds;
         _metricsTracker.OnFrameRendered(_currentFrame.JobId, drawCpuSubmitMs, Stopwatch.GetTimestamp());

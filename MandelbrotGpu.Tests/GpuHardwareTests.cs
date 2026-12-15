@@ -1661,63 +1661,88 @@ public sealed class GpuHardwareTests
                 return default;
             }
 
-            static (double FrameP95Ms, double FrameMedianMs, double DrawMedianMs, double DrawP95Ms, int Previews, int Frames, int MinMesh, int MaxMesh)
-                RunNavBenchmark(MandelbrotApp appInstance, IWindow hostWindow, bool orbitDuringNav, double durationMs = 1000.0, int minFrames = 90)
+            static (double FrameP95Ms, double FrameMedianMs, DrawTimingGroupStats ViewStats, DrawTimingGroupStats PreviewStats, DrawTimingGroupStats FullStats, int Previews, int Frames, int MinMesh, int MaxMesh)
+                RunNavBenchmark(MandelbrotApp appInstance, GL glContext, IWindow hostWindow, bool orbitDuringNav, bool expectedTopDownMode, int targetFrames = 144)
             {
+                // Flush and drain pre-window queries before opening the benchmark collection window.
+                glContext.Finish();
+                appInstance.PollHeadlessTimersOnly();
+
+                var collector = new NavigationDrawTimingCollector();
+                Action<DrawSubmissionRecord> onSubmitted = record => collector.RecordSubmission(record);
+                Action<CompletedGpuTiming> onTiming = timing => collector.OnRawTiming(timing);
+
                 ulong lastJobId = appInstance.CurrentDisplayedFrame?.JobId ?? 0;
                 int previews = 0;
                 int minMesh = int.MaxValue;
                 int maxMesh = 0;
-                var frameIntervals = new List<double>(256);
-                var drawSamples = new List<double>(256);
+                var frameIntervals = new List<double>(targetFrames);
+                const double fixedDt = 1.0 / 60.0;
 
-                appInstance.SetSyntheticHeldKey(SilkKey.D, true);
-                long benchStartTs = Stopwatch.GetTimestamp();
-                long prevTs = benchStartTs;
-                int frames = 0;
-                while (frames < minFrames || Stopwatch.GetElapsedTime(benchStartTs).TotalMilliseconds < durationMs)
+                appInstance.DrawSubmitted += onSubmitted;
+                appInstance.RawGpuTimingPolled += onTiming;
+                try
                 {
-                    long nowTs = Stopwatch.GetTimestamp();
-                    double rawDt = Stopwatch.GetElapsedTime(prevTs, nowTs).TotalSeconds;
-                    prevTs = nowTs;
-                    double dt = frames == 0 ? 1.0 / 60.0 : Math.Clamp(rawDt, 0.001, 0.05);
+                    collector.BeginWindow();
+                    appInstance.SetSyntheticHeldKey(SilkKey.D, true);
 
-                    if (orbitDuringNav)
-                        appInstance.ActiveCamera.Orbit(0.4f, 0.05f);
-
-                    appInstance.StepHeadlessFrame(dt);
-                    hostWindow.SwapBuffers();
-
-                    double intervalMs = Stopwatch.GetElapsedTime(nowTs).TotalMilliseconds;
-                    frameIntervals.Add(intervalMs);
-                    frames++;
-
-                    HeightFieldFrame? cur = appInstance.CurrentDisplayedFrame;
-                    if (cur != null && cur.JobId != lastJobId && cur.IsPreview)
+                    for (int frames = 0; frames < targetFrames; frames++)
                     {
-                        lastJobId = cur.JobId;
-                        previews++;
+                        long frameStartTs = Stopwatch.GetTimestamp();
+
+                        if (orbitDuringNav)
+                            appInstance.ActiveCamera.Orbit(0.4f, 0.05f);
+
+                        appInstance.StepHeadlessFrame(fixedDt);
+                        hostWindow.SwapBuffers();
+
+                        frameIntervals.Add(Stopwatch.GetElapsedTime(frameStartTs).TotalMilliseconds);
+
+                        HeightFieldFrame? cur = appInstance.CurrentDisplayedFrame;
+                        if (cur != null && cur.JobId != lastJobId && cur.IsPreview)
+                        {
+                            lastJobId = cur.JobId;
+                            previews++;
+                        }
+
+                        int activeMesh = appInstance.RenderMeshResolution;
+                        if (activeMesh < minMesh) minMesh = activeMesh;
+                        if (activeMesh > maxMesh) maxMesh = activeMesh;
                     }
 
-                    int activeMesh = appInstance.RenderMeshResolution;
-                    if (activeMesh < minMesh) minMesh = activeMesh;
-                    if (activeMesh > maxMesh) maxMesh = activeMesh;
+                    collector.EndWindow();
+                    appInstance.SetSyntheticHeldKey(SilkKey.D, false);
 
-                    PerformanceMetrics m = appInstance.LatestPerformanceMetrics;
-                    if (!m.DrawGpuMsPending && m.DrawGpuMs > 0.0)
-                        drawSamples.Add(m.DrawGpuMs);
+                    glContext.Flush();
+                    var drainSw = Stopwatch.StartNew();
+                    while (!collector.AllMeasured && drainSw.Elapsed < TimeSpan.FromSeconds(2.0))
+                    {
+                        appInstance.PollHeadlessTimersOnly();
+                        if (!collector.AllMeasured)
+                            Thread.Sleep(0);
+                    }
+                }
+                finally
+                {
+                    appInstance.SetSyntheticHeldKey(SilkKey.D, false);
+                    appInstance.DrawSubmitted -= onSubmitted;
+                    appInstance.RawGpuTimingPolled -= onTiming;
                 }
 
-                appInstance.SetSyntheticHeldKey(SilkKey.D, false);
+                Assert.IsTrue(collector.TotalSubmitted > 0, "Expected submitted draw timings during navigation window.");
+                Assert.AreEqual(0, collector.TotalMissing,
+                    $"Missing {collector.TotalMissing}/{collector.TotalSubmitted} navigation draw GPU timings after draining.");
+
                 RunComputeBenchmark(appInstance, hostWindow, paceMs: 0.0);
 
                 return (
                     Percentile(frameIntervals, 0.95),
                     Percentile(frameIntervals, 0.5),
-                    Percentile(drawSamples, 0.5),
-                    Percentile(drawSamples, 0.95),
+                    collector.GetViewStats(expectedTopDownMode),
+                    collector.GetGroupStats(expectedTopDownMode, isPreviewFrame: true),
+                    collector.GetGroupStats(expectedTopDownMode, isPreviewFrame: false),
                     previews,
-                    frames,
+                    targetFrames,
                     minMesh,
                     maxMesh);
             }
@@ -1836,26 +1861,30 @@ public sealed class GpuHardwareTests
 
             var settled3D = MeasureSettledDrawGpuMs(app, gl);
             int settledMesh3D = app.RenderMeshResolution;
-            var nav3D = RunNavBenchmark(app, window, orbitDuringNav: true);
+            var nav3D = RunNavBenchmark(app, gl, window, orbitDuringNav: true, expectedTopDownMode: false);
 
             app.DispatchTestCommand(SilkKey.Number6);
             RunComputeBenchmark(app, window, paceMs: 0.0);
             app.DispatchTestCommand(SilkKey.Space); // Enter 2D Top-Down
             var settled2D = MeasureSettledDrawGpuMs(app, gl);
-            var nav2D = RunNavBenchmark(app, window, orbitDuringNav: false);
+            var nav2D = RunNavBenchmark(app, gl, window, orbitDuringNav: false, expectedTopDownMode: true);
             app.DispatchTestCommand(SilkKey.Space); // Restore 3D
 
             Console.WriteLine(
                 $"[Matched Draw 3D Quality Preset6 Shading=Full] SettledMesh={settledMesh3D} | " +
                 $"SettledDrawMedian={settled3D.MedianDrawMs:F3} ms (P95={settled3D.P95DrawMs:F3} ms) | " +
                 $"PreviewMesh={preview3D.ActiveMesh} | PreviewDrawMedian={preview3D.MedianDrawMs:F3} ms (P95={preview3D.P95DrawMs:F3} ms) | " +
-                $"NavFrames={nav3D.Frames} | NavFrameP95={nav3D.FrameP95Ms:F2} ms | NavFrameMedian={nav3D.FrameMedianMs:F2} ms | " +
-                $"NavDrawMedian={nav3D.DrawMedianMs:F3} ms (P95={nav3D.DrawP95Ms:F3} ms) | " +
+                $"NavFrames={nav3D.Frames} | NavFrameMedian={nav3D.FrameMedianMs:F2} ms (P95={nav3D.FrameP95Ms:F2} ms) | " +
+                $"NavDrawAll={nav3D.ViewStats.Submitted}/{nav3D.ViewStats.Measured} Missing={nav3D.ViewStats.Missing} Median={nav3D.ViewStats.MedianMs:F3} ms (P95={nav3D.ViewStats.P95Ms:F3} ms) | " +
+                $"PreviewGroup={nav3D.PreviewStats.Submitted}/{nav3D.PreviewStats.Measured} Missing={nav3D.PreviewStats.Missing} Median={nav3D.PreviewStats.MedianMs:F3} ms (P95={nav3D.PreviewStats.P95Ms:F3} ms) | " +
+                $"FullGroup={nav3D.FullStats.Submitted}/{nav3D.FullStats.Measured} Missing={nav3D.FullStats.Missing} Median={nav3D.FullStats.MedianMs:F3} ms (P95={nav3D.FullStats.P95Ms:F3} ms) | " +
                 $"Previews={nav3D.Previews} | MeshRange={nav3D.MinMesh}..{nav3D.MaxMesh}");
             Console.WriteLine(
                 $"[Matched Draw 2D Quality Preset6] SettledDrawMedian={settled2D.MedianDrawMs:F3} ms (P95={settled2D.P95DrawMs:F3} ms) | " +
-                $"NavFrames={nav2D.Frames} | NavFrameP95={nav2D.FrameP95Ms:F2} ms | NavFrameMedian={nav2D.FrameMedianMs:F2} ms | " +
-                $"NavDrawMedian={nav2D.DrawMedianMs:F3} ms (P95={nav2D.DrawP95Ms:F3} ms) | " +
+                $"NavFrames={nav2D.Frames} | NavFrameMedian={nav2D.FrameMedianMs:F2} ms (P95={nav2D.FrameP95Ms:F2} ms) | " +
+                $"NavDrawAll={nav2D.ViewStats.Submitted}/{nav2D.ViewStats.Measured} Missing={nav2D.ViewStats.Missing} Median={nav2D.ViewStats.MedianMs:F3} ms (P95={nav2D.ViewStats.P95Ms:F3} ms) | " +
+                $"PreviewGroup={nav2D.PreviewStats.Submitted}/{nav2D.PreviewStats.Measured} Missing={nav2D.PreviewStats.Missing} Median={nav2D.PreviewStats.MedianMs:F3} ms (P95={nav2D.PreviewStats.P95Ms:F3} ms) | " +
+                $"FullGroup={nav2D.FullStats.Submitted}/{nav2D.FullStats.Measured} Missing={nav2D.FullStats.Missing} Median={nav2D.FullStats.MedianMs:F3} ms (P95={nav2D.FullStats.P95Ms:F3} ms) | " +
                 $"Previews={nav2D.Previews} | Tris={app.LastSubmittedTriangleCount} | Used2DPlane={app.LastRenderUsed2DPlane}");
 
             Assert.AreEqual(GLEnum.NoError, gl.GetError());

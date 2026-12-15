@@ -612,4 +612,77 @@ public sealed class ComputeAndIterationTests
         Assert.AreEqual(0, largeTracker.OutstandingDispatches);
         Assert.IsTrue(largeTracker.PeakLiveSurfaceBytes <= limits.MaxLiveSurfaceBytes);
     }
+
+    [TestMethod]
+    public void R2_NavigationDrawTimingCollector_HandlesDelayedRepeatedOutOfOrderAndSharedJobIdPreviewFull()
+    {
+        var collector = new NavigationDrawTimingCollector();
+
+        // Pre-window (warm-up) submission must be ignored.
+        collector.RecordSubmission(new DrawSubmissionRecord(DrawId: 9, JobId: 499, IsTopDownMode: false, IsPreviewFrame: false));
+        Assert.AreEqual(0, collector.TotalSubmitted);
+
+        collector.BeginWindow();
+        collector.RecordSubmission(new DrawSubmissionRecord(DrawId: 10, JobId: 500, IsTopDownMode: false, IsPreviewFrame: true));
+        collector.RecordSubmission(new DrawSubmissionRecord(DrawId: 11, JobId: 501, IsTopDownMode: false, IsPreviewFrame: true));
+        collector.RecordSubmission(new DrawSubmissionRecord(DrawId: 12, JobId: 501, IsTopDownMode: false, IsPreviewFrame: false)); // Same JobId 501 as preview!
+        collector.RecordSubmission(new DrawSubmissionRecord(DrawId: 13, JobId: 502, IsTopDownMode: true, IsPreviewFrame: true));
+        collector.RecordSubmission(new DrawSubmissionRecord(DrawId: 14, JobId: 502, IsTopDownMode: true, IsPreviewFrame: false));
+        collector.EndWindow();
+
+        // Post-window submission must be ignored.
+        collector.RecordSubmission(new DrawSubmissionRecord(DrawId: 15, JobId: 503, IsTopDownMode: true, IsPreviewFrame: false));
+        Assert.AreEqual(5, collector.TotalSubmitted);
+        Assert.AreEqual(5, collector.TotalMissing);
+        Assert.IsFalse(collector.AllMeasured);
+
+        // Warm-up, compute-category, and post-window raw timings must be ignored.
+        Assert.IsFalse(collector.OnRawTiming(new CompletedGpuTiming(499, GpuTimingCategory.Draw, 0.50, DrawId: 9)));
+        Assert.IsFalse(collector.OnRawTiming(new CompletedGpuTiming(500, GpuTimingCategory.Compute, 9.00, DrawId: 10)));
+        Assert.IsFalse(collector.OnRawTiming(new CompletedGpuTiming(503, GpuTimingCategory.Draw, 0.33, DrawId: 15)));
+
+        // Out-of-order arrivals + preview/full sharing JobId=501 + duplicate draw timing ignored (keeps first).
+        Assert.IsTrue(collector.OnRawTiming(new CompletedGpuTiming(502, GpuTimingCategory.Draw, 0.025, DrawId: 14, IsTopDownMode: true, IsPreviewFrame: false)));
+        Assert.IsTrue(collector.OnRawTiming(new CompletedGpuTiming(501, GpuTimingCategory.Draw, 1.450, DrawId: 12, IsTopDownMode: false, IsPreviewFrame: false)));
+        Assert.IsTrue(collector.OnRawTiming(new CompletedGpuTiming(500, GpuTimingCategory.Draw, 0.110, DrawId: 10, IsTopDownMode: false, IsPreviewFrame: true)));
+        Assert.IsFalse(collector.OnRawTiming(new CompletedGpuTiming(500, GpuTimingCategory.Draw, 9.999, DrawId: 10, IsTopDownMode: false, IsPreviewFrame: true)));
+        Assert.IsTrue(collector.OnRawTiming(new CompletedGpuTiming(502, GpuTimingCategory.Draw, 0.015, DrawId: 13, IsTopDownMode: true, IsPreviewFrame: true)));
+
+        // Before delayed DrawId=11 arrives, Missing must be 1.
+        Assert.AreEqual(4, collector.TotalMeasured);
+        Assert.AreEqual(1, collector.TotalMissing);
+        Assert.IsFalse(collector.AllMeasured);
+
+        DrawTimingGroupStats preview3DBeforeDrain = collector.GetGroupStats(isTopDownMode: false, isPreviewFrame: true);
+        Assert.AreEqual(2, preview3DBeforeDrain.Submitted);
+        Assert.AreEqual(1, preview3DBeforeDrain.Measured);
+        Assert.AreEqual(1, preview3DBeforeDrain.Missing);
+
+        // Delayed DrawId=11 arrives after EndWindow().
+        Assert.IsTrue(collector.OnRawTiming(new CompletedGpuTiming(501, GpuTimingCategory.Draw, 0.130, DrawId: 11, IsTopDownMode: false, IsPreviewFrame: true)));
+        Assert.AreEqual(5, collector.TotalSubmitted);
+        Assert.AreEqual(5, collector.TotalMeasured);
+        Assert.AreEqual(0, collector.TotalMissing);
+        Assert.IsTrue(collector.AllMeasured);
+
+        DrawTimingGroupStats preview3D = collector.GetGroupStats(isTopDownMode: false, isPreviewFrame: true);
+        Assert.AreEqual((2, 2, 0), (preview3D.Submitted, preview3D.Measured, preview3D.Missing));
+        Assert.AreEqual(0.120, preview3D.MedianMs, 1e-6);
+
+        DrawTimingGroupStats full3D = collector.GetGroupStats(isTopDownMode: false, isPreviewFrame: false);
+        Assert.AreEqual((1, 1, 0), (full3D.Submitted, full3D.Measured, full3D.Missing));
+        Assert.AreEqual(1.450, full3D.MedianMs, 1e-6);
+
+        DrawTimingGroupStats preview2D = collector.GetGroupStats(isTopDownMode: true, isPreviewFrame: true);
+        Assert.AreEqual((1, 1, 0), (preview2D.Submitted, preview2D.Measured, preview2D.Missing));
+        Assert.AreEqual(0.015, preview2D.MedianMs, 1e-6);
+
+        DrawTimingGroupStats full2D = collector.GetGroupStats(isTopDownMode: true, isPreviewFrame: false);
+        Assert.AreEqual((1, 1, 0), (full2D.Submitted, full2D.Measured, full2D.Missing));
+        Assert.AreEqual(0.025, full2D.MedianMs, 1e-6);
+
+        DrawTimingGroupStats view2D = collector.GetViewStats(isTopDownMode: true);
+        Assert.AreEqual((2, 2, 0), (view2D.Submitted, view2D.Measured, view2D.Missing));
+        Assert.AreEqual(0.020, view2D.MedianMs, 1e-6);
+    }
 }
