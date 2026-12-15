@@ -22,13 +22,17 @@ public static class ComputeResourceLimiter
     public static readonly ComputeResourceLimits DefaultLimits = CreateLimits();
 
     /// <summary>
-    /// Computes the pixel byte footprint of an R32F height-field surface.
+    /// Computes the pixel byte footprint of an R32F height-field surface (plus optional RGBA8 auxiliary surface).
     /// </summary>
-    public static long CalculateSurfaceBytes(int width, int height)
+    public static long CalculateSurfaceBytes(int width, int height) =>
+        CalculateSurfaceBytes(width, height, includeAux: false);
+
+    public static long CalculateSurfaceBytes(int width, int height, bool includeAux)
     {
         long safeWidth = Math.Max(width, 1);
         long safeHeight = Math.Max(height, 1);
-        return safeWidth * safeHeight * sizeof(float);
+        long bytesPerPixel = includeAux ? sizeof(float) + 4L : sizeof(float);
+        return safeWidth * safeHeight * bytesPerPixel;
     }
 
     public static long CalculateMaxGlobalOutstandingWorkUnits(

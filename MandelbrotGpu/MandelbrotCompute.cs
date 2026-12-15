@@ -59,7 +59,9 @@ public sealed class MandelbrotCompute : IDisposable
     internal const int MinTileSize = 32;
     internal const long DefaultMaxPassWorkUnits = 1_500_000_000L;
     private const int OrbitStateStrideBytes = 48; // Covers both FP32 (32B) and FP64 (48B) std430 OrbitState structs.
+    private const int AuxOrbitStateStrideBytes = 32; // Covers std430 AuxOrbitState struct.
     private const nuint SmallOrbitStateBytes = OrbitStateStrideBytes * 2;
+    private const nuint SmallAuxOrbitStateBytes = AuxOrbitStateStrideBytes * 2;
     private const int MaxPooledFreeSurfaces = 2;
 
     private readonly record struct ComputeProgramBinding(
@@ -81,7 +83,8 @@ public sealed class MandelbrotCompute : IDisposable
         int UMaxIterations,
         int UJuliaC,
         int UJuliaCX,
-        int UJuliaCY);
+        int UJuliaCY,
+        int ULog2PixelStep);
 
     private readonly record struct InFlightPass(
         nint Fence,
@@ -108,6 +111,7 @@ public sealed class MandelbrotCompute : IDisposable
         double JuliaY,
         FractalKind FractalType,
         string PrecisionStatus,
+        bool EnableAux,
         double XMin,
         double XMax,
         double YMin,
@@ -120,11 +124,12 @@ public sealed class MandelbrotCompute : IDisposable
     {
         private readonly GL _gl;
 
-        public HeightFieldSurface(GL gl, int width, int height)
+        public HeightFieldSurface(GL gl, int width, int height, bool hasAux = false)
         {
             _gl = gl;
             Width = width;
             Height = height;
+            HasAux = hasAux;
 
             HeightTexture = _gl.GenTexture();
             _gl.ActiveTexture(TextureUnit.Texture0);
@@ -144,6 +149,27 @@ public sealed class MandelbrotCompute : IDisposable
                 PixelType.Float,
                 (void*)0);
 
+            if (hasAux)
+            {
+                AuxTexture = _gl.GenTexture();
+                _gl.ActiveTexture(TextureUnit.Texture0);
+                _gl.BindTexture(TextureTarget.Texture2D, AuxTexture);
+                _gl.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)GLEnum.Linear);
+                _gl.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)GLEnum.Linear);
+                _gl.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)GLEnum.ClampToEdge);
+                _gl.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)GLEnum.ClampToEdge);
+                _gl.TexImage2D(
+                    TextureTarget.Texture2D,
+                    0,
+                    (int)InternalFormat.Rgba8,
+                    (uint)width,
+                    (uint)height,
+                    0,
+                    PixelFormat.Rgba,
+                    PixelType.UnsignedByte,
+                    (void*)0);
+            }
+
             BoundsBuffer = _gl.GenBuffer();
             _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, BoundsBuffer);
             _gl.BufferData(BufferTargetARB.ShaderStorageBuffer, 2 * sizeof(uint), null, BufferUsageARB.DynamicCopy);
@@ -151,6 +177,8 @@ public sealed class MandelbrotCompute : IDisposable
         }
 
         public uint HeightTexture { get; }
+        public uint AuxTexture { get; }
+        public bool HasAux { get; }
         public uint BoundsBuffer { get; }
         public int Width { get; }
         public int Height { get; }
@@ -174,6 +202,8 @@ public sealed class MandelbrotCompute : IDisposable
 
             Disposed = true;
             _gl.DeleteTexture(HeightTexture);
+            if (AuxTexture != 0)
+                _gl.DeleteTexture(AuxTexture);
             _gl.DeleteBuffer(BoundsBuffer);
         }
     }
@@ -187,6 +217,7 @@ public sealed class MandelbrotCompute : IDisposable
         public required DispatchPlan Plan { get; init; }
         public required ComputeProgramBinding Binding { get; init; }
         public required FractalKind FractalType { get; init; }
+        public required bool EnableAux { get; init; }
         public required double CenterX { get; init; }
         public required double CenterY { get; init; }
         public required double Zoom { get; init; }
@@ -217,6 +248,7 @@ public sealed class MandelbrotCompute : IDisposable
 
     public PrecisionMode CurrentPrecisionMode { get; set; } = PrecisionMode.Auto;
     public bool EnableCoarsePreview { get; set; }
+    public bool EnableAuxiliaryFeatures { get; set; }
     public bool IsComputing { get; private set; }
     public bool HasPendingCompute { get; private set; }
     public float ComputeProgress { get; private set; } = 1f;
@@ -448,30 +480,33 @@ public sealed class MandelbrotCompute : IDisposable
         {
             long total = 0;
             if (_publishedSurface is { Disposed: false })
-                total += ComputeResourceLimiter.CalculateSurfaceBytes(_publishedSurface.Width, _publishedSurface.Height);
+                total += CalculateSurfaceBytes(_publishedSurface);
             if (_activeJob?.Surface is { Disposed: false } workSurface)
-                total += ComputeResourceLimiter.CalculateSurfaceBytes(workSurface.Width, workSurface.Height);
+                total += CalculateSurfaceBytes(workSurface);
             if (_activeJob?.PreviewSurface is { Disposed: false } previewSurface)
-                total += ComputeResourceLimiter.CalculateSurfaceBytes(previewSurface.Width, previewSurface.Height);
+                total += CalculateSurfaceBytes(previewSurface);
             if (_cachedPreviewSurface is { Disposed: false })
-                total += ComputeResourceLimiter.CalculateSurfaceBytes(_cachedPreviewSurface.Width, _cachedPreviewSurface.Height);
+                total += CalculateSurfaceBytes(_cachedPreviewSurface);
 
             for (int i = 0; i < _retiredSurfaces.Count; i++)
             {
                 HeightFieldSurface retiredSurface = _retiredSurfaces[i].Surface;
                 if (!retiredSurface.Disposed)
-                    total += ComputeResourceLimiter.CalculateSurfaceBytes(retiredSurface.Width, retiredSurface.Height);
+                    total += CalculateSurfaceBytes(retiredSurface);
             }
 
             foreach (HeightFieldSurface free in _freeSurfaces)
             {
                 if (!free.Disposed)
-                    total += ComputeResourceLimiter.CalculateSurfaceBytes(free.Width, free.Height);
+                    total += CalculateSurfaceBytes(free);
             }
 
             return total;
         }
     }
+
+    private static long CalculateSurfaceBytes(HeightFieldSurface surface) =>
+        ComputeResourceLimiter.CalculateSurfaceBytes(surface.Width, surface.Height, surface.HasAux);
 
     internal int GlobalOutstandingDispatches
     {
@@ -520,13 +555,16 @@ public sealed class MandelbrotCompute : IDisposable
 
     private readonly GL _gl;
     private readonly GpuTimerQueryPool? _timerQueries;
-    private readonly Dictionary<(FractalKind Kind, ComputePrecision Precision), ComputeProgramBinding> _programs = new();
+    private readonly Dictionary<(FractalKind Kind, ComputePrecision Precision, bool EnableAux), ComputeProgramBinding> _programs = new();
     private readonly List<RetiredSurface> _retiredSurfaces = new();
     private readonly Stack<HeightFieldSurface> _freeSurfaces = new();
     private readonly uint _ssboOrbitState;
     private readonly uint _ssboSmallOrbitState;
+    private readonly uint _ssboAuxOrbitState;
+    private readonly uint _ssboSmallAuxOrbitState;
     private readonly uint _ssboActiveCount;
     private nuint _orbitStateCapacityBytes;
+    private nuint _auxOrbitStateCapacityBytes;
 
     internal uint LastDispatchedProgramHandle { get; private set; }
     internal ulong ActiveJobId => _activeJob?.JobId ?? _pendingRequest?.JobId ?? 0;
@@ -556,10 +594,12 @@ public sealed class MandelbrotCompute : IDisposable
         Height = height;
 
         // Pre-warm default Mandelbrot FP32 shader at startup to validate compute shader support early.
-        GetOrCreateProgram(FractalKind.Mandelbrot, ComputePrecision.FP32);
+        GetOrCreateProgram(FractalKind.Mandelbrot, ComputePrecision.FP32, enableAux: false);
 
         _ssboOrbitState = _gl.GenBuffer();
         _ssboSmallOrbitState = _gl.GenBuffer();
+        _ssboAuxOrbitState = _gl.GenBuffer();
+        _ssboSmallAuxOrbitState = _gl.GenBuffer();
         _ssboActiveCount = _gl.GenBuffer();
         unsafe
         {
@@ -573,6 +613,13 @@ public sealed class MandelbrotCompute : IDisposable
                 _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, _ssboOrbitState);
                 _gl.BufferData(BufferTargetARB.ShaderStorageBuffer, SmallOrbitStateBytes, zeroPtr, BufferUsageARB.DynamicCopy);
                 _orbitStateCapacityBytes = SmallOrbitStateBytes;
+
+                _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, _ssboSmallAuxOrbitState);
+                _gl.BufferData(BufferTargetARB.ShaderStorageBuffer, SmallAuxOrbitStateBytes, zeroPtr, BufferUsageARB.StaticDraw);
+
+                _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, _ssboAuxOrbitState);
+                _gl.BufferData(BufferTargetARB.ShaderStorageBuffer, SmallAuxOrbitStateBytes, zeroPtr, BufferUsageARB.DynamicCopy);
+                _auxOrbitStateCapacityBytes = SmallAuxOrbitStateBytes;
             }
 
             uint zero = 0u;
@@ -584,13 +631,13 @@ public sealed class MandelbrotCompute : IDisposable
         Console.WriteLine("Fractal compute initialized with OpenGL Compute Shaders.");
     }
 
-    private ComputeProgramBinding GetOrCreateProgram(FractalKind kind, ComputePrecision precision)
+    private ComputeProgramBinding GetOrCreateProgram(FractalKind kind, ComputePrecision precision, bool enableAux)
     {
-        var key = (kind, precision);
+        var key = (kind, precision, enableAux);
         if (_programs.TryGetValue(key, out ComputeProgramBinding existing))
             return existing;
 
-        string source = Shaders.BuildComputeShaderSource(kind, precision);
+        string source = Shaders.BuildComputeShaderSource(kind, precision, enableAux);
         uint handle = CreateComputeProgram(source);
         var binding = new ComputeProgramBinding(
             handle,
@@ -611,7 +658,8 @@ public sealed class MandelbrotCompute : IDisposable
             _gl.GetUniformLocation(handle, "uMaxIterations"),
             _gl.GetUniformLocation(handle, "uJuliaC"),
             _gl.GetUniformLocation(handle, "uJuliaCX"),
-            _gl.GetUniformLocation(handle, "uJuliaCY"));
+            _gl.GetUniformLocation(handle, "uJuliaCY"),
+            _gl.GetUniformLocation(handle, "uLog2PixelStep"));
 
         _programs[key] = binding;
         return binding;
@@ -780,18 +828,19 @@ public sealed class MandelbrotCompute : IDisposable
     /// </summary>
     public ulong BeginCompute()
     {
+        bool enableAux = EnableAuxiliaryFeatures;
         ComputeResourceLimits limits = ResourceLimits;
         DispatchPlan plan = PlanDispatch();
         CoarsePreviewPlan? previewPlan = EnableCoarsePreview
             ? PlanCoarsePreview(Width, Height, MaxIterations, CenterX, CenterY, Zoom, CurrentPrecisionMode, plan, MaxPassWorkUnits)
             : null;
 
-        long fullBytes = ComputeResourceLimiter.CalculateSurfaceBytes(Width, Height);
+        long fullBytes = ComputeResourceLimiter.CalculateSurfaceBytes(Width, Height, enableAux);
         long previewBytes = previewPlan.HasValue
-            ? ComputeResourceLimiter.CalculateSurfaceBytes(previewPlan.Value.Width, previewPlan.Value.Height)
+            ? ComputeResourceLimiter.CalculateSurfaceBytes(previewPlan.Value.Width, previewPlan.Value.Height, enableAux)
             : 0L;
         long pinnedPublishedBytes = _publishedSurface is { Disposed: false } pub
-            ? ComputeResourceLimiter.CalculateSurfaceBytes(pub.Width, pub.Height)
+            ? CalculateSurfaceBytes(pub)
             : 0L;
 
         if (previewPlan.HasValue &&
@@ -829,6 +878,7 @@ public sealed class MandelbrotCompute : IDisposable
             JuliaConstantY,
             FractalType,
             PrecisionStatus,
+            enableAux,
             CenterX - rangeX,
             CenterX + rangeX,
             CenterY - rangeY,
@@ -868,11 +918,11 @@ public sealed class MandelbrotCompute : IDisposable
         bool hasPreview = request.PreviewPlan.HasValue;
         int initialW = hasPreview ? request.PreviewPlan!.Value.Width : request.Width;
         int initialH = hasPreview ? request.PreviewPlan!.Value.Height : request.Height;
-        long initialBytes = ComputeResourceLimiter.CalculateSurfaceBytes(initialW, initialH);
+        long initialBytes = ComputeResourceLimiter.CalculateSurfaceBytes(initialW, initialH, request.EnableAux);
 
         bool hasMatchingPooled = hasPreview
-            ? (_cachedPreviewSurface is { Disposed: false } cached && cached.Width == initialW && cached.Height == initialH)
-            : HasMatchingFreeSurface(initialW, initialH);
+            ? (_cachedPreviewSurface is { Disposed: false } cached && cached.Width == initialW && cached.Height == initialH && cached.HasAux == request.EnableAux)
+            : HasMatchingFreeSurface(initialW, initialH, request.EnableAux);
 
         if (!hasMatchingPooled)
         {
@@ -882,7 +932,7 @@ public sealed class MandelbrotCompute : IDisposable
         }
 
         _pendingRequest = null;
-        ComputeProgramBinding binding = GetOrCreateProgram(request.FractalType, request.Plan.Precision);
+        ComputeProgramBinding binding = GetOrCreateProgram(request.FractalType, request.Plan.Precision, request.EnableAux);
         _activeJob = new ComputeJobState
         {
             JobId = request.JobId,
@@ -892,6 +942,7 @@ public sealed class MandelbrotCompute : IDisposable
             Plan = request.Plan,
             Binding = binding,
             FractalType = request.FractalType,
+            EnableAux = request.EnableAux,
             CenterX = request.CenterX,
             CenterY = request.CenterY,
             Zoom = request.Zoom,
@@ -981,7 +1032,7 @@ public sealed class MandelbrotCompute : IDisposable
         {
             if (job.Surface == null)
             {
-                if (!TryAcquireWorkSurface(job.Width, job.Height, out HeightFieldSurface? workSurface) || workSurface == null)
+                if (!TryAcquireWorkSurface(job.Width, job.Height, job.EnableAux, out HeightFieldSurface? workSurface) || workSurface == null)
                 {
                     ComputeProgress = Math.Max(ComputeProgress, job.PreviewPublished ? 0.05f : 0.01f);
                     RecordResourcePeaks();
@@ -990,7 +1041,12 @@ public sealed class MandelbrotCompute : IDisposable
 
                 workSurface.ClearBounds();
                 if (isMultiPass)
-                    EnsureOrbitStateCapacity(Math.Min(job.Plan.TileSize, job.Width) * Math.Min(job.Plan.TileSize, job.Height));
+                {
+                    int maxTilePixels = Math.Min(job.Plan.TileSize, job.Width) * Math.Min(job.Plan.TileSize, job.Height);
+                    EnsureOrbitStateCapacity(maxTilePixels);
+                    if (job.EnableAux)
+                        EnsureAuxOrbitStateCapacity(maxTilePixels);
+                }
 
                 job.Surface = workSurface;
             }
@@ -1001,6 +1057,7 @@ public sealed class MandelbrotCompute : IDisposable
             BindComputeResources(
                 job.Binding,
                 job.Surface,
+                job.EnableAux,
                 persistOrbitState: isMultiPass,
                 job.MaxIterations,
                 job.Plan.Precision,
@@ -1152,6 +1209,7 @@ public sealed class MandelbrotCompute : IDisposable
                 Zoom = job.Zoom,
                 MaxIterations = job.MaxIterations,
                 TextureHandle = completedSurface.HeightTexture,
+                AuxTextureHandle = completedSurface.AuxTexture,
                 BoundsBufferHandle = completedSurface.BoundsBuffer,
                 IsComplete = true,
                 Progress = 1f
@@ -1189,14 +1247,14 @@ public sealed class MandelbrotCompute : IDisposable
                 return null;
             }
 
-            if (!TryAcquirePreviewSurface(previewPlan.Width, previewPlan.Height, out HeightFieldSurface? previewSurface) ||
+            if (!TryAcquirePreviewSurface(previewPlan.Width, previewPlan.Height, job.EnableAux, out HeightFieldSurface? previewSurface) ||
                 previewSurface == null)
             {
                 return null;
             }
 
             long submitStart = Stopwatch.GetTimestamp();
-            ComputeProgramBinding previewBinding = GetOrCreateProgram(job.FractalType, previewPlan.Dispatch.Precision);
+            ComputeProgramBinding previewBinding = GetOrCreateProgram(job.FractalType, previewPlan.Dispatch.Precision, job.EnableAux);
             previewSurface.ClearBounds();
             job.PreviewSurface = previewSurface;
             job.PreviewWorkUnits = previewWorkUnits;
@@ -1204,6 +1262,7 @@ public sealed class MandelbrotCompute : IDisposable
             BindComputeResources(
                 previewBinding,
                 previewSurface,
+                job.EnableAux,
                 persistOrbitState: false,
                 previewPlan.MaxIterations,
                 previewPlan.Dispatch.Precision,
@@ -1284,6 +1343,7 @@ public sealed class MandelbrotCompute : IDisposable
             Zoom = job.Zoom,
             MaxIterations = previewPlan.MaxIterations,
             TextureHandle = surface.HeightTexture,
+            AuxTextureHandle = surface.AuxTexture,
             BoundsBufferHandle = surface.BoundsBuffer,
             IsPreview = true,
             IsComplete = false,
@@ -1297,6 +1357,7 @@ public sealed class MandelbrotCompute : IDisposable
     private void BindComputeResources(
         ComputeProgramBinding binding,
         HeightFieldSurface surface,
+        bool enableAux,
         bool persistOrbitState,
         int maxIterations,
         ComputePrecision precision,
@@ -1311,6 +1372,12 @@ public sealed class MandelbrotCompute : IDisposable
         _gl.BindBufferBase(BufferTargetARB.ShaderStorageBuffer, 2, persistOrbitState ? _ssboOrbitState : _ssboSmallOrbitState);
         _gl.BindBufferBase(BufferTargetARB.ShaderStorageBuffer, 3, _ssboActiveCount);
         _gl.BindImageTexture(0, surface.HeightTexture, 0, false, 0, GLEnum.WriteOnly, GLEnum.R32f);
+        if (enableAux && surface.AuxTexture != 0)
+        {
+            _gl.BindImageTexture(4, surface.AuxTexture, 0, false, 0, GLEnum.WriteOnly, GLEnum.Rgba8);
+            _gl.BindBufferBase(BufferTargetARB.ShaderStorageBuffer, 5, persistOrbitState ? _ssboAuxOrbitState : _ssboSmallAuxOrbitState);
+        }
+
         _gl.UseProgram(binding.Handle);
         LastDispatchedProgramHandle = binding.Handle;
 
@@ -1318,6 +1385,13 @@ public sealed class MandelbrotCompute : IDisposable
         _gl.Uniform1(binding.UHeight, surface.Height);
         _gl.Uniform1(binding.UMaxIterations, maxIterations);
         _gl.Uniform1(binding.UPersistState, persistOrbitState ? 1 : 0);
+        if (binding.ULog2PixelStep >= 0)
+        {
+            double stepX = surface.Width > 1 ? (xMax - xMin) / (surface.Width - 1) : (xMax - xMin);
+            double stepY = surface.Height > 1 ? (yMax - yMin) / (surface.Height - 1) : (yMax - yMin);
+            float log2PixelStep = (float)Math.Log2(Math.Max(Math.Min(Math.Abs(stepX), Math.Abs(stepY)), 1e-300));
+            _gl.Uniform1(binding.ULog2PixelStep, log2PixelStep);
+        }
 
         BindPrecisionUniforms(
             binding,
@@ -1587,23 +1661,23 @@ public sealed class MandelbrotCompute : IDisposable
         }
     }
 
-    private bool HasMatchingFreeSurface(int width, int height)
+    private bool HasMatchingFreeSurface(int width, int height, bool enableAux)
     {
         foreach (HeightFieldSurface candidate in _freeSurfaces)
         {
-            if (!candidate.Disposed && candidate.Width == width && candidate.Height == height)
+            if (!candidate.Disposed && candidate.Width == width && candidate.Height == height && candidate.HasAux == enableAux)
                 return true;
         }
         return false;
     }
 
-    private bool TryAcquirePreviewSurface(int width, int height, out HeightFieldSurface? surface)
+    private bool TryAcquirePreviewSurface(int width, int height, bool enableAux, out HeightFieldSurface? surface)
     {
         if (_cachedPreviewSurface != null)
         {
             HeightFieldSurface cached = _cachedPreviewSurface;
             _cachedPreviewSurface = null;
-            if (!cached.Disposed && cached.Width == width && cached.Height == height)
+            if (!cached.Disposed && cached.Width == width && cached.Height == height && cached.HasAux == enableAux)
             {
                 surface = cached;
                 return true;
@@ -1612,7 +1686,7 @@ public sealed class MandelbrotCompute : IDisposable
             cached.Dispose();
         }
 
-        long neededBytes = ComputeResourceLimiter.CalculateSurfaceBytes(width, height);
+        long neededBytes = ComputeResourceLimiter.CalculateSurfaceBytes(width, height, enableAux);
         TrimIdleSurfaces(neededBytes);
         if (!ComputeResourceLimiter.CanAllocateSurface(LiveSurfaceCount, LiveSurfaceBytes, neededBytes, ResourceLimits))
         {
@@ -1620,16 +1694,16 @@ public sealed class MandelbrotCompute : IDisposable
             return false;
         }
 
-        surface = new HeightFieldSurface(_gl, width, height);
+        surface = new HeightFieldSurface(_gl, width, height, enableAux);
         return true;
     }
 
-    private bool TryAcquireWorkSurface(int width, int height, out HeightFieldSurface? surface)
+    private bool TryAcquireWorkSurface(int width, int height, bool enableAux, out HeightFieldSurface? surface)
     {
         while (_freeSurfaces.Count > 0)
         {
             HeightFieldSurface candidate = _freeSurfaces.Pop();
-            if (!candidate.Disposed && candidate.Width == width && candidate.Height == height)
+            if (!candidate.Disposed && candidate.Width == width && candidate.Height == height && candidate.HasAux == enableAux)
             {
                 surface = candidate;
                 return true;
@@ -1638,7 +1712,7 @@ public sealed class MandelbrotCompute : IDisposable
             candidate.Dispose();
         }
 
-        long neededBytes = ComputeResourceLimiter.CalculateSurfaceBytes(width, height);
+        long neededBytes = ComputeResourceLimiter.CalculateSurfaceBytes(width, height, enableAux);
         TrimIdleSurfaces(neededBytes);
         if (!ComputeResourceLimiter.CanAllocateSurface(LiveSurfaceCount, LiveSurfaceBytes, neededBytes, ResourceLimits))
         {
@@ -1646,7 +1720,7 @@ public sealed class MandelbrotCompute : IDisposable
             return false;
         }
 
-        surface = new HeightFieldSurface(_gl, width, height);
+        surface = new HeightFieldSurface(_gl, width, height, enableAux);
         return true;
     }
 
@@ -1656,9 +1730,10 @@ public sealed class MandelbrotCompute : IDisposable
             return;
 
         ComputeResourceLimits limits = ResourceLimits;
-        long bytes = ComputeResourceLimiter.CalculateSurfaceBytes(surface.Width, surface.Height);
+        long bytes = CalculateSurfaceBytes(surface);
         if (surface.Width == Width &&
             surface.Height == Height &&
+            surface.HasAux == EnableAuxiliaryFeatures &&
             _freeSurfaces.Count < MaxPooledFreeSurfaces &&
             LiveSurfaceCount < limits.MaxLiveSurfaces &&
             LiveSurfaceBytes + bytes <= limits.MaxLiveSurfaceBytes)
@@ -1679,8 +1754,9 @@ public sealed class MandelbrotCompute : IDisposable
         _cachedPreviewSurface = null;
 
         ComputeResourceLimits limits = ResourceLimits;
-        long bytes = ComputeResourceLimiter.CalculateSurfaceBytes(surface.Width, surface.Height);
-        if (LiveSurfaceCount < limits.MaxLiveSurfaces &&
+        long bytes = CalculateSurfaceBytes(surface);
+        if (surface.HasAux == EnableAuxiliaryFeatures &&
+            LiveSurfaceCount < limits.MaxLiveSurfaces &&
             LiveSurfaceBytes + bytes <= limits.MaxLiveSurfaceBytes)
         {
             _cachedPreviewSurface = surface;
@@ -1736,6 +1812,18 @@ public sealed class MandelbrotCompute : IDisposable
         _gl.BufferData(BufferTargetARB.ShaderStorageBuffer, requiredBytes, null, BufferUsageARB.DynamicCopy);
         _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, 0);
         _orbitStateCapacityBytes = requiredBytes;
+    }
+
+    private unsafe void EnsureAuxOrbitStateCapacity(int maxTilePixels)
+    {
+        nuint requiredBytes = (nuint)Math.Max(1, maxTilePixels) * AuxOrbitStateStrideBytes;
+        if (requiredBytes <= _auxOrbitStateCapacityBytes)
+            return;
+
+        _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, _ssboAuxOrbitState);
+        _gl.BufferData(BufferTargetARB.ShaderStorageBuffer, requiredBytes, null, BufferUsageARB.DynamicCopy);
+        _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, 0);
+        _auxOrbitStateCapacityBytes = requiredBytes;
     }
 
     private unsafe void ClearActiveCount()
@@ -1799,6 +1887,8 @@ public sealed class MandelbrotCompute : IDisposable
         _programs.Clear();
         _gl.DeleteBuffer(_ssboOrbitState);
         _gl.DeleteBuffer(_ssboSmallOrbitState);
+        _gl.DeleteBuffer(_ssboAuxOrbitState);
+        _gl.DeleteBuffer(_ssboSmallAuxOrbitState);
         _gl.DeleteBuffer(_ssboActiveCount);
     }
 }

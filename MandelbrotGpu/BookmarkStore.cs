@@ -28,7 +28,8 @@ public sealed record ViewBookmark(
     bool IsTopDownMode,
     float? OrbitTargetX = null,
     float? OrbitTargetY = null,
-    float? OrbitTargetZ = null);
+    float? OrbitTargetZ = null,
+    VisualSettings? VisualSettings = null);
 
 public static class BookmarkStore
 {

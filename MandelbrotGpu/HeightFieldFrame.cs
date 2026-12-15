@@ -52,6 +52,8 @@ public sealed class HeightFieldFrame
 
     public uint TextureHandle { get; internal set; }
 
+    public uint AuxTextureHandle { get; internal set; }
+
     public uint BoundsBufferHandle { get; internal set; }
 
     public double TextureUploadMs { get; internal set; }

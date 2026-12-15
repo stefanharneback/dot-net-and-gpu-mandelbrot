@@ -17,23 +17,21 @@ layout(std430, binding = 1) readonly buffer MinMaxBuffer {
 };
 
 uniform sampler2D uHeightField;
+uniform sampler2D uAuxField;
+uniform int uHasAux;
 uniform mat4 uModel;
 uniform mat4 uView;
 uniform mat4 uProjection;
 uniform float uHeightScale;
 uniform vec2 uTexelSize;
+uniform int uHeightSource;
+uniform float uHeightCurvePower;
 
 out vec3 vNormal;
 out vec3 vFragPos;
 out float vValue;
 out float vHeight;
 out vec2 vUv;
-
-float sampleRawHeight(vec2 uv)
-{
-    vec2 clampedUv = clamp(uv, uTexelSize * 0.5, vec2(1.0) - (uTexelSize * 0.5));
-    return texture(uHeightField, clampedUv).r;
-}
 
 float normalizeHeight(float rawValue)
 {
@@ -46,22 +44,46 @@ float normalizeHeight(float rawValue)
     return clamp((rawValue - minVal) / range, 0.0, 1.0);
 }
 
+float computeDisplayHeight(vec2 uv, out float rawValueOut)
+{
+    vec2 halfTexel = uTexelSize * 0.5;
+    vec2 clampedUv = clamp(uv, halfTexel, vec2(1.0) - halfTexel);
+    float rawValue = texture(uHeightField, clampedUv).r;
+    rawValueOut = rawValue;
+
+    if (rawValue <= 0.0 || bMinVal == 0xFFFFFFFFu || bMaxVal == 0u)
+        return 0.0;
+
+    float h = normalizeHeight(rawValue);
+    if (uHasAux != 0 && uHeightSource != 0)
+    {
+        float deRidge = texture(uAuxField, clampedUv).r;
+        float deHeight = clamp(mix(0.08, 1.0, deRidge), 0.0, 1.0);
+        h = (uHeightSource == 1) ? deHeight : mix(h, deHeight, 0.45);
+    }
+
+    if (abs(uHeightCurvePower - 1.0) > 0.001 && h > 0.0)
+        h = pow(h, clamp(uHeightCurvePower, 0.25, 4.0));
+
+    return h * uHeightScale;
+}
+
 void main()
 {
     vec2 halfTexel = uTexelSize * 0.5;
-    vec2 clampedCenterUv = clamp(aUv, halfTexel, vec2(1.0) - halfTexel);
-    float rawValue = texture(uHeightField, clampedCenterUv).r;
-    float height = normalizeHeight(rawValue) * uHeightScale;
+    float rawValue;
+    float height = computeDisplayHeight(aUv, rawValue);
 
     vec2 uvL = clamp(aUv - vec2(uTexelSize.x, 0.0), halfTexel, vec2(1.0) - halfTexel);
     vec2 uvR = clamp(aUv + vec2(uTexelSize.x, 0.0), halfTexel, vec2(1.0) - halfTexel);
     vec2 uvD = clamp(aUv - vec2(0.0, uTexelSize.y), halfTexel, vec2(1.0) - halfTexel);
     vec2 uvU = clamp(aUv + vec2(0.0, uTexelSize.y), halfTexel, vec2(1.0) - halfTexel);
 
-    float leftH = normalizeHeight(texture(uHeightField, uvL).r) * uHeightScale;
-    float rightH = normalizeHeight(texture(uHeightField, uvR).r) * uHeightScale;
-    float downH = normalizeHeight(texture(uHeightField, uvD).r) * uHeightScale;
-    float upH = normalizeHeight(texture(uHeightField, uvU).r) * uHeightScale;
+    float dummyRaw;
+    float leftH = computeDisplayHeight(uvL, dummyRaw);
+    float rightH = computeDisplayHeight(uvR, dummyRaw);
+    float downH = computeDisplayHeight(uvD, dummyRaw);
+    float upH = computeDisplayHeight(uvU, dummyRaw);
 
     float dxWorld = max((uvR.x - uvL.x) * 2.0, 0.00001);
     float dzWorld = max((uvU.y - uvD.y) * 2.0, 0.00001);
@@ -96,22 +118,27 @@ layout(std430, binding = 1) readonly buffer MinMaxBuffer {
 
 uniform sampler2D uHeightField;
 uniform sampler2D uPalette;
+uniform sampler2D uAuxField;
+uniform int uHasAux;
 uniform vec2 uTexelSize;
 uniform float uHeightScale;
 uniform vec3 uLightDir;
 uniform vec3 uViewPos;
 uniform float uPaletteCycles;
+uniform float uPalettePhase;
 uniform int uShadingMode;
 uniform int uLinearOutput;
+uniform int uColorMode;
+uniform int uInteriorMode;
+uniform int uToneMapping;
+uniform int uHeightSource;
+uniform float uHeightCurvePower;
+uniform int uHeightShadows;
+uniform int uMaterialMode;
+uniform float uWaterLevel;
+uniform int uAntiSparkle;
 
 out vec4 FragColor;
-
-float sampleFragRawHeight(vec2 uv)
-{
-    vec2 halfTexel = uTexelSize * 0.5;
-    vec2 clampedUv = clamp(uv, halfTexel, vec2(1.0) - halfTexel);
-    return texture(uHeightField, clampedUv).r;
-}
 
 float normalizeFragHeight(float rawValue)
 {
@@ -122,6 +149,28 @@ float normalizeFragHeight(float rawValue)
     float maxVal = uintBitsToFloat(bMaxVal);
     float range = max(0.000001, maxVal - minVal);
     return clamp((rawValue - minVal) / range, 0.0, 1.0);
+}
+
+float sampleFragDisplayHeight(vec2 uv)
+{
+    vec2 halfTexel = uTexelSize * 0.5;
+    vec2 clampedUv = clamp(uv, halfTexel, vec2(1.0) - halfTexel);
+    float rawValue = texture(uHeightField, clampedUv).r;
+    if (rawValue <= 0.0 || bMinVal == 0xFFFFFFFFu || bMaxVal == 0u)
+        return 0.0;
+
+    float h = normalizeFragHeight(rawValue);
+    if (uHasAux != 0 && uHeightSource != 0)
+    {
+        float deRidge = texture(uAuxField, clampedUv).r;
+        float deHeight = clamp(mix(0.08, 1.0, deRidge), 0.0, 1.0);
+        h = (uHeightSource == 1) ? deHeight : mix(h, deHeight, 0.45);
+    }
+
+    if (abs(uHeightCurvePower - 1.0) > 0.001 && h > 0.0)
+        h = pow(h, clamp(uHeightCurvePower, 0.25, 4.0));
+
+    return h * uHeightScale;
 }
 
 float computeHeightFieldAO(vec2 uv, float centerHeight)
@@ -144,8 +193,8 @@ float computeHeightFieldAO(vec2 uv, float centerHeight)
     {
         vec2 off1 = dirs[i] * r1;
         vec2 off2 = dirs[i] * r2;
-        float h1 = normalizeFragHeight(sampleFragRawHeight(uv + off1)) * uHeightScale;
-        float h2 = normalizeFragHeight(sampleFragRawHeight(uv + off2)) * uHeightScale;
+        float h1 = sampleFragDisplayHeight(uv + off1);
+        float h2 = sampleFragDisplayHeight(uv + off2);
         float dh1 = max(h1 - centerHeight, 0.0);
         float dh2 = max(h2 - centerHeight, 0.0);
         float dWorld1 = max(length(off1 * 2.0), 0.0001);
@@ -160,6 +209,45 @@ float computeHeightFieldAO(vec2 uv, float centerHeight)
     return clamp(1.0 - occlusion * 0.58, 0.42, 1.0);
 }
 
+float computeHeightFieldShadow(vec2 uv, float centerHeight, vec3 lightDir)
+{
+    vec2 lightXZ = lightDir.xz;
+    float horizLen = length(lightXZ);
+    if (horizLen < 0.001 || lightDir.y <= 0.001)
+        return 1.0;
+
+    vec2 marchDir = (lightXZ / horizLen);
+    float tanElev = lightDir.y / horizLen;
+    float maxRadiusUv = 0.075;
+    float minOcclusion = 1.0;
+
+    for (int stepIdx = 1; stepIdx <= 16; stepIdx++)
+    {
+        float t = float(stepIdx) / 16.0;
+        float distUv = maxRadiusUv * (t * t + 0.06 * t);
+        vec2 sampleUv = uv + marchDir * distUv;
+        if (sampleUv.x <= 0.0 || sampleUv.x >= 1.0 || sampleUv.y <= 0.0 || sampleUv.y >= 1.0)
+            break;
+
+        float distWorld = distUv * 2.0;
+        float rayHeight = centerHeight + distWorld * tanElev;
+        float terrainH = sampleFragDisplayHeight(sampleUv);
+        float blocker = terrainH - rayHeight;
+        if (blocker > 0.0)
+        {
+            float penumbra = clamp(1.0 - (blocker / max(distWorld * 0.45, 0.015)), 0.18, 1.0);
+            minOcclusion = min(minOcclusion, penumbra);
+        }
+        else
+        {
+            float softEdge = clamp((-blocker) / max(distWorld * 0.25, 0.012), 0.0, 1.0);
+            minOcclusion = min(minOcclusion, mix(0.24, 1.0, softEdge));
+        }
+    }
+
+    return clamp(minOcclusion, 0.22, 1.0);
+}
+
 vec3 samplePalette(float value)
 {
     if (value <= 0.0)
@@ -169,7 +257,7 @@ vec3 samplePalette(float value)
     float emphasizedValue = mix(normalizedValue, sqrt(normalizedValue), 0.68);
     float primaryBand = emphasizedValue * uPaletteCycles;
     float secondaryBand = (emphasizedValue * emphasizedValue * 0.75 + normalizedValue * 1.6) * (uPaletteCycles * 0.45);
-    float paletteT = fract(mix(fract(primaryBand), fract(secondaryBand), 0.24));
+    float paletteT = fract(mix(fract(primaryBand), fract(secondaryBand), 0.24) + uPalettePhase);
 
     vec3 paletteColor = texture(uPalette, vec2(paletteT, 0.5)).rgb;
     float contour = smoothstep(0.12, 0.88, fract(primaryBand * 2.1 + secondaryBand));
@@ -178,53 +266,216 @@ vec3 samplePalette(float value)
     return clamp(paletteColor, 0.0, 1.0);
 }
 
+vec3 applyExteriorColoring(float normValue, vec4 aux)
+{
+    vec3 classicColor = samplePalette(normValue);
+    if (uHasAux == 0 || uColorMode == 0)
+        return classicColor;
+
+    float deRidge = aux.r;
+    float trapVal = aux.g;
+    float stripeVal = aux.b;
+
+    if (uColorMode == 1)
+    {
+        vec3 glowTint = mix(classicColor, vec3(1.0, 0.94, 0.84), 0.78);
+        return clamp(classicColor * (0.68 + 0.55 * (1.0 - deRidge)) + glowTint * pow(deRidge, 1.55) * 0.85, 0.0, 1.5);
+    }
+
+    if (uColorMode == 2)
+    {
+        float trapT = fract(trapVal * max(uPaletteCycles * 0.22, 1.2) + normValue * 0.35 + uPalettePhase);
+        vec3 trapColor = texture(uPalette, vec2(trapT, 0.5)).rgb;
+        return clamp(mix(classicColor * 0.42, trapColor, 0.62 + 0.32 * trapVal), 0.0, 1.2);
+    }
+
+    if (uColorMode == 3)
+    {
+        float stripeT = fract(normValue * uPaletteCycles * 0.52 + stripeVal * 0.68 + uPalettePhase);
+        vec3 stripeColor = texture(uPalette, vec2(stripeT, 0.5)).rgb;
+        float ribbon = 0.70 + 0.55 * stripeVal;
+        return clamp(mix(classicColor, stripeColor, 0.65) * ribbon, 0.0, 1.25);
+    }
+
+    float comboT = fract(normValue * uPaletteCycles * 0.55 + trapVal * 0.32 + stripeVal * 0.28 + uPalettePhase);
+    vec3 comboBase = texture(uPalette, vec2(comboT, 0.5)).rgb;
+    float harmonic = 0.76 + 0.40 * stripeVal;
+    vec3 comboLit = mix(classicColor, comboBase * harmonic, 0.65);
+    vec3 filament = mix(comboBase, vec3(1.0, 0.95, 0.88), 0.65);
+    return clamp(comboLit + filament * pow(deRidge, 1.75) * 0.58, 0.0, 1.45);
+}
+
+vec3 applyInteriorColoring(vec4 aux)
+{
+    if (uHasAux == 0 || uInteriorMode == 0)
+        return vec3(0.0);
+
+    float interiorPot = aux.r;
+    float trapVal = aux.g;
+    float stripeVal = aux.b;
+    float phase = aux.a;
+
+    if (uInteriorMode == 1)
+    {
+        float palCoord = fract(interiorPot * 0.72 + phase * 0.25 + uPalettePhase);
+        vec3 glassTint = texture(uPalette, vec2(palCoord, 0.5)).rgb;
+        float glow = 0.14 + 0.42 * pow(interiorPot, 1.4) + 0.24 * trapVal;
+        return clamp(mix(vec3(0.03, 0.05, 0.11), glassTint, 0.68) * glow, 0.0, 1.0);
+    }
+
+    float angleT = fract(phase * 2.0 + interiorPot * 0.4 + uPalettePhase);
+    vec3 phaseColor = texture(uPalette, vec2(angleT, 0.5)).rgb;
+    float shimmer = 0.28 + 0.52 * stripeVal + 0.25 * (1.0 - interiorPot);
+    return clamp(phaseColor * shimmer, 0.0, 1.0);
+}
+
+vec3 applyToneMapping(vec3 color)
+{
+    if (uToneMapping == 1)
+    {
+        vec3 mapped = (color * (2.51 * color + 0.03)) / (color * (2.43 * color + 0.59) + 0.14);
+        return clamp(mapped, 0.0, 1.0);
+    }
+
+    return color / (color + vec3(1.0));
+}
+
+vec3 shadeMetallicPbr(vec3 baseColor, vec3 norm, vec3 lightDir, vec3 viewDir, float ao, float shadow, float normalVar)
+{
+    vec3 halfDir = normalize(lightDir + viewDir);
+    float nDotV = max(dot(norm, viewDir), 0.001);
+    float nDotL = max(dot(norm, lightDir), 0.0);
+    float nDotH = max(dot(norm, halfDir), 0.0);
+    float hDotV = max(dot(halfDir, viewDir), 0.0);
+
+    float slope = clamp(norm.y, 0.0, 1.0);
+    float metallic = mix(0.18, 0.84, smoothstep(0.32, 0.92, slope));
+    float baseRough = mix(0.56, 0.18, smoothstep(0.25, 0.90, slope));
+    float roughness = clamp(baseRough + normalVar * 0.48, 0.10, 0.95);
+    float a = roughness * roughness;
+    float a2 = a * a;
+
+    float denom = nDotH * nDotH * (a2 - 1.0) + 1.0;
+    float dGgx = a2 / (3.14159265 * max(denom * denom, 1e-4));
+
+    float k = (roughness + 1.0);
+    k = (k * k) * 0.125;
+    float gV = nDotV / (nDotV * (1.0 - k) + k);
+    float gL = nDotL / (nDotL * (1.0 - k) + k);
+    float geom = gV * gL;
+
+    vec3 f0 = mix(vec3(0.04), baseColor, metallic);
+    vec3 fresnel = f0 + (1.0 - f0) * pow(1.0 - hDotV, 5.0);
+
+    vec3 spec = (dGgx * geom * fresnel) / max(4.0 * nDotV * nDotL, 0.05);
+    vec3 kd = (vec3(1.0) - fresnel) * (1.0 - metallic);
+    vec3 diffuse = kd * baseColor * 0.72;
+
+    vec3 skyAmb = mix(vec3(0.06, 0.07, 0.11), vec3(0.22, 0.28, 0.40), 0.5 + 0.5 * slope);
+    vec3 ambient = baseColor * skyAmb * ao * 0.75 + mix(vec3(0.04), baseColor, metallic) * fresnel * 0.22 * ao;
+    vec3 direct = (diffuse + spec) * vec3(1.15, 1.08, 0.98) * nDotL * shadow * mix(1.0, ao, 0.35);
+
+    float rim = pow(1.0 - nDotV, 3.0) * 0.16;
+    return ambient + direct + rim * baseColor;
+}
+
 void main()
 {
-    if (vValue <= 0.0 || bMinVal == 0xFFFFFFFFu || bMaxVal == 0u)
+    bool isInterior = (vValue <= 0.0 || bMinVal == 0xFFFFFFFFu || bMaxVal == 0u);
+    vec2 halfTexel = uTexelSize * 0.5;
+    vec2 clampedUv = clamp(vUv, halfTexel, vec2(1.0) - halfTexel);
+    vec4 aux = uHasAux != 0 ? texture(uAuxField, clampedUv) : vec4(0.0);
+    bool waterActive = (uWaterLevel > 0.001 && uHeightScale > 0.0001 && vHeight <= (uWaterLevel * uHeightScale));
+
+    if (isInterior && (uHasAux == 0 || uInteriorMode == 0) && !waterActive)
     {
         FragColor = vec4(0.0, 0.0, 0.0, 1.0);
         return;
     }
 
-    float minVal = uintBitsToFloat(bMinVal);
-    float maxVal = uintBitsToFloat(bMaxVal);
-
-    float range = max(0.000001, maxVal - minVal);
-    float normValue = max(0.0001, clamp((vValue - minVal) / range, 0.0, 1.0));
-
-    vec3 baseColor = samplePalette(normValue);
     vec3 norm = normalize(vNormal);
     vec3 lightDir = normalize(uLightDir);
     vec3 viewDir = normalize(uViewPos - vFragPos);
+
+    float normalVar = 0.0;
+    if (uAntiSparkle != 0)
+    {
+        vec3 dndx = dFdx(norm);
+        vec3 dndy = dFdy(norm);
+        normalVar = clamp(dot(dndx, dndx) + dot(dndy, dndy), 0.0, 1.0);
+    }
+
+    vec3 baseColor;
+    if (isInterior)
+    {
+        baseColor = applyInteriorColoring(aux);
+    }
+    else
+    {
+        float minVal = uintBitsToFloat(bMinVal);
+        float maxVal = uintBitsToFloat(bMaxVal);
+        float range = max(0.000001, maxVal - minVal);
+        float normValue = max(0.0001, clamp((vValue - minVal) / range, 0.0, 1.0));
+        baseColor = applyExteriorColoring(normValue, aux);
+    }
 
     float ao = 1.0;
     if (uShadingMode >= 2 && uHeightScale > 0.0001)
         ao = computeHeightFieldAO(vUv, vHeight);
 
-    vec3 ambient = 0.18 * ao * baseColor;
-    float diff = max(dot(norm, lightDir), 0.0);
-    vec3 diffuse = diff * baseColor * 0.85 * mix(1.0, ao, 0.50);
+    float shadow = 1.0;
+    if (uHeightShadows != 0 && uHeightScale > 0.0001)
+        shadow = computeHeightFieldShadow(vUv, vHeight, lightDir);
 
-    vec3 result = ambient + diffuse;
-
-    if (uShadingMode >= 1)
+    vec3 result;
+    if (uMaterialMode == 1 && uShadingMode >= 1)
     {
-        vec3 halfDir = normalize(lightDir + viewDir);
-        float spec = pow(max(dot(norm, halfDir), 0.0), 64.0);
-        vec3 specular = 0.4 * spec * vec3(1.0, 0.95, 0.9) * ao;
+        result = shadeMetallicPbr(baseColor, norm, lightDir, viewDir, ao, shadow, normalVar);
+    }
+    else
+    {
+        vec3 ambient = 0.18 * ao * baseColor;
+        float diff = max(dot(norm, lightDir), 0.0);
+        vec3 diffuse = diff * baseColor * 0.85 * mix(1.0, ao, 0.50) * shadow;
+        result = ambient + diffuse;
 
-        float rim = 1.0 - max(dot(viewDir, norm), 0.0);
-        rim = pow(rim, 3.0) * 0.15;
-        vec3 rimColor = rim * baseColor * 1.5;
+        if (uShadingMode >= 1)
+        {
+            vec3 halfDir = normalize(lightDir + viewDir);
+            float shininess = uAntiSparkle != 0 ? mix(64.0, 8.0, normalVar) : 64.0;
+            float specStrength = uAntiSparkle != 0 ? mix(0.4, 0.15, normalVar) : 0.4;
+            float spec = pow(max(dot(norm, halfDir), 0.0), shininess);
+            vec3 specular = specStrength * spec * vec3(1.0, 0.95, 0.9) * ao * shadow;
 
-        float fogFactor = exp(-vHeight * 0.5);
-        vec3 fogColor = vec3(0.02, 0.02, 0.05);
+            float rim = 1.0 - max(dot(viewDir, norm), 0.0);
+            rim = pow(rim, 3.0) * 0.15;
+            vec3 rimColor = rim * baseColor * 1.5;
 
-        result += specular + rimColor;
-        result = mix(result, fogColor, fogFactor * 0.1);
+            float fogFactor = exp(-vHeight * 0.5);
+            vec3 fogColor = vec3(0.02, 0.02, 0.05);
+
+            result += specular + rimColor;
+            result = mix(result, fogColor, fogFactor * 0.1);
+        }
     }
 
-    result = result / (result + vec3(1.0));
+    if (waterActive)
+    {
+        float waterWorldY = uWaterLevel * uHeightScale;
+        float depthRatio = clamp((waterWorldY - vHeight) / max(waterWorldY, 0.001), 0.0, 1.0);
+        vec2 waveDeriv = vec2(
+            sin(vFragPos.x * 28.0 + vFragPos.z * 11.0),
+            cos(vFragPos.z * 26.0 - vFragPos.x * 13.0)) * 0.035;
+        vec3 waterNorm = normalize(vec3(waveDeriv.x, 1.0, waveDeriv.y));
+        vec3 waterHalf = normalize(lightDir + viewDir);
+        float fresnelWater = 0.04 + 0.96 * pow(1.0 - max(dot(waterNorm, viewDir), 0.0), 5.0);
+        float waterSpec = pow(max(dot(waterNorm, waterHalf), 0.0), 140.0) * shadow;
+        vec3 shallowColor = mix(result * 0.72 + vec3(0.02, 0.09, 0.14), vec3(0.015, 0.055, 0.12), clamp(depthRatio * 0.85, 0.0, 0.92));
+        vec3 skyReflect = mix(vec3(0.14, 0.24, 0.42), vec3(0.45, 0.58, 0.78), clamp(lightDir.y, 0.1, 1.0));
+        result = mix(shallowColor, skyReflect, clamp(fresnelWater * 0.78, 0.05, 0.85)) + vec3(0.95, 0.92, 0.85) * waterSpec * 0.9;
+    }
+
+    result = applyToneMapping(result);
     if (uLinearOutput == 0)
         result = pow(result, vec3(1.0 / 2.2));
 
@@ -263,9 +514,16 @@ layout(std430, binding = 1) readonly buffer MinMaxBuffer {
 
 uniform sampler2D uHeightField;
 uniform sampler2D uPalette;
+uniform sampler2D uAuxField;
+uniform int uHasAux;
 uniform vec2 uTexelSize;
 uniform float uPaletteCycles;
+uniform float uPalettePhase;
 uniform int uLinearOutput;
+uniform int uColorMode;
+uniform int uInteriorMode;
+uniform int uToneMapping;
+uniform int uSuperSample;
 
 out vec4 FragColor;
 
@@ -278,7 +536,7 @@ vec3 samplePalette(float value)
     float emphasizedValue = mix(normalizedValue, sqrt(normalizedValue), 0.68);
     float primaryBand = emphasizedValue * uPaletteCycles;
     float secondaryBand = (emphasizedValue * emphasizedValue * 0.75 + normalizedValue * 1.6) * (uPaletteCycles * 0.45);
-    float paletteT = fract(mix(fract(primaryBand), fract(secondaryBand), 0.24));
+    float paletteT = fract(mix(fract(primaryBand), fract(secondaryBand), 0.24) + uPalettePhase);
 
     vec3 paletteColor = texture(uPalette, vec2(paletteT, 0.5)).rgb;
     float contour = smoothstep(0.12, 0.88, fract(primaryBand * 2.1 + secondaryBand));
@@ -287,30 +545,176 @@ vec3 samplePalette(float value)
     return clamp(paletteColor, 0.0, 1.0);
 }
 
-void main()
+vec3 applyTopDownToneMap(vec3 color)
 {
-    vec2 clampedUv = clamp(vUv, uTexelSize * 0.5, vec2(1.0) - (uTexelSize * 0.5));
+    if (uToneMapping == 1)
+    {
+        vec3 mapped = (color * (2.51 * color + 0.03)) / (color * (2.43 * color + 0.59) + 0.14);
+        return clamp(mapped, 0.0, 1.0);
+    }
+
+    return color / (color + vec3(1.0));
+}
+
+vec3 evaluateTopDownSample(vec2 sampleUv)
+{
+    vec2 halfTexel = uTexelSize * 0.5;
+    vec2 clampedUv = clamp(sampleUv, halfTexel, vec2(1.0) - halfTexel);
     float rawValue = texture(uHeightField, clampedUv).r;
+    vec4 aux = uHasAux != 0 ? texture(uAuxField, clampedUv) : vec4(0.0);
 
     if (rawValue <= 0.0 || bMinVal == 0xFFFFFFFFu || bMaxVal == 0u)
     {
-        FragColor = vec4(0.0, 0.0, 0.0, 1.0);
-        return;
+        if (uHasAux == 0 || uInteriorMode == 0)
+            return vec3(0.0);
+
+        float interiorPot = aux.r;
+        float trapVal = aux.g;
+        float stripeVal = aux.b;
+        float phase = aux.a;
+        if (uInteriorMode == 1)
+        {
+            float palCoord = fract(interiorPot * 0.72 + phase * 0.25 + uPalettePhase);
+            vec3 glassTint = texture(uPalette, vec2(palCoord, 0.5)).rgb;
+            float glow = 0.14 + 0.42 * pow(interiorPot, 1.4) + 0.24 * trapVal;
+            return clamp(mix(vec3(0.03, 0.05, 0.11), glassTint, 0.68) * glow, 0.0, 1.0);
+        }
+
+        float angleT = fract(phase * 2.0 + interiorPot * 0.4 + uPalettePhase);
+        vec3 phaseColor = texture(uPalette, vec2(angleT, 0.5)).rgb;
+        float shimmer = 0.28 + 0.52 * stripeVal + 0.25 * (1.0 - interiorPot);
+        return clamp(phaseColor * shimmer, 0.0, 1.0);
     }
 
     float minVal = uintBitsToFloat(bMinVal);
     float maxVal = uintBitsToFloat(bMaxVal);
-
     float range = max(0.000001, maxVal - minVal);
     float normValue = max(0.0001, clamp((rawValue - minVal) / range, 0.0, 1.0));
 
     vec3 baseColor = samplePalette(normValue);
-    vec3 result = baseColor * 1.03;
-    result = result / (result + vec3(1.0));
+    if (uHasAux != 0 && uColorMode != 0)
+    {
+        float deRidge = aux.r;
+        float trapVal = aux.g;
+        float stripeVal = aux.b;
+        if (uColorMode == 1)
+        {
+            vec3 glowTint = mix(baseColor, vec3(1.0, 0.94, 0.84), 0.78);
+            baseColor = clamp(baseColor * (0.68 + 0.55 * (1.0 - deRidge)) + glowTint * pow(deRidge, 1.55) * 0.85, 0.0, 1.5);
+        }
+        else if (uColorMode == 2)
+        {
+            float trapT = fract(trapVal * max(uPaletteCycles * 0.22, 1.2) + normValue * 0.35 + uPalettePhase);
+            vec3 trapColor = texture(uPalette, vec2(trapT, 0.5)).rgb;
+            baseColor = clamp(mix(baseColor * 0.42, trapColor, 0.62 + 0.32 * trapVal), 0.0, 1.2);
+        }
+        else if (uColorMode == 3)
+        {
+            float stripeT = fract(normValue * uPaletteCycles * 0.52 + stripeVal * 0.68 + uPalettePhase);
+            vec3 stripeColor = texture(uPalette, vec2(stripeT, 0.5)).rgb;
+            baseColor = clamp(mix(baseColor, stripeColor, 0.65) * (0.70 + 0.55 * stripeVal), 0.0, 1.25);
+        }
+        else
+        {
+            float comboT = fract(normValue * uPaletteCycles * 0.55 + trapVal * 0.32 + stripeVal * 0.28 + uPalettePhase);
+            vec3 comboBase = texture(uPalette, vec2(comboT, 0.5)).rgb;
+            vec3 filament = mix(comboBase, vec3(1.0, 0.95, 0.88), 0.65);
+            baseColor = clamp(mix(baseColor, comboBase * (0.76 + 0.40 * stripeVal), 0.65) + filament * pow(deRidge, 1.75) * 0.58, 0.0, 1.45);
+        }
+    }
+
+    return baseColor * 1.03;
+}
+
+void main()
+{
+    vec3 hdrColor;
+    if (uSuperSample <= 1)
+    {
+        hdrColor = evaluateTopDownSample(vUv);
+    }
+    else
+    {
+        int gridN = (uSuperSample >= 4) ? 4 : 2;
+        vec2 span = max(fwidth(vUv), uTexelSize);
+        vec3 sum = vec3(0.0);
+        float invN = 1.0 / float(gridN);
+        for (int sy = 0; sy < gridN; sy++)
+        {
+            for (int sx = 0; sx < gridN; sx++)
+            {
+                vec2 offset = (vec2(float(sx) + 0.5, float(sy) + 0.5) * invN) - vec2(0.5);
+                // Slight rotation matrix reduces axis-aligned Moire on fine tendrils.
+                vec2 rotated = vec2(offset.x * 0.9659258 - offset.y * 0.2588190,
+                                    offset.x * 0.2588190 + offset.y * 0.9659258);
+                sum += evaluateTopDownSample(vUv + rotated * span);
+            }
+        }
+        hdrColor = sum / float(gridN * gridN);
+    }
+
+    vec3 result = applyTopDownToneMap(hdrColor);
     if (uLinearOutput == 0)
         result = pow(result, vec3(1.0 / 2.2));
 
     FragColor = vec4(result, 1.0);
+}
+";
+
+    public const string SkyVertexShader = @"
+#version 430 core
+
+out vec2 vNdc;
+
+void main()
+{
+    float x = float((gl_VertexID & 1) << 2) - 1.0;
+    float y = float((gl_VertexID & 2) << 1) - 1.0;
+    vNdc = vec2(x, y);
+    gl_Position = vec4(x, y, 0.9999, 1.0);
+}
+";
+
+    public const string SkyFragmentShader = @"
+#version 430 core
+
+in vec2 vNdc;
+
+uniform mat4 uInvViewProj;
+uniform vec3 uLightDir;
+uniform int uToneMapping;
+uniform int uLinearOutput;
+
+out vec4 FragColor;
+
+void main()
+{
+    vec4 nearWorld = uInvViewProj * vec4(vNdc, -1.0, 1.0);
+    vec4 farWorld = uInvViewProj * vec4(vNdc, 1.0, 1.0);
+    vec3 rd = normalize((farWorld.xyz / max(farWorld.w, 1e-6)) - (nearWorld.xyz / max(nearWorld.w, 1e-6)));
+
+    float elev = clamp(rd.y * 0.5 + 0.5, 0.0, 1.0);
+    float horizonFactor = pow(1.0 - abs(rd.y), 2.8);
+
+    vec3 deepFloor = vec3(0.008, 0.010, 0.024);
+    vec3 horizonBlue = vec3(0.055, 0.095, 0.195);
+    vec3 zenithBlue = vec3(0.012, 0.022, 0.068);
+    vec3 sky = mix(deepFloor, zenithBlue, smoothstep(0.32, 0.85, elev));
+    sky += horizonBlue * horizonFactor * 0.62;
+
+    float sunDot = max(dot(rd, normalize(uLightDir)), 0.0);
+    sky += vec3(0.45, 0.34, 0.22) * pow(sunDot, 12.0) * 0.35;
+    sky += vec3(1.00, 0.90, 0.72) * pow(sunDot, 96.0) * 0.45;
+
+    if (uToneMapping == 1)
+        sky = clamp((sky * (2.51 * sky + 0.03)) / (sky * (2.43 * sky + 0.59) + 0.14), 0.0, 1.0);
+    else
+        sky = sky / (sky + vec3(1.0));
+
+    if (uLinearOutput == 0)
+        sky = pow(sky, vec3(1.0 / 2.2));
+
+    FragColor = vec4(sky, 1.0);
 }
 ";
 
@@ -415,9 +819,9 @@ void main()
 ";
 
     public static string BuildComputeShaderSource(FractalKind fractalKind, bool useF64) =>
-        BuildComputeShaderSource(fractalKind, useF64 ? ComputePrecision.FP64 : ComputePrecision.FP32);
+        BuildComputeShaderSource(fractalKind, useF64 ? ComputePrecision.FP64 : ComputePrecision.FP32, enableAux: false);
 
-    public static string BuildComputeShaderSource(FractalKind fractalKind, ComputePrecision precision)
+    public static string BuildComputeShaderSource(FractalKind fractalKind, ComputePrecision precision, bool enableAux = false)
     {
         string template = precision switch
         {
@@ -425,8 +829,155 @@ void main()
             ComputePrecision.DF64 => ComputeShaderTemplateDF64,
             _ => ComputeShaderTemplateF64
         };
-        return $"#version 430 core\n#define ACTIVE_FRACTAL {(int)fractalKind}\n{template}";
+        string auxBlock = enableAux ? ComputeShaderAuxBlock : string.Empty;
+        string body = template.Replace("// __AUX_HELPERS__", auxBlock, StringComparison.Ordinal);
+        return $"#version 430 core\n#define ACTIVE_FRACTAL {(int)fractalKind}\n#define ENABLE_AUX {(enableAux ? 1 : 0)}\n{body}";
     }
+
+    private const string ComputeShaderAuxBlock = @"
+layout(binding = 4, rgba8) writeonly uniform image2D uAuxImage;
+
+struct AuxOrbitState {
+    float dzx;
+    float dzy;
+    float dzLog2Scale;
+    float trapMin;
+    float stripeSum;
+    float prevStripe;
+    int auxSteps;
+    int pad1;
+};
+
+layout(std430, binding = 5) buffer AuxOrbitStateBuffer {
+    AuxOrbitState auxStates[];
+};
+
+uniform float uLog2PixelStep;
+
+void updateAuxPre(float zxf, float zyf, inout float dzx, inout float dzy, inout float dzLog2Scale)
+{
+#if ACTIVE_FRACTAL == FRACTAL_JULIA
+    float addOne = 0.0;
+#else
+    float addOne = (dzLog2Scale == 0.0) ? 1.0 : 0.0;
+#endif
+
+#if ACTIVE_FRACTAL == FRACTAL_BURNING_SHIP
+    float bsSign = (zxf * zyf < 0.0) ? -1.0 : 1.0;
+    float ndzx = 2.0 * (zxf * dzx - zyf * dzy) + addOne;
+    float ndzy = 2.0 * bsSign * (zxf * dzy + zyf * dzx);
+#elif ACTIVE_FRACTAL == FRACTAL_TRICORN
+    float ndzx = 2.0 * (zxf * dzx - zyf * dzy) + addOne;
+    float ndzy = -2.0 * (zxf * dzy + zyf * dzx);
+#elif ACTIVE_FRACTAL == FRACTAL_CELTIC
+    float celSign = ((zxf * zxf - zyf * zyf) < 0.0) ? -1.0 : 1.0;
+    float ndzx = 2.0 * celSign * (zxf * dzx - zyf * dzy) + addOne;
+    float ndzy = 2.0 * (zxf * dzy + zyf * dzx);
+#else
+    float ndzx = 2.0 * (zxf * dzx - zyf * dzy) + addOne;
+    float ndzy = 2.0 * (zxf * dzy + zyf * dzx);
+#endif
+
+    dzx = ndzx;
+    dzy = ndzy;
+    float dz2 = dzx * dzx + dzy * dzy;
+    if (dz2 > 1e16)
+    {
+        dzx *= 5.9604645e-8;
+        dzy *= 5.9604645e-8;
+        dzLog2Scale += 24.0;
+    }
+}
+
+void updateAuxPost(float zxf, float zyf, inout float trapMin, inout float stripeSum, inout float prevStripe, inout int auxSteps)
+{
+    float dCross = min(abs(zxf), abs(zyf));
+    float rLen = sqrt(zxf * zxf + zyf * zyf);
+    float dCircle = abs(rLen - 1.0);
+    trapMin = min(trapMin, min(dCross, dCircle * 0.85));
+    float curStripe = (rLen > 1e-6) ? (0.5 + 0.5 * sin(3.0 * atan(zyf, zxf))) : 0.5;
+    prevStripe = curStripe;
+    stripeSum += curStripe;
+    auxSteps++;
+}
+
+void storeAuxEscaped(
+    ivec2 pixelCoords,
+    float zn,
+    float zxf,
+    float zyf,
+    float nu,
+    float dzx,
+    float dzy,
+    float dzLog2Scale,
+    float trapMin,
+    float stripeSum,
+    float prevStripe,
+    int auxSteps)
+{
+    float log2Z = 0.5 * log2(max(zn, 1.0001));
+    float log2LnZ = log2(max(log2Z * 0.69314718, 1e-6));
+    float dz2 = max(dzx * dzx + dzy * dzy, 1e-30);
+    float log2Dz = 0.5 * log2(dz2) + dzLog2Scale;
+    float log2RelDist = (log2Z + log2LnZ - log2Dz) - uLog2PixelStep;
+    float deRidge = clamp(1.0 / (1.0 + exp2(clamp(log2RelDist * 0.65, -12.0, 12.0))), 0.0, 1.0);
+    float trapVal = clamp(exp(-trapMin * 2.8), 0.0, 1.0);
+    float fracEsc = clamp(1.0 - nu, 0.0, 1.0);
+    float avgNow = stripeSum / max(float(auxSteps), 1.0);
+    float avgPrev = (auxSteps > 1) ? ((stripeSum - prevStripe) / float(auxSteps - 1)) : avgNow;
+    float stripeVal = clamp(mix(avgPrev, avgNow, fracEsc), 0.0, 1.0);
+    float angleVal = (abs(zxf) + abs(zyf) > 1e-6) ? fract(atan(zyf, zxf) / 6.2831853 + 1.0) : 0.0;
+    imageStore(uAuxImage, pixelCoords, vec4(deRidge, trapVal, stripeVal, angleVal));
+}
+
+void storeAuxInterior(
+    ivec2 pixelCoords,
+    bool insideSet,
+    float xf,
+    float yf,
+    float zxf,
+    float zyf,
+    float trapMin,
+    float stripeSum,
+    int auxSteps)
+{
+#if ACTIVE_FRACTAL == FRACTAL_MANDELBROT
+    if (insideSet)
+    {
+        float bx = xf + 1.0;
+        float bSq = bx * bx + yf * yf;
+        if (bSq <= 0.0625)
+        {
+            float rBulb = clamp(sqrt(bSq) / 0.25, 0.0, 1.0);
+            float phBulb = (abs(bx) + abs(yf) > 1e-6) ? fract(atan(yf, bx) / 6.2831853 + 1.0) : 0.0;
+            float trapBulb = clamp(exp(-min(abs(bx), abs(yf)) * 6.0), 0.0, 1.0);
+            float stripeBulb = 0.5 + 0.5 * sin(phBulb * 18.849556);
+            imageStore(uAuxImage, pixelCoords, vec4(rBulb, trapBulb, stripeBulb, phBulb));
+            return;
+        }
+
+        float ar = 1.0 - 4.0 * xf;
+        float ai = -4.0 * yf;
+        float mag = sqrt(ar * ar + ai * ai);
+        float wr = sqrt(max(0.0, 0.5 * (mag + ar)));
+        float wi = (ai < 0.0 ? -1.0 : 1.0) * sqrt(max(0.0, 0.5 * (mag - ar)));
+        float mr = 1.0 - wr;
+        float mi = -wi;
+        float rCard = clamp(sqrt(mr * mr + mi * mi), 0.0, 1.0);
+        float phCard = (abs(mr) + abs(mi) > 1e-6) ? fract(atan(mi, mr) / 6.2831853 + 1.0) : 0.0;
+        float trapCard = clamp(exp(-min(abs(xf), abs(yf)) * 3.0), 0.0, 1.0);
+        float stripeCard = 0.5 + 0.5 * sin(phCard * 18.849556);
+        imageStore(uAuxImage, pixelCoords, vec4(rCard, trapCard, stripeCard, phCard));
+        return;
+    }
+#endif
+    float rFinal = clamp(sqrt(zxf * zxf + zyf * zyf) * 0.5, 0.0, 1.0);
+    float trapFinal = clamp(exp(-trapMin * 2.5), 0.0, 1.0);
+    float stripeFinal = clamp(stripeSum / max(float(auxSteps), 1.0), 0.0, 1.0);
+    float phFinal = (abs(zxf) + abs(zyf) > 1e-6) ? fract(atan(zyf, zxf) / 6.2831853 + 1.0) : 0.0;
+    imageStore(uAuxImage, pixelCoords, vec4(rFinal, trapFinal, stripeFinal, phFinal));
+}
+";
 
     private const string ComputeShaderTemplateF32 = @"
 layout(local_size_x = 8, local_size_y = 8) in;
@@ -481,6 +1032,8 @@ shared uint localActive;
 #define FRACTAL_TRICORN 3
 #define FRACTAL_CELTIC 4
 
+// __AUX_HELPERS__
+
 #if ACTIVE_FRACTAL == FRACTAL_BURNING_SHIP
 #define STEP_FORMULA zy = 2.0 * abs(zx * zy) + cy; zx = zx2 - zy2 + cx
 #elif ACTIVE_FRACTAL == FRACTAL_TRICORN
@@ -491,7 +1044,11 @@ shared uint localActive;
 #define STEP_FORMULA zy = 2.0 * zx * zy + cy; zx = zx2 - zy2 + cx
 #endif
 
+#if ENABLE_AUX
+#define STEP_ORBIT updateAuxPre(zx, zy, dzx, dzy, dzLog2Scale); STEP_FORMULA; zx2 = zx * zx; zy2 = zy * zy; updateAuxPost(zx, zy, trapMin, stripeSum, prevStripe, auxSteps); iteration++
+#else
 #define STEP_ORBIT STEP_FORMULA; zx2 = zx * zx; zy2 = zy * zy; iteration++
+#endif
 
 void main()
 {
@@ -532,6 +1089,15 @@ void main()
         int iteration = 0;
         bool alreadyDone = false;
         bool insideSet = false;
+#if ENABLE_AUX
+        float dzx = 0.0;
+        float dzy = 0.0;
+        float dzLog2Scale = 0.0;
+        float trapMin = 1e6;
+        float stripeSum = 0.0;
+        float prevStripe = 0.5;
+        int auxSteps = 0;
+#endif
 
         int localX = pixelCoords.x - uTileOffset.x;
         int localY = pixelCoords.y - uTileOffset.y;
@@ -553,6 +1119,16 @@ void main()
                 iteration = st.iteration;
                 power = st.power;
                 lam = st.lam;
+#if ENABLE_AUX
+                AuxOrbitState auxSt = auxStates[stateIdx];
+                dzx = auxSt.dzx;
+                dzy = auxSt.dzy;
+                dzLog2Scale = auxSt.dzLog2Scale;
+                trapMin = auxSt.trapMin;
+                stripeSum = auxSt.stripeSum;
+                prevStripe = auxSt.prevStripe;
+                auxSteps = auxSt.auxSteps;
+#endif
             }
         }
         else
@@ -560,6 +1136,9 @@ void main()
 #if ACTIVE_FRACTAL == FRACTAL_JULIA
             zx = x0;
             zy = y0;
+#if ENABLE_AUX
+            dzx = 1.0;
+#endif
 #endif
             oldX = zx;
             oldY = zy;
@@ -632,6 +1211,9 @@ void main()
                 float smoothIter = max(float(iteration) + 1.0 - nu, 1e-4);
                 float value = log2(1.0 + smoothIter);
                 imageStore(uOutputImage, pixelCoords, vec4(value, 0.0, 0.0, 0.0));
+#if ENABLE_AUX
+                storeAuxEscaped(pixelCoords, zn, zx, zy, nu, dzx, dzy, dzLog2Scale, trapMin, stripeSum, prevStripe, auxSteps);
+#endif
 
                 uint uVal = floatBitsToUint(value);
                 atomicMin(localMin, uVal);
@@ -643,6 +1225,9 @@ void main()
             else if (insideSet || iteration >= uMaxIterations)
             {
                 imageStore(uOutputImage, pixelCoords, vec4(0.0));
+#if ENABLE_AUX
+                storeAuxInterior(pixelCoords, insideSet, x0, y0, zx, zy, trapMin, stripeSum, auxSteps);
+#endif
                 if (uPersistState != 0)
                     states[stateIdx].status = 2u;
             }
@@ -656,6 +1241,16 @@ void main()
                 states[stateIdx].power = power;
                 states[stateIdx].lam = lam;
                 states[stateIdx].status = 0u;
+#if ENABLE_AUX
+                auxStates[stateIdx].dzx = dzx;
+                auxStates[stateIdx].dzy = dzy;
+                auxStates[stateIdx].dzLog2Scale = dzLog2Scale;
+                auxStates[stateIdx].trapMin = trapMin;
+                auxStates[stateIdx].stripeSum = stripeSum;
+                auxStates[stateIdx].prevStripe = prevStripe;
+                auxStates[stateIdx].auxSteps = auxSteps;
+                auxStates[stateIdx].pad1 = 0;
+#endif
                 atomicAdd(localActive, 1u);
             }
         }
@@ -729,6 +1324,8 @@ shared uint localActive;
 #define FRACTAL_BURNING_SHIP 2
 #define FRACTAL_TRICORN 3
 #define FRACTAL_CELTIC 4
+
+// __AUX_HELPERS__
 
 vec2 df_quickTwoSum(float a, float b)
 {
@@ -812,7 +1409,11 @@ vec2 df_neg(vec2 a)
 #define STEP_FORMULA zy = df_add(df_mul2(df_mul(zx, zy)), cy); zx = df_add(df_sub(zx2, zy2), cx)
 #endif
 
+#if ENABLE_AUX
+#define STEP_ORBIT updateAuxPre(zx.x, zy.x, dzx, dzy, dzLog2Scale); STEP_FORMULA; zx2 = df_sqr(zx); zy2 = df_sqr(zy); updateAuxPost(zx.x, zy.x, trapMin, stripeSum, prevStripe, auxSteps); iteration++
+#else
 #define STEP_ORBIT STEP_FORMULA; zx2 = df_sqr(zx); zy2 = df_sqr(zy); iteration++
+#endif
 
 void main()
 {
@@ -850,6 +1451,15 @@ void main()
         int iteration = 0;
         bool alreadyDone = false;
         bool insideSet = false;
+#if ENABLE_AUX
+        float dzx = 0.0;
+        float dzy = 0.0;
+        float dzLog2Scale = 0.0;
+        float trapMin = 1e6;
+        float stripeSum = 0.0;
+        float prevStripe = 0.5;
+        int auxSteps = 0;
+#endif
 
         int localX = pixelCoords.x - uTileOffset.x;
         int localY = pixelCoords.y - uTileOffset.y;
@@ -871,6 +1481,16 @@ void main()
                 iteration = st.iteration;
                 power = st.power;
                 lam = st.lam;
+#if ENABLE_AUX
+                AuxOrbitState auxSt = auxStates[stateIdx];
+                dzx = auxSt.dzx;
+                dzy = auxSt.dzy;
+                dzLog2Scale = auxSt.dzLog2Scale;
+                trapMin = auxSt.trapMin;
+                stripeSum = auxSt.stripeSum;
+                prevStripe = auxSt.prevStripe;
+                auxSteps = auxSt.auxSteps;
+#endif
             }
         }
         else
@@ -878,6 +1498,9 @@ void main()
 #if ACTIVE_FRACTAL == FRACTAL_JULIA
             zx = x0;
             zy = y0;
+#if ENABLE_AUX
+            dzx = 1.0;
+#endif
 #endif
             oldX = zx;
             oldY = zy;
@@ -952,6 +1575,9 @@ void main()
                 float smoothIter = max(float(iteration) + 1.0 - nu, 1e-4);
                 float value = log2(1.0 + smoothIter);
                 imageStore(uOutputImage, pixelCoords, vec4(value, 0.0, 0.0, 0.0));
+#if ENABLE_AUX
+                storeAuxEscaped(pixelCoords, zn, zx, zy, nu, dzx, dzy, dzLog2Scale, trapMin, stripeSum, prevStripe, auxSteps);
+#endif
 
                 uint uVal = floatBitsToUint(value);
                 atomicMin(localMin, uVal);
@@ -963,6 +1589,9 @@ void main()
             else if (insideSet || iteration >= uMaxIterations)
             {
                 imageStore(uOutputImage, pixelCoords, vec4(0.0));
+#if ENABLE_AUX
+                storeAuxInterior(pixelCoords, insideSet, x0, y0, zx, zy, trapMin, stripeSum, auxSteps);
+#endif
                 if (uPersistState != 0)
                     states[stateIdx].status = 2u;
             }
@@ -976,6 +1605,16 @@ void main()
                 states[stateIdx].power = power;
                 states[stateIdx].lam = lam;
                 states[stateIdx].status = 0u;
+#if ENABLE_AUX
+                auxStates[stateIdx].dzx = dzx;
+                auxStates[stateIdx].dzy = dzy;
+                auxStates[stateIdx].dzLog2Scale = dzLog2Scale;
+                auxStates[stateIdx].trapMin = trapMin;
+                auxStates[stateIdx].stripeSum = stripeSum;
+                auxStates[stateIdx].prevStripe = prevStripe;
+                auxStates[stateIdx].auxSteps = auxSteps;
+                auxStates[stateIdx].pad1 = 0;
+#endif
                 atomicAdd(localActive, 1u);
             }
         }
@@ -1049,6 +1688,8 @@ shared uint localActive;
 #define FRACTAL_TRICORN 3
 #define FRACTAL_CELTIC 4
 
+// __AUX_HELPERS__
+
 #if ACTIVE_FRACTAL == FRACTAL_BURNING_SHIP
 #define STEP_FORMULA zy = 2.0 * abs(zx * zy) + cy; zx = zx2 - zy2 + cx
 #elif ACTIVE_FRACTAL == FRACTAL_TRICORN
@@ -1059,7 +1700,11 @@ shared uint localActive;
 #define STEP_FORMULA zy = 2.0 * zx * zy + cy; zx = zx2 - zy2 + cx
 #endif
 
+#if ENABLE_AUX
+#define STEP_ORBIT updateAuxPre(float(zx), float(zy), dzx, dzy, dzLog2Scale); STEP_FORMULA; zx2 = zx * zx; zy2 = zy * zy; updateAuxPost(float(zx), float(zy), trapMin, stripeSum, prevStripe, auxSteps); iteration++
+#else
 #define STEP_ORBIT STEP_FORMULA; zx2 = zx * zx; zy2 = zy * zy; iteration++
+#endif
 
 void main()
 {
@@ -1100,6 +1745,15 @@ void main()
         int iteration = 0;
         bool alreadyDone = false;
         bool insideSet = false;
+#if ENABLE_AUX
+        float dzx = 0.0;
+        float dzy = 0.0;
+        float dzLog2Scale = 0.0;
+        float trapMin = 1e6;
+        float stripeSum = 0.0;
+        float prevStripe = 0.5;
+        int auxSteps = 0;
+#endif
 
         int localX = pixelCoords.x - uTileOffset.x;
         int localY = pixelCoords.y - uTileOffset.y;
@@ -1121,6 +1775,16 @@ void main()
                 iteration = st.iteration;
                 power = st.power;
                 lam = st.lam;
+#if ENABLE_AUX
+                AuxOrbitState auxSt = auxStates[stateIdx];
+                dzx = auxSt.dzx;
+                dzy = auxSt.dzy;
+                dzLog2Scale = auxSt.dzLog2Scale;
+                trapMin = auxSt.trapMin;
+                stripeSum = auxSt.stripeSum;
+                prevStripe = auxSt.prevStripe;
+                auxSteps = auxSt.auxSteps;
+#endif
             }
         }
         else
@@ -1128,6 +1792,9 @@ void main()
 #if ACTIVE_FRACTAL == FRACTAL_JULIA
             zx = x0;
             zy = y0;
+#if ENABLE_AUX
+            dzx = 1.0;
+#endif
 #endif
             oldX = zx;
             oldY = zy;
@@ -1200,6 +1867,9 @@ void main()
                 float smoothIter = max(float(double(iteration) + 1.0 - nu), 1e-4);
                 float value = log2(1.0 + smoothIter);
                 imageStore(uOutputImage, pixelCoords, vec4(value, 0.0, 0.0, 0.0));
+#if ENABLE_AUX
+                storeAuxEscaped(pixelCoords, float(zn), float(zx), float(zy), float(nu), dzx, dzy, dzLog2Scale, trapMin, stripeSum, prevStripe, auxSteps);
+#endif
 
                 uint uVal = floatBitsToUint(value);
                 atomicMin(localMin, uVal);
@@ -1211,6 +1881,9 @@ void main()
             else if (insideSet || iteration >= uMaxIterations)
             {
                 imageStore(uOutputImage, pixelCoords, vec4(0.0));
+#if ENABLE_AUX
+                storeAuxInterior(pixelCoords, insideSet, float(x0), float(y0), float(zx), float(zy), trapMin, stripeSum, auxSteps);
+#endif
                 if (uPersistState != 0)
                     states[stateIdx].status = 2u;
             }
@@ -1224,6 +1897,16 @@ void main()
                 states[stateIdx].power = power;
                 states[stateIdx].lam = lam;
                 states[stateIdx].status = 0u;
+#if ENABLE_AUX
+                auxStates[stateIdx].dzx = dzx;
+                auxStates[stateIdx].dzy = dzy;
+                auxStates[stateIdx].dzLog2Scale = dzLog2Scale;
+                auxStates[stateIdx].trapMin = trapMin;
+                auxStates[stateIdx].stripeSum = stripeSum;
+                auxStates[stateIdx].prevStripe = prevStripe;
+                auxStates[stateIdx].auxSteps = auxSteps;
+                auxStates[stateIdx].pad1 = 0;
+#endif
                 atomicAdd(localActive, 1u);
             }
         }
