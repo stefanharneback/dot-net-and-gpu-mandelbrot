@@ -3206,4 +3206,120 @@ public sealed class GpuHardwareTests
         byte b = (byte)Math.Clamp((int)MathF.Round(MathF.Pow(pb, 1f / 2.2f) * 255f), 0, 255);
         return (r, g, b);
     }
+
+    [TestMethod]
+    public void R5_HeadlessDisposalAndCancellation_FinalizesDispatchBreadcrumbAndPreservesRealCrashWarning()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"MandelbrotGpuR5-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        string breadcrumbPath = Path.Combine(tempDir, "last-dispatch.log");
+
+        static string CaptureStderr(Action action)
+        {
+            TextWriter originalErr = Console.Error;
+            using var captured = new StringWriter();
+            Console.SetError(captured);
+            try
+            {
+                action();
+            }
+            finally
+            {
+                Console.SetError(originalErr);
+            }
+            return captured.ToString();
+        }
+
+        try
+        {
+            GpuTestRunner.Run((gl, window, _) =>
+            {
+                // Case 1: Orderly headless disposal while heavy GPU compute is still InProgress finalizes breadcrumb.
+                using (var app1 = new MandelbrotApp { DispatchBreadcrumbPathOverride = breadcrumbPath })
+                {
+                    app1.InitializeHeadless(gl, window);
+                    while (app1.CurrentPerformanceSettings.Profile != PerformanceProfile.Quality)
+                        app1.DispatchTestCommand(SilkKey.N);
+                    app1.DispatchTestCommand(SilkKey.Number6);
+                    app1.StepHeadlessFrame(1.0 / 60.0);
+
+                    Assert.IsTrue(File.Exists(breadcrumbPath));
+                    string midContents = File.ReadAllText(breadcrumbPath);
+                    Assert.IsTrue(midContents.Contains("Status: InProgress", StringComparison.Ordinal), midContents);
+                    Assert.IsTrue(app1.GetHudSnapshot().IsComputing);
+                }
+
+                string finalizedContents = File.ReadAllText(breadcrumbPath);
+                Assert.IsFalse(finalizedContents.Contains("Status: InProgress", StringComparison.Ordinal), finalizedContents);
+                Assert.IsTrue(finalizedContents.Contains("Status: CleanExit (Cancelled)", StringComparison.Ordinal), finalizedContents);
+
+                // Next session must start cleanly without a false crash warning; Case 2 switches heavy -> light FP32 and disposes.
+                string errAfterCancel = CaptureStderr(() =>
+                {
+                    using var app2 = new MandelbrotApp { DispatchBreadcrumbPathOverride = breadcrumbPath };
+                    app2.InitializeHeadless(gl, window);
+                    Assert.IsFalse(app2.DetectedInterruptedPreviousRun);
+                    Assert.IsNull(app2.InterruptedDispatchBreadcrumbPath);
+
+                    while (app2.CurrentPerformanceSettings.Profile != PerformanceProfile.Quality)
+                        app2.DispatchTestCommand(SilkKey.N);
+                    app2.DispatchTestCommand(SilkKey.Number6);
+                    app2.StepHeadlessFrame(1.0 / 60.0);
+                    Assert.IsTrue(File.ReadAllText(breadcrumbPath).Contains("Status: InProgress", StringComparison.Ordinal));
+
+                    app2.DispatchTestCommand(SilkKey.T); // Switch to FP32 Julia overview -> cancels active heavy breadcrumb
+                    app2.StepHeadlessFrame(1.0 / 60.0);
+                    string supersededContents = File.ReadAllText(breadcrumbPath);
+                    Assert.IsFalse(supersededContents.Contains("Status: InProgress", StringComparison.Ordinal), supersededContents);
+                });
+                Assert.IsFalse(
+                    errAfterCancel.Contains("WARNING: Previous run terminated mid-GPU-dispatch", StringComparison.Ordinal),
+                    errAfterCancel);
+
+                string errAfterSupersede = CaptureStderr(() =>
+                {
+                    using var app3 = new MandelbrotApp { DispatchBreadcrumbPathOverride = breadcrumbPath };
+                    app3.InitializeHeadless(gl, window);
+                    Assert.IsFalse(app3.DetectedInterruptedPreviousRun);
+                });
+                Assert.IsFalse(
+                    errAfterSupersede.Contains("WARNING: Previous run terminated mid-GPU-dispatch", StringComparison.Ordinal),
+                    errAfterSupersede);
+
+                // Case 3: A genuinely interrupted session leaving Status: InProgress still triggers the startup warning,
+                // and cleanly exiting that recovery session clears it for the following launch.
+                File.WriteAllText(
+                    breadcrumbPath,
+                    "Timestamp (UTC): 2026-12-15T12:00:00.0000000Z\nStatus: InProgress\n\nDiagnostics:\nSimulated crash\n");
+
+                string errOnCrashRecovery = CaptureStderr(() =>
+                {
+                    using var recoveryApp = new MandelbrotApp { DispatchBreadcrumbPathOverride = breadcrumbPath };
+                    recoveryApp.InitializeHeadless(gl, window);
+                    Assert.IsTrue(recoveryApp.DetectedInterruptedPreviousRun);
+                    Assert.AreEqual(breadcrumbPath, recoveryApp.InterruptedDispatchBreadcrumbPath);
+                });
+                Assert.IsTrue(
+                    errOnCrashRecovery.Contains("WARNING: Previous run terminated mid-GPU-dispatch", StringComparison.Ordinal),
+                    errOnCrashRecovery);
+
+                Assert.IsFalse(File.ReadAllText(breadcrumbPath).Contains("Status: InProgress", StringComparison.Ordinal));
+
+                string errAfterRecoveryExit = CaptureStderr(() =>
+                {
+                    using var cleanApp = new MandelbrotApp { DispatchBreadcrumbPathOverride = breadcrumbPath };
+                    cleanApp.InitializeHeadless(gl, window);
+                    Assert.IsFalse(cleanApp.DetectedInterruptedPreviousRun);
+                });
+                Assert.IsFalse(
+                    errAfterRecoveryExit.Contains("WARNING: Previous run terminated mid-GPU-dispatch", StringComparison.Ordinal),
+                    errAfterRecoveryExit);
+            });
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
 }

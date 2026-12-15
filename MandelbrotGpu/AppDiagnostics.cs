@@ -65,7 +65,7 @@ internal static class AppDiagnostics
         Path.Combine(Path.GetTempPath(), "MandelbrotGpu-last-dispatch.log")
     ];
 
-    public static string? TryWriteDispatchBreadcrumb(string status, string diagnostics)
+    public static string? TryWriteDispatchBreadcrumb(string status, string diagnostics, string? overridePath = null)
     {
         var builder = new StringBuilder();
         builder.AppendLine($"Timestamp (UTC): {DateTime.UtcNow:O}");
@@ -75,10 +75,18 @@ internal static class AppDiagnostics
         builder.AppendLine(diagnostics);
 
         string payload = builder.ToString();
-        foreach (string path in GetBreadcrumbCandidatePaths())
+        IEnumerable<string> paths = !string.IsNullOrWhiteSpace(overridePath)
+            ? [overridePath]
+            : GetBreadcrumbCandidatePaths();
+
+        foreach (string path in paths)
         {
             try
             {
+                string? directory = Path.GetDirectoryName(path);
+                if (!string.IsNullOrWhiteSpace(directory))
+                    Directory.CreateDirectory(directory);
+
                 File.WriteAllText(path, payload);
                 return path;
             }
@@ -91,9 +99,13 @@ internal static class AppDiagnostics
         return null;
     }
 
-    public static (string Path, string Contents)? TryFindInterruptedDispatchBreadcrumb()
+    public static (string Path, string Contents)? TryFindInterruptedDispatchBreadcrumb(string? overridePath = null)
     {
-        foreach (string path in GetBreadcrumbCandidatePaths())
+        IEnumerable<string> paths = !string.IsNullOrWhiteSpace(overridePath)
+            ? [overridePath]
+            : GetBreadcrumbCandidatePaths();
+
+        foreach (string path in paths)
         {
             try
             {

@@ -113,6 +113,8 @@ public sealed class MandelbrotApp : IDisposable
     private string _lastGlError = "NoError";
     private string _lastGraphicsResetStatus = "NotChecked";
     private bool _wroteDispatchBreadcrumb;
+    private bool _hasActiveDispatchBreadcrumb;
+    private bool _finalizedDispatchBreadcrumb;
     private bool _checkedInitialGlHealth;
     private HudSnapshot _hudSnapshot;
     private long _lastActivityTimestamp = Stopwatch.GetTimestamp();
@@ -128,6 +130,12 @@ public sealed class MandelbrotApp : IDisposable
     internal string? BookmarkFilePathOverride { get; set; }
 
     internal string? ScreenshotOutputDirectoryOverride { get; set; }
+
+    internal string? DispatchBreadcrumbPathOverride { get; set; }
+
+    internal bool DetectedInterruptedPreviousRun { get; private set; }
+
+    internal string? InterruptedDispatchBreadcrumbPath { get; private set; }
 
     internal int? SupersampledMaxDimensionOverride { get; set; }
 
@@ -409,8 +417,16 @@ public sealed class MandelbrotApp : IDisposable
         CaptureGraphicsInfo();
         ValidateGraphicsCapabilities();
 
-        if (AppDiagnostics.TryFindInterruptedDispatchBreadcrumb() is { Path: var breadcrumbPath })
+        DetectedInterruptedPreviousRun = false;
+        InterruptedDispatchBreadcrumbPath = null;
+        _hasActiveDispatchBreadcrumb = false;
+        _wroteDispatchBreadcrumb = false;
+        _finalizedDispatchBreadcrumb = false;
+
+        if (AppDiagnostics.TryFindInterruptedDispatchBreadcrumb(DispatchBreadcrumbPathOverride) is { Path: var breadcrumbPath })
         {
+            DetectedInterruptedPreviousRun = true;
+            InterruptedDispatchBreadcrumbPath = breadcrumbPath;
             Console.Error.WriteLine(
                 $"WARNING: Previous run terminated mid-GPU-dispatch (possible driver/TDR crash). " +
                 $"Details saved at: {breadcrumbPath}");
@@ -1380,8 +1396,17 @@ public sealed class MandelbrotApp : IDisposable
         _activeRecomputeHeavy = plan.TotalPasses > 1 || !plan.UseF32;
         if (_activeRecomputeHeavy)
         {
-            AppDiagnostics.TryWriteDispatchBreadcrumb("InProgress", BuildDiagnosticSnapshot());
+            AppDiagnostics.TryWriteDispatchBreadcrumb("InProgress", BuildDiagnosticSnapshot(), DispatchBreadcrumbPathOverride);
             _wroteDispatchBreadcrumb = true;
+            _hasActiveDispatchBreadcrumb = true;
+            _finalizedDispatchBreadcrumb = false;
+        }
+        else if (_hasActiveDispatchBreadcrumb)
+        {
+            AppDiagnostics.TryWriteDispatchBreadcrumb("Cancelled", BuildDiagnosticSnapshot(), DispatchBreadcrumbPathOverride);
+            _hasActiveDispatchBreadcrumb = false;
+            _wroteDispatchBreadcrumb = true;
+            _finalizedDispatchBreadcrumb = false;
         }
 
         ulong jobId = _compute.BeginCompute();
@@ -1425,8 +1450,12 @@ public sealed class MandelbrotApp : IDisposable
             _checkedInitialGlHealth = true;
         }
 
-        if (_activeRecomputeHeavy)
-            AppDiagnostics.TryWriteDispatchBreadcrumb("Completed", BuildDiagnosticSnapshot());
+        if (_activeRecomputeHeavy || _hasActiveDispatchBreadcrumb)
+        {
+            AppDiagnostics.TryWriteDispatchBreadcrumb("Completed", BuildDiagnosticSnapshot(), DispatchBreadcrumbPathOverride);
+            _hasActiveDispatchBreadcrumb = false;
+            _wroteDispatchBreadcrumb = true;
+        }
 
         _metricsTracker.OnJobPublished(
             frame.JobId,
@@ -1867,11 +1896,34 @@ public sealed class MandelbrotApp : IDisposable
     {
         _isClosing = true;
         CloseHudWindows();
-
-        if (_wroteDispatchBreadcrumb)
-            AppDiagnostics.TryWriteDispatchBreadcrumb("CleanExit", BuildDiagnosticSnapshot());
-
+        FinalizeDispatchBreadcrumbOnExit();
         DisposeGraphicsResources();
+    }
+
+    private void FinalizeDispatchBreadcrumbOnExit()
+    {
+        if (_finalizedDispatchBreadcrumb)
+            return;
+
+        if (!_wroteDispatchBreadcrumb && !_hasActiveDispatchBreadcrumb && !DetectedInterruptedPreviousRun)
+            return;
+
+        string status = (_hasActiveDispatchBreadcrumb || (_compute?.HasPendingCompute ?? false))
+            ? "CleanExit (Cancelled)"
+            : "CleanExit";
+        string snapshot = BuildDiagnosticSnapshot();
+
+        string? writtenPath = AppDiagnostics.TryWriteDispatchBreadcrumb(status, snapshot, DispatchBreadcrumbPathOverride);
+        if (DispatchBreadcrumbPathOverride == null &&
+            !string.IsNullOrWhiteSpace(InterruptedDispatchBreadcrumbPath) &&
+            !string.Equals(writtenPath, InterruptedDispatchBreadcrumbPath, StringComparison.OrdinalIgnoreCase))
+        {
+            AppDiagnostics.TryWriteDispatchBreadcrumb(status, snapshot, InterruptedDispatchBreadcrumbPath);
+        }
+
+        _wroteDispatchBreadcrumb = false;
+        _hasActiveDispatchBreadcrumb = false;
+        _finalizedDispatchBreadcrumb = true;
     }
 
     private void DisposeGraphicsResources()
@@ -2169,6 +2221,7 @@ public sealed class MandelbrotApp : IDisposable
     {
         _isClosing = true;
         CloseHudWindows();
+        FinalizeDispatchBreadcrumbOnExit();
         if (!_ownsWindowResources)
             DisposeGraphicsResources();
         _input?.Dispose();
