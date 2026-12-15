@@ -29,4 +29,13 @@ public sealed record HudSnapshot(
     bool IsComputing,
     float ComputeProgress,
     bool IsShowingPreview,
-    string LastNotification);
+    string LastNotification,
+    int FractalIndex,
+    int PresetIndex,
+    int PaletteIndex,
+    int ResolutionTierIndex,
+    bool JuliaAnimationEnabled,
+    VisualSettings VisualSettings,
+    bool AuxChannelActive,
+    int ProgressiveSampleCount,
+    int ProgressiveMaxSamples);

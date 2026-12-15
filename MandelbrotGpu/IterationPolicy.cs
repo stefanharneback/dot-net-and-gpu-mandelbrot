@@ -202,6 +202,27 @@ internal sealed class IterationController
             MaxIterations = CalculateAutoIterations(Zoom, CurrentFractal.DefaultIterations);
     }
 
+    public bool SetAutoIterationsEnabled(bool enabled)
+    {
+        if (AutoIterationsEnabled == enabled)
+            return false;
+
+        AutoIterationsEnabled = enabled;
+        if (enabled)
+            MaxIterations = CalculateAutoIterations(Zoom, CurrentFractal.DefaultIterations);
+        return true;
+    }
+
+    public bool SetManualIterations(int iterations)
+    {
+        int clamped = Math.Clamp(iterations, MinIterationLimit, MaxIterationLimit);
+        bool changed = AutoIterationsEnabled || MaxIterations != clamped;
+        AutoIterationsEnabled = false;
+        PresetIndex = null;
+        MaxIterations = clamped;
+        return changed;
+    }
+
     public void AdjustManualIterations(bool increase)
     {
         AutoIterationsEnabled = false;
@@ -224,6 +245,34 @@ internal sealed class IterationController
     {
         PresetIndex = null;
         HeightScale = Math.Clamp(HeightScale + delta, 0.05f, 3.0f);
+    }
+
+    public bool SetHeightScale(float value)
+    {
+        if (!float.IsFinite(value))
+            return false;
+
+        float clamped = Math.Clamp(value, 0.05f, 3.0f);
+        if (MathF.Abs(HeightScale - clamped) < 1e-4f)
+            return false;
+
+        PresetIndex = null;
+        HeightScale = clamped;
+        return true;
+    }
+
+    public bool SetJuliaAnimationEnabled(bool enabled)
+    {
+        if (JuliaAnimationEnabled == enabled)
+            return false;
+
+        if (!CurrentFractal.UsesJuliaConstant)
+        {
+            JuliaAnimationEnabled = false;
+            return false;
+        }
+
+        return ToggleJuliaAnimation();
     }
 
     public void MarkCustom() => PresetIndex = null;

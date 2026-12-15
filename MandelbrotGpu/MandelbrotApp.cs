@@ -25,9 +25,6 @@ public sealed class MandelbrotApp : IDisposable
     private const int RequiredOpenGlMajorVersion = 4;
     private const int RequiredOpenGlMinorVersion = 3;
     private const int RequiredVertexShaderStorageBlocks = 1;
-    private const int MinimumHudWidth = 360;
-    private const int PreferredHudWidth = 520;
-    private const int FallbackHudWidth = 300;
 
     private readonly ResolutionTier[] _resolutionTiers =
     [
@@ -44,7 +41,10 @@ public sealed class MandelbrotApp : IDisposable
     private readonly IterationController _iterationController;
     private readonly Camera _camera = new();
     private readonly ConcurrentQueue<AppCommand> _pendingCommands = new();
+    private readonly ConcurrentQueue<Action<MandelbrotApp>> _pendingUiActions = new();
     private readonly string[] _paletteNames = ColorPalette.PaletteNames;
+    private readonly string[] _fractalNames;
+    private readonly string[] _resolutionTierLabels;
     private readonly object _hudWindowLock = new();
 
     private IWindow _window = null!;
@@ -184,6 +184,234 @@ public sealed class MandelbrotApp : IDisposable
     internal int ProgressiveSampleCount =>
         _visualSettings.ProgressiveAAEnabled ? (_progressiveTarget?.SampleCount ?? 0) : 0;
 
+    internal void EnqueueUiAction(Action<MandelbrotApp> action)
+    {
+        if (_isClosing || action == null)
+            return;
+
+        _pendingUiActions.Enqueue(action);
+    }
+
+    internal void SetFractalByIndex(int fractalIndex)
+    {
+        MarkInteractionActivity();
+        ApplyFractalDefinition(fractalIndex, logToConsole: false);
+        _progressiveTarget?.Reset();
+        PublishHudSnapshot();
+    }
+
+    internal void ApplyPresetByIndex(int presetIndex)
+    {
+        MarkInteractionActivity();
+        if (_iterationController.ApplyPreset(presetIndex))
+        {
+            SyncComputeFromController();
+            MarkDirty(preservePreset: true);
+            _progressiveTarget?.Reset();
+            PublishHudSnapshot();
+        }
+    }
+
+    internal void SetPrecisionMode(PrecisionMode mode)
+    {
+        PrecisionMode target = Enum.IsDefined(mode) ? mode : PrecisionMode.Auto;
+        if (_compute != null && _compute.CurrentPrecisionMode == target)
+            return;
+
+        MarkInteractionActivity();
+        if (_compute != null)
+        {
+            _compute.CurrentPrecisionMode = target;
+            MarkDirty();
+        }
+
+        PublishHudSnapshot();
+    }
+
+    internal void SetResolutionTierIndex(int tierIndex)
+    {
+        int clamped = Math.Clamp(tierIndex, 0, _resolutionTiers.Length - 1);
+        MarkInteractionActivity();
+        if (_performanceSettings.AdaptiveResolutionEnabled)
+            _performanceSettings = _performanceSettings with { AdaptiveResolutionEnabled = false };
+
+        ApplyResolutionTier(clamped);
+        _progressiveTarget?.Reset();
+        PublishHudSnapshot();
+    }
+
+    internal void SetAdaptiveResolutionEnabled(bool enabled)
+    {
+        if (_performanceSettings.AdaptiveResolutionEnabled == enabled)
+            return;
+
+        MarkInteractionActivity();
+        SetAdaptiveResolution(enabled);
+        PublishHudSnapshot();
+    }
+
+    internal void SetAutoIterationsEnabled(bool enabled)
+    {
+        MarkInteractionActivity();
+        if (_iterationController.SetAutoIterationsEnabled(enabled))
+        {
+            SyncComputeFromController();
+            if (enabled)
+                MarkDirty(preservePreset: true);
+        }
+
+        PublishHudSnapshot();
+    }
+
+    internal void SetMaxIterationsManual(int iterations)
+    {
+        MarkInteractionActivity();
+        if (_iterationController.SetManualIterations(iterations))
+        {
+            SyncComputeFromController();
+            MarkDirty(preservePreset: false);
+        }
+
+        PublishHudSnapshot();
+    }
+
+    internal void StepIterations(bool increase)
+    {
+        MarkInteractionActivity();
+        _iterationController.AdjustManualIterations(increase);
+        SyncComputeFromController();
+        MarkDirty(preservePreset: false);
+        PublishHudSnapshot();
+    }
+
+    internal void SetViewTopDown(bool topDown)
+    {
+        if (_camera.IsTopDownMode == topDown)
+            return;
+
+        MarkInteractionActivity();
+        _camera.SetTopDownMode(topDown);
+        _progressiveTarget?.Reset();
+        PublishHudSnapshot();
+    }
+
+    internal void SetShadingMode(ShadingMode mode)
+    {
+        ShadingMode target = Enum.IsDefined(mode) ? mode : ShadingMode.Full;
+        if (_performanceSettings.ShadingMode == target)
+            return;
+
+        MarkInteractionActivity();
+        _performanceSettings = _performanceSettings with { ShadingMode = target };
+        _progressiveTarget?.Reset();
+        PublishHudSnapshot();
+    }
+
+    internal void SetPaletteIndex(int paletteIndex)
+    {
+        int safePalette = ColorPalette.NormalizePaletteIndex(paletteIndex);
+        if (safePalette == _currentPalette)
+            return;
+
+        MarkInteractionActivity();
+        _currentPalette = safePalette;
+        _palette = ColorPalette.GeneratePalette(_currentPalette);
+        _paletteCycles = ColorPalette.GetPaletteCycles(_currentPalette);
+        _paletteDirty = true;
+        _progressiveTarget?.Reset();
+        PublishHudSnapshot();
+    }
+
+    internal void SetHeightScale(float heightScale)
+    {
+        MarkInteractionActivity();
+        if (_iterationController.SetHeightScale(heightScale))
+        {
+            _progressiveTarget?.Reset();
+            PublishHudSnapshot();
+        }
+    }
+
+    internal void SetWireframeEnabled(bool enabled)
+    {
+        if (_wireframeMode == enabled)
+            return;
+
+        MarkInteractionActivity();
+        _wireframeMode = enabled;
+        _progressiveTarget?.Reset();
+        PublishHudSnapshot();
+    }
+
+    internal void SetGridVisible(bool visible)
+    {
+        if (_performanceSettings.ShowGrid == visible)
+            return;
+
+        MarkInteractionActivity();
+        _performanceSettings = _performanceSettings with { ShowGrid = visible };
+        _progressiveTarget?.Reset();
+        PublishHudSnapshot();
+    }
+
+    internal void SetJuliaAnimationEnabled(bool enabled)
+    {
+        MarkInteractionActivity();
+        if (_iterationController.SetJuliaAnimationEnabled(enabled) && _iterationController.JuliaAnimationEnabled)
+            MarkDirty(preservePreset: false);
+
+        PublishHudSnapshot();
+    }
+
+    internal void TriggerCycleJuliaSeed()
+    {
+        MarkInteractionActivity();
+        if (_iterationController.CurrentFractal.UsesJuliaConstant)
+            _iterationController.CycleJuliaConstant();
+        else
+            _iterationController.JumpToJuliaFromCenter();
+
+        SyncComputeFromController();
+        MarkDirty(preservePreset: false);
+        PublishHudSnapshot();
+    }
+
+    internal void TriggerResetView()
+    {
+        MarkInteractionActivity();
+        _iterationController.ResetView();
+        SyncComputeFromController();
+        MarkDirty(preservePreset: true);
+        _progressiveTarget?.Reset();
+        PublishHudSnapshot();
+    }
+
+    internal void TriggerScreenshot(bool supersampled)
+    {
+        MarkInteractionActivity();
+        _screenshotPending = true;
+        _screenshotSupersampled = supersampled;
+        string modeLabel = supersampled ? "supersampled PNG" : "PNG screenshot";
+        _lastNotification = (_compute?.HasPendingCompute ?? false)
+            ? $"{modeLabel} queued (waiting for compute)..."
+            : $"Capturing {modeLabel}...";
+        PublishHudSnapshot();
+    }
+
+    internal void TriggerSaveBookmark()
+    {
+        MarkInteractionActivity();
+        SaveCurrentBookmark();
+        PublishHudSnapshot();
+    }
+
+    internal void TriggerLoadNextBookmark()
+    {
+        MarkInteractionActivity();
+        LoadNextBookmark();
+        PublishHudSnapshot();
+    }
+
     internal void SetVisualSettings(VisualSettings settings)
     {
         VisualSettings sanitized = (settings ?? VisualSettings.Default).Sanitized();
@@ -197,20 +425,41 @@ public sealed class MandelbrotApp : IDisposable
 
         if (_compute != null)
         {
+            bool alreadyComputingAux = _compute.HasPendingCompute && prevAux;
             _compute.EnableAuxiliaryFeatures = nextAux;
-            if (nextAux && (!prevAux || _currentFrame == null || _currentFrame.AuxTextureHandle == 0))
+            if (nextAux && _currentFrame is not { AuxTextureHandle: not 0 } && !alreadyComputingAux)
                 MarkDirty(preservePreset: true);
         }
 
         PublishHudSnapshot();
     }
 
+    internal void ResetVisualSettings() => SetVisualSettings(VisualSettings.Default);
+
     public MandelbrotApp()
     {
         _iterationController = new IterationController(_fractalDefinitions);
+        _fractalNames = _fractalDefinitions.Select(static d => d.DisplayName).ToArray();
+        _resolutionTierLabels = _resolutionTiers.Select(static t => $"{t.ComputeResolution} / {t.RenderMeshResolution}").ToArray();
         _performanceSettings = PerformanceSettings.Create(PerformanceProfile.Latency);
         _resolutionTierIndex = GetDefaultTierIndex(_performanceSettings.Profile);
         _hudSnapshot = BuildHudSnapshot();
+    }
+
+    public IReadOnlyList<string> FractalNames => _fractalNames;
+
+    public IReadOnlyList<string> PaletteNames => _paletteNames;
+
+    public IReadOnlyList<string> ResolutionTierLabels => _resolutionTierLabels;
+
+    public IReadOnlyList<string> GetPresetNamesForFractal(int fractalIndex)
+    {
+        int safeIdx = ((fractalIndex % _fractalDefinitions.Length) + _fractalDefinitions.Length) % _fractalDefinitions.Length;
+        var presets = _fractalDefinitions[safeIdx].Presets;
+        var labels = new string[presets.Count];
+        for (int i = 0; i < presets.Count; i++)
+            labels[i] = $"{i + 1}. {presets[i].Name}";
+        return labels;
     }
 
     public PerformanceSettings CurrentPerformanceSettings => _performanceSettings;
@@ -372,7 +621,16 @@ public sealed class MandelbrotApp : IDisposable
             _compute?.HasPendingCompute ?? false,
             _compute?.ComputeProgress ?? 1f,
             _currentFrame?.IsPreview ?? false,
-            _lastNotification);
+            _lastNotification,
+            _iterationController.FractalIndex,
+            _iterationController.PresetIndex ?? -1,
+            _currentPalette,
+            _resolutionTierIndex,
+            _iterationController.JuliaAnimationEnabled,
+            _visualSettings,
+            _currentFrame is { AuxTextureHandle: not 0 },
+            ProgressiveSampleCount,
+            ProgressiveAccumulationTarget.MaxSamples);
     }
 
     private void MarkInteractionActivity()
@@ -1334,7 +1592,8 @@ public sealed class MandelbrotApp : IDisposable
             IsTopDownMode: _camera.IsTopDownMode,
             OrbitTargetX: orbitTarget.X,
             OrbitTargetY: orbitTarget.Y,
-            OrbitTargetZ: orbitTarget.Z);
+            OrbitTargetZ: orbitTarget.Z,
+            VisualSettings: _visualSettings);
     }
 
     private string GetBookmarkFilePath() =>
@@ -1402,6 +1661,7 @@ public sealed class MandelbrotApp : IDisposable
             selected.IsTopDownMode,
             orbitTarget);
 
+        SetVisualSettings(selected.VisualSettings ?? VisualSettings.Default);
         SyncComputeFromController();
         MarkDirty(preservePreset: false);
         _lastNotification = $"Loaded bookmark {indexFromNewest + 1}/{bookmarks.Count}: {selected.Name}";
@@ -1685,7 +1945,7 @@ public sealed class MandelbrotApp : IDisposable
             Console.WriteLine($"Fractal set: {CurrentFractalName} | {CurrentPresetName} | {CurrentFractalParameterSummary}");
     }
 
-    private void ApplyPerformanceProfile(PerformanceProfile profile)
+    internal void ApplyPerformanceProfile(PerformanceProfile profile)
     {
         _performanceSettings = PerformanceSettings.Create(profile);
         _resolutionTierIndex = GetDefaultTierIndex(profile);
@@ -1799,7 +2059,7 @@ public sealed class MandelbrotApp : IDisposable
         Console.WriteLine($"Shading: {nextMode}");
     }
 
-    private void SetVSyncEnabled(bool enabled)
+    internal void SetVSyncEnabled(bool enabled)
     {
         _performanceSettings = _performanceSettings with { VSyncEnabled = enabled };
         if (_window != null)
@@ -2149,6 +2409,12 @@ public sealed class MandelbrotApp : IDisposable
             drained = true;
         }
 
+        while (!_isClosing && _pendingUiActions.TryDequeue(out Action<MandelbrotApp>? action))
+        {
+            action(this);
+            drained = true;
+        }
+
         return drained;
     }
 
@@ -2256,67 +2522,77 @@ public sealed class MandelbrotApp : IDisposable
             _hardInvalidationPending = true;
     }
 
-    private StartupLayout CalculateStartupLayout()
+    private StartupLayout CalculateStartupLayout() =>
+        CalculateStartupLayout(SystemParameters.WorkArea);
+
+    internal static StartupLayout CalculateStartupLayout(Rect workArea)
     {
-        Rect workArea = SystemParameters.WorkArea;
         double screenWidth = workArea.Width;
         double screenHeight = workArea.Height;
-        double outerMargin = Math.Max(16, Math.Round(screenHeight * 0.02));
-        double gap = Math.Max(14, Math.Round(screenHeight * 0.015));
+        double outerMargin = Math.Max(12, Math.Round(screenHeight * 0.015));
+        double gap = Math.Max(10, Math.Round(screenHeight * 0.012));
 
-        double preferredHudWidth = Math.Clamp(screenWidth * 0.27, MinimumHudWidth, PreferredHudWidth);
-        double desiredMainSize = Math.Min(screenHeight * 0.8, screenHeight - (2 * outerMargin));
-        double centeredMainLimit = screenWidth - (2 * (preferredHudWidth + gap + outerMargin));
-        double mainSize = Math.Min(desiredMainSize, centeredMainLimit);
+        double statusWidth = Math.Clamp(Math.Round(screenWidth * 0.19), 250, 350);
+        double settingsWidth = Math.Clamp(Math.Round(screenWidth * 0.25), 360, 460);
 
-        if (mainSize < 440)
-            mainSize = Math.Min(desiredMainSize, screenWidth - (2 * (FallbackHudWidth + gap + outerMargin)));
+        double desiredMainSize = Math.Min(screenHeight - (2 * outerMargin), screenHeight * 0.92);
+        double availableCenterWidth = screenWidth - statusWidth - settingsWidth - (2 * outerMargin) - (2 * gap);
 
-        mainSize = Math.Max(420, Math.Min(mainSize, screenHeight - (2 * outerMargin)));
-
-        double sideSpace = (screenWidth - mainSize) / 2.0;
-        double maxHudWidth = sideSpace - outerMargin - gap;
-        double hudWidth = Math.Min(preferredHudWidth, maxHudWidth);
-        if (hudWidth < FallbackHudWidth)
+        if (availableCenterWidth < 420)
         {
-            mainSize = Math.Min(mainSize, screenWidth - (2 * (FallbackHudWidth + gap + outerMargin)));
-            sideSpace = (screenWidth - mainSize) / 2.0;
-            maxHudWidth = sideSpace - outerMargin - gap;
-            hudWidth = Math.Max(240, maxHudWidth);
+            double shortfall = 420 - availableCenterWidth;
+            double minStatus = 210;
+            double minSettings = 300;
+            double statusSlack = Math.Max(0, statusWidth - minStatus);
+            double settingsSlack = Math.Max(0, settingsWidth - minSettings);
+            double totalSlack = statusSlack + settingsSlack;
+            if (totalSlack > 0)
+            {
+                double reduceRatio = Math.Min(1.0, shortfall / totalSlack);
+                statusWidth -= Math.Round(statusSlack * reduceRatio);
+                settingsWidth -= Math.Round(settingsSlack * reduceRatio);
+            }
+
+            availableCenterWidth = screenWidth - statusWidth - settingsWidth - (2 * outerMargin) - (2 * gap);
         }
 
-        double mainLeft = workArea.Left + ((workArea.Width - mainSize) / 2.0);
-        double mainTop = workArea.Top + ((workArea.Height - mainSize) / 2.0);
-        double hudLeft = Math.Max(workArea.Left + outerMargin, mainLeft - gap - hudWidth);
-        double totalHudHeight = workArea.Height - (2 * outerMargin);
-        double upperHudHeight = Math.Floor((totalHudHeight - gap) * 0.5);
-        double lowerHudTop = workArea.Top + outerMargin + upperHudHeight + gap;
-        double lowerHudHeight = totalHudHeight - upperHudHeight - gap;
+        double mainSize = Math.Max(320, Math.Min(desiredMainSize, availableCenterWidth));
+        double statusLeft = workArea.Left + outerMargin;
+        double settingsLeft = workArea.Right - outerMargin - settingsWidth;
+        double centerRegionLeft = statusLeft + statusWidth + gap;
+        double centerRegionWidth = Math.Max(mainSize, (settingsLeft - gap) - centerRegionLeft);
+        double mainLeft = centerRegionLeft + ((centerRegionWidth - mainSize) * 0.5);
+        double mainTop = workArea.Top + ((workArea.Height - mainSize) * 0.5);
+
+        double hudTop = workArea.Top + outerMargin;
+        double hudHeight = Math.Max(360, workArea.Height - (2 * outerMargin));
 
         return new StartupLayout(
             (int)Math.Round(mainLeft),
             (int)Math.Round(mainTop),
             (int)Math.Round(mainSize),
-            (int)Math.Round(hudLeft),
-            (int)Math.Round(workArea.Top + outerMargin),
-            (int)Math.Round(hudWidth),
-            (int)Math.Round(upperHudHeight),
-            (int)Math.Round(lowerHudTop),
-            (int)Math.Round(lowerHudHeight));
+            (int)Math.Round(statusLeft),
+            (int)Math.Round(hudTop),
+            (int)Math.Round(statusWidth),
+            (int)Math.Round(hudHeight),
+            (int)Math.Round(settingsLeft),
+            (int)Math.Round(hudTop),
+            (int)Math.Round(settingsWidth),
+            (int)Math.Round(hudHeight));
     }
 
     private void ApplyHudLayout(StatusHUD statusHud, SettingsHUD settingsHud)
     {
         statusHud.ApplyWindowBounds(
-            _startupLayout.HudLeft,
+            _startupLayout.StatusHudLeft,
             _startupLayout.StatusHudTop,
-            _startupLayout.HudWidth,
+            _startupLayout.StatusHudWidth,
             _startupLayout.StatusHudHeight);
 
         settingsHud.ApplyWindowBounds(
-            _startupLayout.HudLeft,
+            _startupLayout.SettingsHudLeft,
             _startupLayout.SettingsHudTop,
-            _startupLayout.HudWidth,
+            _startupLayout.SettingsHudWidth,
             _startupLayout.SettingsHudHeight);
     }
 
@@ -2331,15 +2607,17 @@ public sealed class MandelbrotApp : IDisposable
 
     private int GetDefaultTierIndex(PerformanceProfile profile) => GetTierBounds(profile).Default;
 
-    private readonly record struct StartupLayout(
+    internal readonly record struct StartupLayout(
         int MainLeft,
         int MainTop,
         int MainSize,
-        int HudLeft,
+        int StatusHudLeft,
         int StatusHudTop,
-        int HudWidth,
+        int StatusHudWidth,
         int StatusHudHeight,
+        int SettingsHudLeft,
         int SettingsHudTop,
+        int SettingsHudWidth,
         int SettingsHudHeight);
 
     private static void PrintControls()

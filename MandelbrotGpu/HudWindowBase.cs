@@ -60,6 +60,12 @@ public abstract class HudWindowBase : Window
 
     protected static Brush DangerBrush => DangerBrushValue;
 
+    protected static Brush CardBackground => CardBackgroundBrush;
+
+    protected static Brush CardBorder => CardBorderBrush;
+
+    protected static Brush WindowBackground => WindowBackgroundBrush;
+
     public void BeginClose()
     {
         _allowClose = true;
@@ -81,18 +87,18 @@ public abstract class HudWindowBase : Window
         Top = top;
         Width = width;
         Height = height;
-        MinWidth = Math.Max(320, width * 0.84);
-        MinHeight = Math.Max(280, height * 0.74);
+        MinWidth = Math.Max(220, width * 0.80);
+        MinHeight = Math.Max(280, height * 0.65);
     }
 
-    protected static ScrollViewer CreateScrollViewer(UIElement content)
+    protected static ScrollViewer CreateScrollViewer(UIElement content, Thickness? padding = null)
     {
         return new ScrollViewer
         {
             Content = content,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-            Padding = new Thickness(18, 16, 18, 16)
+            Padding = padding ?? new Thickness(14, 12, 14, 12)
         };
     }
 
@@ -101,15 +107,15 @@ public abstract class HudWindowBase : Window
         return new StackPanel { Orientation = Orientation.Vertical };
     }
 
-    protected static Border CreateCard(string title, UIElement content)
+    protected static Border CreateCard(string title, UIElement content, Thickness? padding = null, Thickness? margin = null, double titleFontSize = 16)
     {
         var stack = new StackPanel { Orientation = Orientation.Vertical };
         stack.Children.Add(new TextBlock
         {
             Text = title,
             FontWeight = FontWeights.Bold,
-            FontSize = 18,
-            Margin = new Thickness(0, 0, 0, 14),
+            FontSize = titleFontSize,
+            Margin = new Thickness(0, 0, 0, 8),
             Foreground = AccentBrushValue
         });
         stack.Children.Add(content);
@@ -119,9 +125,9 @@ public abstract class HudWindowBase : Window
             Background = CardBackgroundBrush,
             BorderBrush = CardBorderBrush,
             BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(10),
-            Margin = new Thickness(0, 0, 0, 14),
-            Padding = new Thickness(14, 12, 14, 14),
+            CornerRadius = new CornerRadius(8),
+            Margin = margin ?? new Thickness(0, 0, 0, 10),
+            Padding = padding ?? new Thickness(11, 9, 11, 10),
             Child = stack
         };
     }
@@ -198,11 +204,30 @@ public abstract class HudWindowBase : Window
 
     private void OnHudKeyDown(object sender, KeyEventArgs e)
     {
+        if (IsInsideOpenComboBox(e.OriginalSource as DependencyObject))
+            return;
+
         if (!HotkeyBindings.TryMapHudKey(e.Key, out SilkKey mappedKey))
             return;
 
         _app.HandleExternalKeyDown(mappedKey, Keyboard.Modifiers.HasFlag(ModifierKeys.Shift));
         e.Handled = true;
+    }
+
+    private static bool IsInsideOpenComboBox(DependencyObject? source)
+    {
+        while (source != null)
+        {
+            if (source is ComboBox comboBox)
+                return comboBox.IsDropDownOpen;
+
+            if (source is ComboBoxItem)
+                return true;
+
+            source = VisualTreeHelper.GetParent(source);
+        }
+
+        return false;
     }
 
     private static TextBlock AddCell(

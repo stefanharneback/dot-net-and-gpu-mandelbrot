@@ -1,4 +1,6 @@
+using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Media;
 using System.Windows.Threading;
 
 namespace MandelbrotGpu;
@@ -32,73 +34,81 @@ public sealed class StatusHUD : HudWindowBase
     private readonly TextBlock _vsyncValue;
     private readonly TextBlock _msaaValue;
 
+    private readonly TextBlock _coloringValue;
+    private readonly TextBlock _toneAuxValue;
+    private readonly TextBlock _lightingShadowValue;
+    private readonly TextBlock _materialSkyValue;
+    private readonly TextBlock _aaStatusValue;
+    private readonly TextBlock _progAaValue;
+
     private readonly TextBlock _computeStatusValue;
-    private readonly TextBlock _computeCpuSubmitValue;
-    private readonly TextBlock _computeCpuWaitValue;
+    private readonly TextBlock _computeSubmitWaitValue;
     private readonly TextBlock _computeGpuValue;
-    private readonly TextBlock _drawCpuSubmitValue;
-    private readonly TextBlock _drawGpuValue;
+    private readonly TextBlock _drawSubmitGpuValue;
     private readonly TextBlock _gridBuildValue;
-    private readonly TextBlock _firstFrameLatencyValue;
-    private readonly TextBlock _completionLatencyValue;
+    private readonly TextBlock _latencyValue;
     private readonly TextBlock _allocValue;
     private readonly TextBlock _lastNotificationValue;
 
     public StatusHUD(MandelbrotApp app)
-        : base(app, "Live Status HUD", 36, 36, 440, 760)
+        : base(app, "Live Status HUD", 16, 16, 350, 980)
     {
         var root = CreateRootPanel();
 
-        Grid statusGrid = CreateTableGrid();
+        Grid statusGrid = CreateCompactTable();
         int statusRow = 0;
-        AddHeaderRow(statusGrid, ref statusRow, "PARAMETER", "CURRENT VALUE", "");
-        _centerXValue = AddValueRow(statusGrid, ref statusRow, "Center X", monospaceValue: true);
-        _centerYValue = AddValueRow(statusGrid, ref statusRow, "Center Y", monospaceValue: true);
-        _zoomValue = AddValueRow(statusGrid, ref statusRow, "Zoom", monospaceValue: true);
-        _fractalValue = AddValueRow(statusGrid, ref statusRow, "Fractal set");
-        _presetValue = AddValueRow(statusGrid, ref statusRow, "Active preset");
-        _parameterValue = AddValueRow(statusGrid, ref statusRow, "Set parameter", monospaceValue: true);
-        _fpsValue = AddValueRow(statusGrid, ref statusRow, "FPS", monospaceValue: true);
-        _precisionValue = AddValueRow(statusGrid, ref statusRow, "Active precision");
-        _precisionHeadroomValue = AddValueRow(statusGrid, ref statusRow, "Precision headroom");
-        _iterationsValue = AddValueRow(statusGrid, ref statusRow, "Iterations", monospaceValue: true);
-        _autoIterationsValue = AddValueRow(statusGrid, ref statusRow, "Auto iterations");
-        _paletteValue = AddValueRow(statusGrid, ref statusRow, "Palette");
-        _heightScaleValue = AddValueRow(statusGrid, ref statusRow, "Height scale", monospaceValue: true);
-        root.Children.Add(CreateCard("Fractal Status", statusGrid));
+        _centerXValue = AddCompactRow(statusGrid, ref statusRow, "Center X", monospace: true);
+        _centerYValue = AddCompactRow(statusGrid, ref statusRow, "Center Y", monospace: true);
+        _zoomValue = AddCompactRow(statusGrid, ref statusRow, "Zoom", monospace: true);
+        _fractalValue = AddCompactRow(statusGrid, ref statusRow, "Fractal");
+        _presetValue = AddCompactRow(statusGrid, ref statusRow, "Preset");
+        _parameterValue = AddCompactRow(statusGrid, ref statusRow, "Param", monospace: true);
+        _fpsValue = AddCompactRow(statusGrid, ref statusRow, "FPS", monospace: true);
+        _precisionValue = AddCompactRow(statusGrid, ref statusRow, "Precision");
+        _precisionHeadroomValue = AddCompactRow(statusGrid, ref statusRow, "Headroom");
+        _iterationsValue = AddCompactRow(statusGrid, ref statusRow, "Iterations", monospace: true);
+        _autoIterationsValue = AddCompactRow(statusGrid, ref statusRow, "Auto Iter");
+        _paletteValue = AddCompactRow(statusGrid, ref statusRow, "Palette");
+        _heightScaleValue = AddCompactRow(statusGrid, ref statusRow, "Height", monospace: true);
+        root.Children.Add(CreateCard("Fractal Status", statusGrid, new Thickness(10, 7, 10, 8), new Thickness(0, 0, 0, 7), 13.5));
 
-        Grid renderStateGrid = CreateTableGrid();
+        Grid renderStateGrid = CreateCompactTable();
         int renderStateRow = 0;
-        AddHeaderRow(renderStateGrid, ref renderStateRow, "RENDER STATE", "CURRENT VALUE", "");
-        _profileValue = AddValueRow(renderStateGrid, ref renderStateRow, "Profile");
-        _computeGridValue = AddValueRow(renderStateGrid, ref renderStateRow, "Compute grid", monospaceValue: true);
-        _renderMeshValue = AddValueRow(renderStateGrid, ref renderStateRow, "Render mesh", monospaceValue: true);
-        _adaptiveValue = AddValueRow(renderStateGrid, ref renderStateRow, "Adaptive resolution");
-        _shadingValue = AddValueRow(renderStateGrid, ref renderStateRow, "Shading");
-        _wireframeValue = AddValueRow(renderStateGrid, ref renderStateRow, "Wireframe");
-        _gridValue = AddValueRow(renderStateGrid, ref renderStateRow, "Grid overlay");
-        _viewModeValue = AddValueRow(renderStateGrid, ref renderStateRow, "View mode");
-        _vsyncValue = AddValueRow(renderStateGrid, ref renderStateRow, "VSync");
-        _msaaValue = AddValueRow(renderStateGrid, ref renderStateRow, "MSAA");
-        root.Children.Add(CreateCard("Render State", renderStateGrid));
+        _profileValue = AddCompactRow(renderStateGrid, ref renderStateRow, "Profile");
+        _computeGridValue = AddCompactRow(renderStateGrid, ref renderStateRow, "Compute", monospace: true);
+        _renderMeshValue = AddCompactRow(renderStateGrid, ref renderStateRow, "Mesh", monospace: true);
+        _adaptiveValue = AddCompactRow(renderStateGrid, ref renderStateRow, "Adaptive");
+        _shadingValue = AddCompactRow(renderStateGrid, ref renderStateRow, "Shading");
+        _wireframeValue = AddCompactRow(renderStateGrid, ref renderStateRow, "Wireframe");
+        _gridValue = AddCompactRow(renderStateGrid, ref renderStateRow, "Grid");
+        _viewModeValue = AddCompactRow(renderStateGrid, ref renderStateRow, "View mode");
+        _vsyncValue = AddCompactRow(renderStateGrid, ref renderStateRow, "VSync");
+        _msaaValue = AddCompactRow(renderStateGrid, ref renderStateRow, "MSAA");
+        root.Children.Add(CreateCard("Render State", renderStateGrid, new Thickness(10, 7, 10, 8), new Thickness(0, 0, 0, 7), 13.5));
 
-        Grid performanceGrid = CreateTableGrid();
+        Grid visualsGrid = CreateCompactTable();
+        int visualsRow = 0;
+        _coloringValue = AddCompactRow(visualsGrid, ref visualsRow, "Color / Int");
+        _toneAuxValue = AddCompactRow(visualsGrid, ref visualsRow, "Tone / Aux");
+        _lightingShadowValue = AddCompactRow(visualsGrid, ref visualsRow, "Sun / Shad");
+        _materialSkyValue = AddCompactRow(visualsGrid, ref visualsRow, "Mat / Water");
+        _aaStatusValue = AddCompactRow(visualsGrid, ref visualsRow, "2D / 3D AA");
+        _progAaValue = AddCompactRow(visualsGrid, ref visualsRow, "Prog Idle AA", monospace: true);
+        root.Children.Add(CreateCard("Visuals & Anti-Aliasing", visualsGrid, new Thickness(10, 7, 10, 8), new Thickness(0, 0, 0, 7), 13.5));
+
+        Grid performanceGrid = CreateCompactTable();
         int performanceRow = 0;
-        AddHeaderRow(performanceGrid, ref performanceRow, "METRIC", "LATEST SAMPLE", "");
-        _computeStatusValue = AddValueRow(performanceGrid, ref performanceRow, "Compute status");
-        _computeCpuSubmitValue = AddValueRow(performanceGrid, ref performanceRow, "Compute CPU submit", monospaceValue: true);
-        _computeCpuWaitValue = AddValueRow(performanceGrid, ref performanceRow, "Compute CPU wait", monospaceValue: true);
-        _computeGpuValue = AddValueRow(performanceGrid, ref performanceRow, "Compute GPU exec", monospaceValue: true);
-        _drawCpuSubmitValue = AddValueRow(performanceGrid, ref performanceRow, "Draw CPU submit", monospaceValue: true);
-        _drawGpuValue = AddValueRow(performanceGrid, ref performanceRow, "Draw GPU exec", monospaceValue: true);
-        _gridBuildValue = AddValueRow(performanceGrid, ref performanceRow, "Grid rebuild", monospaceValue: true);
-        _firstFrameLatencyValue = AddValueRow(performanceGrid, ref performanceRow, "First-frame latency", monospaceValue: true);
-        _completionLatencyValue = AddValueRow(performanceGrid, ref performanceRow, "Completion latency", monospaceValue: true);
-        _allocValue = AddValueRow(performanceGrid, ref performanceRow, "Managed alloc", monospaceValue: true);
-        _lastNotificationValue = AddValueRow(performanceGrid, ref performanceRow, "Last action");
-        root.Children.Add(CreateCard("Performance", performanceGrid));
+        _computeStatusValue = AddCompactRow(performanceGrid, ref performanceRow, "Compute");
+        _computeSubmitWaitValue = AddCompactRow(performanceGrid, ref performanceRow, "CPU Sub/Wait", monospace: true);
+        _computeGpuValue = AddCompactRow(performanceGrid, ref performanceRow, "Compute GPU", monospace: true);
+        _drawSubmitGpuValue = AddCompactRow(performanceGrid, ref performanceRow, "Draw CPU/GPU", monospace: true);
+        _gridBuildValue = AddCompactRow(performanceGrid, ref performanceRow, "Grid Build", monospace: true);
+        _latencyValue = AddCompactRow(performanceGrid, ref performanceRow, "First / Done", monospace: true);
+        _allocValue = AddCompactRow(performanceGrid, ref performanceRow, "Managed Mem", monospace: true);
+        _lastNotificationValue = AddCompactRow(performanceGrid, ref performanceRow, "Last action");
+        root.Children.Add(CreateCard("Performance", performanceGrid, new Thickness(10, 7, 10, 8), new Thickness(0), 13.5));
 
-        Content = CreateScrollViewer(root);
+        Content = CreateScrollViewer(root, new Thickness(10, 8, 10, 8));
 
         _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
         _timer.Tick += UpdateData;
@@ -116,9 +126,10 @@ public sealed class StatusHUD : HudWindowBase
         HudSnapshot snapshot = App.GetHudSnapshot();
         PerformanceSettings settings = snapshot.PerformanceSettings;
         PerformanceMetrics metrics = snapshot.Metrics;
+        VisualSettings vs = snapshot.VisualSettings;
 
-        _centerXValue.Text = snapshot.CenterX.ToString("G17");
-        _centerYValue.Text = snapshot.CenterY.ToString("G17");
+        _centerXValue.Text = snapshot.CenterX.ToString("G14");
+        _centerYValue.Text = snapshot.CenterY.ToString("G14");
         _zoomValue.Text = $"{snapshot.Zoom:0.###e+0}x";
         _fractalValue.Text = snapshot.FractalName;
         _presetValue.Text = snapshot.PresetName;
@@ -134,8 +145,8 @@ public sealed class StatusHUD : HudWindowBase
         };
         _iterationsValue.Text = snapshot.MaxIterations.ToString("N0");
         _autoIterationsValue.Text = snapshot.AutoIterationsEnabled ? "ON" : "OFF";
-        _paletteValue.Text = snapshot.PaletteName;
-        _heightScaleValue.Text = snapshot.HeightScale.ToString("F2");
+        _paletteValue.Text = $"{snapshot.PaletteName} ({vs.PaletteCyclesMultiplier:F2}x)";
+        _heightScaleValue.Text = $"{snapshot.HeightScale:F2} (^ {vs.HeightCurvePower:F2})";
 
         _profileValue.Text = settings.Profile.ToString();
         _computeGridValue.Text = $"{snapshot.ComputeResolution} x {snapshot.ComputeResolution}";
@@ -148,20 +159,72 @@ public sealed class StatusHUD : HudWindowBase
         _vsyncValue.Text = settings.VSyncEnabled ? "ON" : "OFF";
         _msaaValue.Text = settings.MsaaSamples > 0 ? $"{settings.MsaaSamples}x" : "OFF";
 
+        _coloringValue.Text = $"{vs.ColoringMode} / {vs.InteriorMode}";
+        _toneAuxValue.Text = $"{vs.ToneMapping} | Aux: {(snapshot.AuxChannelActive ? "Active" : "Off")}";
+        _lightingShadowValue.Text = $"Az {vs.LightAzimuthDegrees:F0}° El {vs.LightElevationDegrees:F0}° | {(vs.HeightShadowsEnabled ? "Shadows" : "No Shad")}";
+        string skyLabel = vs.SkyGradientEnabled ? " + Sky" : string.Empty;
+        _materialSkyValue.Text = $"{vs.SurfaceMaterial} | W={vs.WaterLevel:F2}{skyLabel}";
+        string ss2d = vs.TopDownSuperSample == TopDownSuperSampleMode.Off1x ? "1x" : $"{(int)vs.TopDownSuperSample}x{(int)vs.TopDownSuperSample}";
+        _aaStatusValue.Text = $"2D {ss2d} | 3D Sparkle {(vs.AntiSparkleEnabled ? "ON" : "OFF")}";
+        _progAaValue.Text = vs.ProgressiveAAEnabled
+            ? $"{snapshot.ProgressiveSampleCount}/{snapshot.ProgressiveMaxSamples}{(snapshot.ProgressiveSampleCount >= snapshot.ProgressiveMaxSamples ? " (Converged)" : "")}"
+            : "OFF";
+
         _computeStatusValue.Text = snapshot.IsComputing
             ? (snapshot.IsShowingPreview
-                ? $"Preview -> Refining {snapshot.ComputeProgress * 100f:F0}%"
+                ? $"Preview -> {snapshot.ComputeProgress * 100f:F0}%"
                 : $"Computing {snapshot.ComputeProgress * 100f:F0}%")
             : "Ready";
-        _computeCpuSubmitValue.Text = $"{metrics.ComputeCpuSubmitMs:F2} ms";
-        _computeCpuWaitValue.Text = $"{metrics.ComputeCpuWaitMs:F2} ms";
+        _computeSubmitWaitValue.Text = $"{metrics.ComputeCpuSubmitMs:F2} / {metrics.ComputeCpuWaitMs:F2} ms";
         _computeGpuValue.Text = $"{metrics.ComputeGpuMs:F2} ms";
-        _drawCpuSubmitValue.Text = $"{metrics.DrawCpuSubmitMs:F2} ms";
-        _drawGpuValue.Text = metrics.DrawGpuMsPending ? "Pending..." : $"{metrics.DrawGpuMs:F2} ms";
+        string drawGpuText = metrics.DrawGpuMsPending ? "Pending" : $"{metrics.DrawGpuMs:F2}";
+        _drawSubmitGpuValue.Text = $"{metrics.DrawCpuSubmitMs:F2} / {drawGpuText} ms";
         _gridBuildValue.Text = $"{metrics.GridBuildMs:F2} ms";
-        _firstFrameLatencyValue.Text = $"{metrics.FirstFrameLatencyMs:F2} ms";
-        _completionLatencyValue.Text = $"{metrics.CompletionLatencyMs:F2} ms";
+        _latencyValue.Text = $"{metrics.FirstFrameLatencyMs:F1} / {metrics.CompletionLatencyMs:F1} ms";
         _allocValue.Text = $"{metrics.ManagedAllocatedBytes / (1024d * 1024d):F2} MB";
         _lastNotificationValue.Text = snapshot.LastNotification;
+    }
+
+    private static Grid CreateCompactTable()
+    {
+        var grid = new Grid();
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(112) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        return grid;
+    }
+
+    private static TextBlock AddCompactRow(Grid grid, ref int rowIndex, string label, bool monospace = false)
+    {
+        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        var keyBlock = new TextBlock
+        {
+            Text = label,
+            Foreground = LabelBrush,
+            FontSize = 11.5,
+            Margin = new Thickness(0, 0, 8, 2),
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        Grid.SetRow(keyBlock, rowIndex);
+        Grid.SetColumn(keyBlock, 0);
+        grid.Children.Add(keyBlock);
+
+        var valBlock = new TextBlock
+        {
+            Text = "-",
+            Foreground = ValueBrush,
+            FontFamily = monospace ? new FontFamily("Consolas") : new FontFamily("Segoe UI"),
+            FontWeight = FontWeights.SemiBold,
+            FontSize = 11.5,
+            Margin = new Thickness(0, 0, 0, 2),
+            TextWrapping = TextWrapping.Wrap,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        Grid.SetRow(valBlock, rowIndex);
+        Grid.SetColumn(valBlock, 1);
+        grid.Children.Add(valBlock);
+
+        rowIndex++;
+        return valBlock;
     }
 }
