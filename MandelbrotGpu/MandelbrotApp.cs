@@ -175,6 +175,8 @@ public sealed class MandelbrotApp : IDisposable
 
     public string CurrentPaletteName => _paletteNames[_currentPalette];
 
+    internal int CurrentPaletteIndex => _currentPalette;
+
     public int ComputeResolution => _compute?.Width ?? _performanceSettings.ComputeResolution;
 
     public float HeightScale => _iterationController.HeightScale;

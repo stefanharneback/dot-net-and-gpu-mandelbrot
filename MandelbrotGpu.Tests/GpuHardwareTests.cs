@@ -1962,41 +1962,153 @@ public sealed class GpuHardwareTests
                 Assert.IsTrue(app.LastRenderUsed2DPlane);
                 Assert.AreEqual(2, app.LastSubmittedTriangleCount);
 
-                // Capture rendered pixels on preview (Quality Preset 6) and settled full frame
+                // Capture rendered pixels on preview (Quality Preset 6) and settled full frame BEFORE SwapBuffers()
                 while (app.CurrentPerformanceSettings.Profile != PerformanceProfile.Quality)
                     app.DispatchTestCommand(SilkKey.N);
                 app.DispatchTestCommand(SilkKey.Number6);
 
-                // Wait for preview publication in 2D
+                // Step without sleeping so Quality Preset 6 publishes its coarse preview before completion.
                 bool sawPreview = false;
-                for (int i = 0; i < 400; i++)
+                for (int i = 0; i < 600; i++)
                 {
-                    app.StepHeadlessFrame(1.0 / 60.0);
-                    window.SwapBuffers();
+                    app.StepHeadlessFrame(1.0 / 60.0, render: false);
                     if (app.CurrentDisplayedFrame is { IsPreview: true })
                     {
                         sawPreview = true;
                         break;
                     }
-                    Thread.Sleep(2);
                 }
-                Assert.IsTrue(sawPreview || app.CurrentDisplayedFrame is { IsComplete: true });
+                Assert.IsTrue(sawPreview, "Expected Quality Preset 6 in 2D mode to publish a coarse preview first.");
+
+                app.RenderHeadlessOnly(1.0 / 60.0);
+                gl.Finish();
                 Assert.IsTrue(app.LastRenderUsed2DPlane);
                 Assert.AreEqual(2, app.LastSubmittedTriangleCount);
 
-                // Sample center pixel while preview/full is visible
-                PumpUntilPreviewOrDone(app, window, waitForComplete: true);
                 int fbW = window.FramebufferSize.X > 0 ? window.FramebufferSize.X : 512;
                 int fbH = window.FramebufferSize.Y > 0 ? window.FramebufferSize.Y : 512;
-                byte[] centerSample = new byte[4];
-                gl.Finish();
-                gl.ReadBuffer(ReadBufferMode.Back);
-                fixed (byte* ptr = centerSample)
+                byte[] previewBackBuffer = ReadBackBufferBgra(gl, fbW, fbH);
+                window.SwapBuffers();
+
+                HeightFieldFrame previewFrame = app.CurrentDisplayedFrame!;
+                float[] previewHeights = GpuTestRunner.ReadHeightTexture(gl, previewFrame.TextureHandle, previewFrame.Width, previewFrame.Height);
+                (uint previewMinBits, uint previewMaxBits) = GpuTestRunner.ReadMinMax(gl, previewFrame.BoundsBufferHandle);
+                float[] activePalette = ColorPalette.GeneratePalette(app.CurrentPaletteIndex);
+                float activePaletteCycles = ColorPalette.GetPaletteCycles(app.CurrentPaletteIndex);
+                float aspect = (float)window.Size.X / Math.Max(window.Size.Y, 1);
+                Matrix4x4 topDownViewProj = app.ActiveCamera.GetViewMatrix() * app.ActiveCamera.GetActiveProjectionMatrix(aspect);
+
+                Assert.IsTrue(
+                    Validate2DTopDownPixels(
+                        previewBackBuffer,
+                        fbW,
+                        fbH,
+                        topDownViewProj,
+                        previewHeights,
+                        previewFrame.Width,
+                        previewFrame.Height,
+                        previewMinBits,
+                        previewMaxBits,
+                        activePalette,
+                        activePaletteCycles,
+                        channelTolerance: 14,
+                        out string previewFailure),
+                    $"2D preview pixel validation failed: {previewFailure}");
+
+                // Wait for full Preset 6 completion and validate back buffer before SwapBuffers()
+                bool sawComplete = false;
+                for (int i = 0; i < 1200; i++)
                 {
-                    gl.ReadPixels(fbW / 2, fbH / 2, 1, 1, Silk.NET.OpenGL.PixelFormat.Bgra, PixelType.UnsignedByte, ptr);
+                    app.StepHeadlessFrame(1.0 / 60.0, render: false);
+                    if (!app.GetHudSnapshot().IsComputing && app.CurrentDisplayedFrame is { IsComplete: true })
+                    {
+                        sawComplete = true;
+                        break;
+                    }
+                    Thread.Sleep(1);
                 }
-                // Center of Preset 6 should not match clear color (13, 5, 5)
-                Assert.IsTrue(centerSample[0] + centerSample[1] + centerSample[2] > 20, "Expected rendered 2D fractal color at center.");
+                Assert.IsTrue(sawComplete, "Timed out waiting for Quality Preset 6 full frame in 2D mode.");
+
+                app.RenderHeadlessOnly(1.0 / 60.0);
+                gl.Finish();
+                Assert.IsTrue(app.LastRenderUsed2DPlane);
+                Assert.AreEqual(2, app.LastSubmittedTriangleCount);
+
+                byte[] fullBackBuffer = ReadBackBufferBgra(gl, fbW, fbH);
+                window.SwapBuffers();
+
+                HeightFieldFrame fullFrame = app.CurrentDisplayedFrame!;
+                float[] fullHeights = GpuTestRunner.ReadHeightTexture(gl, fullFrame.TextureHandle, fullFrame.Width, fullFrame.Height);
+                (uint fullMinBits, uint fullMaxBits) = GpuTestRunner.ReadMinMax(gl, fullFrame.BoundsBufferHandle);
+
+                Assert.IsTrue(
+                    Validate2DTopDownPixels(
+                        fullBackBuffer,
+                        fbW,
+                        fbH,
+                        topDownViewProj,
+                        fullHeights,
+                        fullFrame.Width,
+                        fullFrame.Height,
+                        fullMinBits,
+                        fullMaxBits,
+                        activePalette,
+                        activePaletteCycles,
+                        channelTolerance: 14,
+                        out string fullFailure),
+                    $"2D full-frame pixel validation failed: {fullFailure}");
+
+                // Negative self-tests: clear-only buffer, horizontally flipped buffer, and mismatched bounds must all fail.
+                byte[] clearOnlyBuffer = new byte[fbW * fbH * 4];
+                for (int i = 0; i < clearOnlyBuffer.Length; i += 4)
+                {
+                    clearOnlyBuffer[i + 0] = 13;
+                    clearOnlyBuffer[i + 1] = 5;
+                    clearOnlyBuffer[i + 2] = 5;
+                    clearOnlyBuffer[i + 3] = 255;
+                }
+                Assert.IsFalse(
+                    Validate2DTopDownPixels(
+                        clearOnlyBuffer, fbW, fbH, topDownViewProj,
+                        fullHeights, fullFrame.Width, fullFrame.Height,
+                        fullMinBits, fullMaxBits, activePalette, activePaletteCycles, 14, out string clearErr),
+                    "Validator must reject a clear-only empty frame.");
+                Assert.IsFalse(string.IsNullOrWhiteSpace(clearErr));
+
+                byte[] flippedBuffer = new byte[fullBackBuffer.Length];
+                int rowBytes = fbW * 4;
+                for (int y = 0; y < fbH; y++)
+                {
+                    int rowOffset = y * rowBytes;
+                    for (int x = 0; x < fbW; x++)
+                    {
+                        int srcIdx = rowOffset + (fbW - 1 - x) * 4;
+                        int dstIdx = rowOffset + x * 4;
+                        flippedBuffer[dstIdx + 0] = fullBackBuffer[srcIdx + 0];
+                        flippedBuffer[dstIdx + 1] = fullBackBuffer[srcIdx + 1];
+                        flippedBuffer[dstIdx + 2] = fullBackBuffer[srcIdx + 2];
+                        flippedBuffer[dstIdx + 3] = fullBackBuffer[srcIdx + 3];
+                    }
+                }
+                Assert.IsFalse(
+                    Validate2DTopDownPixels(
+                        flippedBuffer, fbW, fbH, topDownViewProj,
+                        fullHeights, fullFrame.Width, fullFrame.Height,
+                        fullMinBits, fullMaxBits, activePalette, activePaletteCycles, 14, out string flipErr),
+                    "Validator must reject a horizontally flipped 2D framebuffer.");
+                Assert.IsFalse(string.IsNullOrWhiteSpace(flipErr));
+
+                float origMin = BitConverter.UInt32BitsToSingle(fullMinBits);
+                float origMax = BitConverter.UInt32BitsToSingle(fullMaxBits);
+                uint badMinBits = BitConverter.SingleToUInt32Bits(origMin + (origMax - origMin) * 0.45f);
+                uint badMaxBits = BitConverter.SingleToUInt32Bits(origMax * 1.85f);
+                Assert.IsFalse(
+                    Validate2DTopDownPixels(
+                        fullBackBuffer, fbW, fbH, topDownViewProj,
+                        fullHeights, fullFrame.Width, fullFrame.Height,
+                        badMinBits, badMaxBits, activePalette, activePaletteCycles, 14, out string boundsErr),
+                    "Validator must reject mismatched MinMaxBuffer bounds.");
+                Assert.IsFalse(string.IsNullOrWhiteSpace(boundsErr));
 
                 // Exercise 2D pan, zoom, resize, bookmark save/load, click-to-center, and F12
                 double zoomBeforeNav = app.GetHudSnapshot().Zoom;
@@ -2877,5 +2989,221 @@ public sealed class GpuHardwareTests
                 $"PeakDispatches={compute.PeakGlobalOutstandingDispatches}/{compute.ResourceLimits.MaxGlobalOutstandingDispatches}, " +
                 $"PeakWork={compute.PeakGlobalOutstandingWorkUnits:N0}/{compute.ResourceLimits.MaxGlobalOutstandingWorkUnits:N0}");
         });
+    }
+
+    private static unsafe byte[] ReadBackBufferBgra(GL gl, int width, int height)
+    {
+        byte[] buffer = new byte[width * height * 4];
+        gl.PixelStore(PixelStoreParameter.PackAlignment, 1);
+        gl.ReadBuffer(ReadBufferMode.Back);
+        fixed (byte* ptr = buffer)
+        {
+            gl.ReadPixels(0, 0, (uint)width, (uint)height, Silk.NET.OpenGL.PixelFormat.Bgra, PixelType.UnsignedByte, ptr);
+        }
+        return buffer;
+    }
+
+    private static bool Validate2DTopDownPixels(
+        byte[] backBufferBgra,
+        int fbW,
+        int fbH,
+        Matrix4x4 viewProj,
+        float[] heightTex,
+        int texW,
+        int texH,
+        uint minBits,
+        uint maxBits,
+        float[] paletteRgb,
+        float paletteCycles,
+        int channelTolerance,
+        out string failureReason)
+    {
+        if (backBufferBgra.Length < fbW * fbH * 4)
+        {
+            failureReason = $"Framebuffer buffer length {backBufferBgra.Length} is smaller than {fbW}x{fbH}x4.";
+            return false;
+        }
+
+        // Verify background margin sample outside [-1, 1] quad matches clear color (0.02, 0.02, 0.05 -> BGRA 13, 5, 5).
+        const int bgX = 4;
+        const int bgY = 4;
+        float bgMouseY = fbH - (bgY + 0.5f);
+        float bgNdcX = (2f * (bgX + 0.5f) / fbW) - 1f;
+        float bgNdcY = 1f - (2f * bgMouseY / fbH);
+        bool hitQuadAtMargin = TerrainRayPicker.TryIntersectBasePlane(bgX + 0.5f, bgMouseY, fbW, fbH, viewProj, out Vector3 bgWorld);
+        if (hitQuadAtMargin ||
+            !TerrainRayPicker.TryUnprojectNdc(bgNdcX, bgNdcY, 0f, viewProj, out Vector3 bgP0) ||
+            !TerrainRayPicker.TryUnprojectNdc(bgNdcX, bgNdcY, 1f, viewProj, out Vector3 bgP1))
+        {
+            failureReason = $"Background probe ({bgX},{bgY}) did not project cleanly outside quad: hit={hitQuadAtMargin} world={bgWorld}.";
+            return false;
+        }
+
+        Vector3 bgRayDir = bgP1 - bgP0;
+        Vector3 bgPlaneHit = bgP0 + bgRayDir * (-bgP0.Y / bgRayDir.Y);
+        if (MathF.Abs(bgPlaneHit.X) <= 1.0f && MathF.Abs(bgPlaneHit.Z) <= 1.0f)
+        {
+            failureReason = $"Background probe ({bgX},{bgY}) unexpectedly landed inside [-1, 1] quad: {bgPlaneHit}.";
+            return false;
+        }
+
+        int bgIdx = (bgY * fbW + bgX) * 4;
+        if (Math.Abs(backBufferBgra[bgIdx + 0] - 13) > 4 ||
+            Math.Abs(backBufferBgra[bgIdx + 1] - 5) > 4 ||
+            Math.Abs(backBufferBgra[bgIdx + 2] - 5) > 4)
+        {
+            failureReason =
+                $"Background pixel ({bgX},{bgY}) expected ~BGR(13,5,5) but got BGR({backBufferBgra[bgIdx + 0]},{backBufferBgra[bgIdx + 1]},{backBufferBgra[bgIdx + 2]}).";
+            return false;
+        }
+
+        // Six off-center quadrant UV coordinates away from quad borders and the u == v triangle seam.
+        (float u, float v)[] uvProbes =
+        [
+            (0.26f, 0.34f),
+            (0.74f, 0.29f),
+            (0.28f, 0.73f),
+            (0.72f, 0.64f),
+            (0.38f, 0.22f),
+            (0.64f, 0.78f)
+        ];
+
+        int nonClearProbes = 0;
+        for (int p = 0; p < uvProbes.Length; p++)
+        {
+            float wx = uvProbes[p].u * 2f - 1f;
+            float wz = uvProbes[p].v * 2f - 1f;
+            Vector4 clip = Vector4.Transform(new Vector4(wx, 0f, wz, 1f), viewProj);
+            if (MathF.Abs(clip.W) < 1e-6f)
+            {
+                failureReason = $"Degenerate clip W for probe {p}.";
+                return false;
+            }
+
+            float ndcX = clip.X / clip.W;
+            float ndcY = clip.Y / clip.W;
+            int px = Math.Clamp((int)MathF.Floor((ndcX + 1f) * 0.5f * fbW), 0, fbW - 1);
+            int py = Math.Clamp((int)MathF.Floor((ndcY + 1f) * 0.5f * fbH), 0, fbH - 1);
+
+            if (!TerrainRayPicker.TryIntersectBasePlane(px + 0.5f, fbH - (py + 0.5f), fbW, fbH, viewProj, out Vector3 exactWorld) ||
+                MathF.Abs(exactWorld.X) > 0.99f ||
+                MathF.Abs(exactWorld.Z) > 0.99f)
+            {
+                failureReason = $"Probe ({uvProbes[p].u},{uvProbes[p].v}) at ({px},{py}) landed outside quad: {exactWorld}.";
+                return false;
+            }
+
+            float exactU = (exactWorld.X + 1f) * 0.5f;
+            float exactV = (exactWorld.Z + 1f) * 0.5f;
+            float rawHeight = SampleHeightBilinearClamped(heightTex, texW, texH, exactU, exactV);
+            (byte expR, byte expG, byte expB) = EvaluateTopDownShaderColor(rawHeight, minBits, maxBits, paletteRgb, paletteCycles);
+
+            int idx = (py * fbW + px) * 4;
+            byte actB = backBufferBgra[idx + 0];
+            byte actG = backBufferBgra[idx + 1];
+            byte actR = backBufferBgra[idx + 2];
+
+            if (Math.Abs(actB - 13) + Math.Abs(actG - 5) + Math.Abs(actR - 5) > 25)
+                nonClearProbes++;
+
+            if (Math.Abs(actR - expR) > channelTolerance ||
+                Math.Abs(actG - expG) > channelTolerance ||
+                Math.Abs(actB - expB) > channelTolerance)
+            {
+                failureReason =
+                    $"UV({uvProbes[p].u:F2},{uvProbes[p].v:F2}) px({px},{py}) expected RGB({expR},{expG},{expB}) " +
+                    $"but got RGB({actR},{actG},{actB}) (raw={rawHeight:F4}).";
+                return false;
+            }
+        }
+
+        if (nonClearProbes < 2)
+        {
+            failureReason = $"Expected distinct fractal signal on >= 2 off-center probes, got {nonClearProbes}.";
+            return false;
+        }
+
+        failureReason = string.Empty;
+        return true;
+    }
+
+    private static float SampleHeightBilinearClamped(float[] heightTex, int texW, int texH, float u, float v)
+    {
+        float halfU = 0.5f / Math.Max(texW, 1);
+        float halfV = 0.5f / Math.Max(texH, 1);
+        float clampedU = Math.Clamp(u, halfU, 1f - halfU);
+        float clampedV = Math.Clamp(v, halfV, 1f - halfV);
+
+        float fx = clampedU * texW - 0.5f;
+        float fy = clampedV * texH - 0.5f;
+        int x0 = Math.Clamp((int)MathF.Floor(fx), 0, texW - 1);
+        int y0 = Math.Clamp((int)MathF.Floor(fy), 0, texH - 1);
+        int x1 = Math.Min(x0 + 1, texW - 1);
+        int y1 = Math.Min(y0 + 1, texH - 1);
+        float tx = Math.Clamp(fx - MathF.Floor(fx), 0f, 1f);
+        float ty = Math.Clamp(fy - MathF.Floor(fy), 0f, 1f);
+
+        float c00 = heightTex[y0 * texW + x0];
+        float c10 = heightTex[y0 * texW + x1];
+        float c01 = heightTex[y1 * texW + x0];
+        float c11 = heightTex[y1 * texW + x1];
+
+        float top = float.Lerp(c00, c10, tx);
+        float bottom = float.Lerp(c01, c11, tx);
+        return float.Lerp(top, bottom, ty);
+    }
+
+    private static (byte R, byte G, byte B) EvaluateTopDownShaderColor(
+        float rawValue,
+        uint minBits,
+        uint maxBits,
+        float[] paletteRgb,
+        float paletteCycles)
+    {
+        if (rawValue <= 0f || minBits == 0xFFFFFFFFu || maxBits == 0u)
+            return (0, 0, 0);
+
+        float minVal = BitConverter.UInt32BitsToSingle(minBits);
+        float maxVal = BitConverter.UInt32BitsToSingle(maxBits);
+        float range = MathF.Max(1e-6f, maxVal - minVal);
+        float normValue = MathF.Max(0.0001f, Math.Clamp((rawValue - minVal) / range, 0f, 1f));
+
+        float emphasizedValue = float.Lerp(normValue, MathF.Sqrt(normValue), 0.68f);
+        float primaryBand = emphasizedValue * paletteCycles;
+        float secondaryBand = (emphasizedValue * emphasizedValue * 0.75f + normValue * 1.6f) * (paletteCycles * 0.45f);
+
+        static float Fract(float x) => x - MathF.Floor(x);
+        static float SmoothStep(float e0, float e1, float x)
+        {
+            float t = Math.Clamp((x - e0) / (e1 - e0), 0f, 1f);
+            return t * t * (3f - 2f * t);
+        }
+
+        float paletteT = Fract(float.Lerp(Fract(primaryBand), Fract(secondaryBand), 0.24f));
+        int paletteSize = Math.Max(paletteRgb.Length / 3, 1);
+        float pf = paletteT * paletteSize - 0.5f;
+        int floorIdx = (int)MathF.Floor(pf);
+        int i0 = ((floorIdx % paletteSize) + paletteSize) % paletteSize;
+        int i1 = (i0 + 1) % paletteSize;
+        float pt = pf - floorIdx;
+
+        float pr = float.Lerp(paletteRgb[i0 * 3 + 0], paletteRgb[i1 * 3 + 0], pt);
+        float pg = float.Lerp(paletteRgb[i0 * 3 + 1], paletteRgb[i1 * 3 + 1], pt);
+        float pb = float.Lerp(paletteRgb[i0 * 3 + 2], paletteRgb[i1 * 3 + 2], pt);
+
+        float contour = SmoothStep(0.12f, 0.88f, Fract(primaryBand * 2.1f + secondaryBand));
+        float gain = 0.9f + contour * 0.16f;
+        pr = Math.Clamp(pr * gain, 0f, 1f) * 1.03f;
+        pg = Math.Clamp(pg * gain, 0f, 1f) * 1.03f;
+        pb = Math.Clamp(pb * gain, 0f, 1f) * 1.03f;
+
+        pr /= pr + 1f;
+        pg /= pg + 1f;
+        pb /= pb + 1f;
+
+        byte r = (byte)Math.Clamp((int)MathF.Round(MathF.Pow(pr, 1f / 2.2f) * 255f), 0, 255);
+        byte g = (byte)Math.Clamp((int)MathF.Round(MathF.Pow(pg, 1f / 2.2f) * 255f), 0, 255);
+        byte b = (byte)Math.Clamp((int)MathF.Round(MathF.Pow(pb, 1f / 2.2f) * 255f), 0, 255);
+        return (r, g, b);
     }
 }
