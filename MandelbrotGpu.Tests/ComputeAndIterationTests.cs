@@ -736,4 +736,12 @@ public sealed class ComputeAndIterationTests
         Assert.IsTrue(retryTracker.LastPublishedComplete);
         Assert.IsTrue(retryTracker.PeakLiveSurfaceBytes <= twoSurfaceBudget.MaxLiveSurfaceBytes);
     }
+
+    [TestMethod]
+    public void ComputeResourceLimiter_CalculateSurfaceBytes_IncludesAuxChannelWhenRequested()
+    {
+        Assert.AreEqual(4L * 1024L * 1024L, ComputeResourceLimiter.CalculateSurfaceBytes(1024, 1024));
+        Assert.AreEqual(4L * 1024L * 1024L, ComputeResourceLimiter.CalculateSurfaceBytes(1024, 1024, includeAux: false));
+        Assert.AreEqual(8L * 1024L * 1024L, ComputeResourceLimiter.CalculateSurfaceBytes(1024, 1024, includeAux: true));
+    }
 }

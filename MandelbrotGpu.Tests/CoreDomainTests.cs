@@ -69,18 +69,170 @@ public sealed class CoreDomainTests
     [TestMethod]
     public void ColorPalette_AllPalettesReturnNormalizedFiniteRgbValues()
     {
-        for (int paletteIndex = 0; paletteIndex < 4; paletteIndex++)
+        var signatures = new HashSet<string>();
+        for (int paletteIndex = 0; paletteIndex < ColorPalette.PaletteCount; paletteIndex++)
         {
             float[] palette = ColorPalette.GeneratePalette(paletteIndex, size: 256);
             Assert.AreEqual(256 * 3, palette.Length);
             Assert.IsTrue(ColorPalette.GetPaletteCycles(paletteIndex) > 0f);
+            Assert.IsFalse(string.IsNullOrWhiteSpace(ColorPalette.PaletteNames[paletteIndex]));
 
             foreach (float channel in palette)
             {
                 Assert.IsTrue(float.IsFinite(channel));
                 Assert.IsTrue(channel >= 0f && channel <= 1f);
             }
+
+            string sig = $"{palette[384]:F3},{palette[385]:F3},{palette[386]:F3}";
+            Assert.IsTrue(signatures.Add(sig), $"Expected palette {paletteIndex} ({ColorPalette.PaletteNames[paletteIndex]}) to have distinct colors.");
         }
+
+        Assert.IsTrue(ColorPalette.PaletteCount >= 7);
+    }
+
+    [TestMethod]
+    public void VisualSettings_DefaultsSanitizationAndLightDirection_MatchLegacyDefaults()
+    {
+        VisualSettings def = VisualSettings.Default;
+        Assert.IsFalse(def.RequiresAuxiliaryChannel);
+
+        Vector3 legacyLight = Vector3.Normalize(new Vector3(0.5f, 1.0f, 0.3f));
+        Vector3 defaultLight = def.GetLightDirection();
+        Assert.AreEqual(legacyLight.X, defaultLight.X, 1e-4f);
+        Assert.AreEqual(legacyLight.Y, defaultLight.Y, 1e-4f);
+        Assert.AreEqual(legacyLight.Z, defaultLight.Z, 1e-4f);
+
+        Assert.IsTrue((def with { ColoringMode = ColoringMode.DistanceGlow }).RequiresAuxiliaryChannel);
+        Assert.IsTrue((def with { InteriorMode = InteriorColorMode.DeepGlass }).RequiresAuxiliaryChannel);
+        Assert.IsTrue((def with { HeightSource = HeightSourceMode.DistanceEstimate }).RequiresAuxiliaryChannel);
+
+        var dirty = new VisualSettings(
+            ColoringMode: (ColoringMode)999,
+            InteriorMode: (InteriorColorMode)999,
+            ToneMapping: (ToneMappingMode)999,
+            PaletteCyclesMultiplier: float.NaN,
+            PalettePhase: 2.35f,
+            PaletteAnimate: true,
+            HeightSource: (HeightSourceMode)999,
+            HeightCurvePower: 99f,
+            LightAzimuthDegrees: -999f,
+            LightElevationDegrees: 999f,
+            HeightShadowsEnabled: true,
+            SurfaceMaterial: (SurfaceMaterialMode)999,
+            WaterLevel: 5.0f,
+            SkyGradientEnabled: true,
+            TopDownSuperSample: (TopDownSuperSampleMode)99,
+            AntiSparkleEnabled: true,
+            ProgressiveAAEnabled: true);
+
+        VisualSettings clean = dirty.Sanitized();
+        Assert.AreEqual(ColoringMode.Classic, clean.ColoringMode);
+        Assert.AreEqual(InteriorColorMode.Black, clean.InteriorMode);
+        Assert.AreEqual(ToneMappingMode.Reinhard, clean.ToneMapping);
+        Assert.AreEqual(1.0f, clean.PaletteCyclesMultiplier);
+        Assert.AreEqual(0.35f, clean.PalettePhase, 1e-4f);
+        Assert.AreEqual(VisualSettings.MaxHeightCurvePower, clean.HeightCurvePower);
+        Assert.AreEqual(VisualSettings.MinLightAzimuthDegrees, clean.LightAzimuthDegrees);
+        Assert.AreEqual(VisualSettings.MaxLightElevationDegrees, clean.LightElevationDegrees);
+        Assert.AreEqual(VisualSettings.MaxWaterLevel, clean.WaterLevel);
+        Assert.AreEqual(TopDownSuperSampleMode.Off1x, clean.TopDownSuperSample);
+    }
+
+    [TestMethod]
+    public void ProgressiveAccumulationTarget_ApplySubpixelJitter_ShiftsPerspectiveAndOrthoNdcAccurately()
+    {
+        Assert.AreEqual((0f, 0f), ProgressiveAccumulationTarget.GetSubpixelJitter(0));
+
+        const int w = 800;
+        const int h = 600;
+        Matrix4x4 persp = Camera.GetProjectionMatrix((float)w / h);
+        Matrix4x4 ortho = Matrix4x4.CreateOrthographic(2.1f * w / h, 2.1f, 0.1f, 20f);
+
+        Assert.AreEqual(persp, ProgressiveAccumulationTarget.ApplySubpixelJitter(persp, 0, w, h));
+        Assert.AreEqual(ortho, ProgressiveAccumulationTarget.ApplySubpixelJitter(ortho, 0, w, h));
+
+        var viewPtPersp = new Vector4(0.15f, -0.25f, -3.2f, 1f);
+        var viewPtOrtho = new Vector4(0.15f, -0.25f, -5.0f, 1f);
+
+        static Vector2 ToNdc(Vector4 clip) => new(clip.X / clip.W, clip.Y / clip.W);
+        Vector2 basePerspNdc = ToNdc(Vector4.Transform(viewPtPersp, persp));
+        Vector2 baseOrthoNdc = ToNdc(Vector4.Transform(viewPtOrtho, ortho));
+
+        var seen = new HashSet<(float, float)>();
+        for (int s = 0; s < ProgressiveAccumulationTarget.MaxSamples; s++)
+        {
+            (float jx, float jy) = ProgressiveAccumulationTarget.GetSubpixelJitter(s);
+            Assert.IsTrue(jx >= -0.5f && jx <= 0.5f);
+            Assert.IsTrue(jy >= -0.5f && jy <= 0.5f);
+            Assert.IsTrue(seen.Add((jx, jy)));
+
+            if (s > 0)
+            {
+                Matrix4x4 jitPersp = ProgressiveAccumulationTarget.ApplySubpixelJitter(persp, s, w, h);
+                Matrix4x4 jitOrtho = ProgressiveAccumulationTarget.ApplySubpixelJitter(ortho, s, w, h);
+
+                Vector2 actualPerspDelta = ToNdc(Vector4.Transform(viewPtPersp, jitPersp)) - basePerspNdc;
+                Vector2 actualOrthoDelta = ToNdc(Vector4.Transform(viewPtOrtho, jitOrtho)) - baseOrthoNdc;
+
+                Assert.AreEqual((jx * 2f) / w, actualPerspDelta.X, 1e-5f);
+                Assert.AreEqual((jy * 2f) / h, actualPerspDelta.Y, 1e-5f);
+                Assert.AreEqual((jx * 2f) / w, actualOrthoDelta.X, 1e-5f);
+                Assert.AreEqual((jy * 2f) / h, actualOrthoDelta.Y, 1e-5f);
+            }
+        }
+    }
+
+    [TestMethod]
+    public void MandelbrotApp_CalculateStartupLayout_PlacesStatusLeftMainCenterSettingsRightWithoutOverlap()
+    {
+        var workAreas = new[]
+        {
+            new System.Windows.Rect(0, 0, 1280, 720),
+            new System.Windows.Rect(0, 0, 1920, 1040),
+            new System.Windows.Rect(100, 40, 2560, 1400),
+            new System.Windows.Rect(0, 0, 3840, 2100)
+        };
+
+        foreach (System.Windows.Rect area in workAreas)
+        {
+            var layout = MandelbrotApp.CalculateStartupLayout(area);
+
+            Assert.IsTrue(layout.StatusHudLeft >= area.Left);
+            Assert.IsTrue(layout.StatusHudTop >= area.Top);
+            Assert.IsTrue(layout.StatusHudLeft + layout.StatusHudWidth < layout.MainLeft, $"Status overlaps Main at {area}");
+            Assert.IsTrue(layout.MainLeft + layout.MainSize < layout.SettingsHudLeft, $"Main overlaps Settings at {area}");
+            Assert.IsTrue(layout.SettingsHudLeft + layout.SettingsHudWidth <= area.Right, $"Settings exceeds right edge at {area}");
+            Assert.IsTrue(layout.StatusHudTop + layout.StatusHudHeight <= area.Bottom);
+            Assert.IsTrue(layout.SettingsHudTop + layout.SettingsHudHeight <= area.Bottom);
+            Assert.AreEqual(layout.StatusHudHeight, layout.SettingsHudHeight);
+            Assert.IsTrue(layout.MainSize >= 320);
+        }
+    }
+
+    [TestMethod]
+    public void SettingsHud_DarkThemeResources_ParseCleanlyOnStaThread()
+    {
+        Exception? failure = null;
+        int resourceCount = 0;
+
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                System.Windows.ResourceDictionary dict = SettingsHUD.CreateDarkThemeResources();
+                resourceCount = dict.Count;
+            }
+            catch (Exception ex)
+            {
+                failure = ex;
+            }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+
+        Assert.IsNull(failure, failure?.ToString());
+        Assert.IsTrue(resourceCount >= 5);
     }
 
     [TestMethod]
@@ -349,6 +501,27 @@ public sealed class CoreDomainTests
             string badPath = Path.Combine(tempDir, "corrupt.json");
             File.WriteAllText(badPath, "{ not valid json !!!");
             Assert.AreEqual(0, BookmarkStore.LoadAll(badPath).Count);
+
+            // Round-trip preserving non-default VisualSettings
+            var customVisuals = new VisualSettings(
+                ColoringMode: ColoringMode.Combined,
+                InteriorMode: InteriorColorMode.DeepGlass,
+                ToneMapping: ToneMappingMode.AcesFilmic,
+                PaletteCyclesMultiplier: 1.75f,
+                PalettePhase: 0.42f,
+                HeightShadowsEnabled: true,
+                SurfaceMaterial: SurfaceMaterialMode.MetallicSlope,
+                WaterLevel: 0.18f,
+                SkyGradientEnabled: true,
+                TopDownSuperSample: TopDownSuperSampleMode.Grid2x2,
+                AntiSparkleEnabled: true,
+                ProgressiveAAEnabled: true);
+            ViewBookmark withVisuals = sample with { Name = "Custom Visuals", VisualSettings = customVisuals };
+            BookmarkStore.Save(bookmarkPath, withVisuals);
+            List<ViewBookmark> loadedAll = BookmarkStore.LoadAll(bookmarkPath);
+            Assert.AreEqual(2, loadedAll.Count);
+            Assert.IsNull(loadedAll[0].VisualSettings);
+            Assert.AreEqual(customVisuals, loadedAll[1].VisualSettings);
         }
         finally
         {

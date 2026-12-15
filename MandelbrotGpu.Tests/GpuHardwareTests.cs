@@ -3423,4 +3423,293 @@ public sealed class GpuHardwareTests
             Assert.AreEqual(GLEnum.NoError, gl.GetError());
         });
     }
+
+    private static unsafe byte[] ReadAuxTextureRgba(GL gl, uint textureHandle, int width, int height)
+    {
+        byte[] pixels = new byte[width * height * 4];
+        gl.BindTexture(TextureTarget.Texture2D, textureHandle);
+        fixed (byte* ptr = pixels)
+        {
+            gl.GetTexImage(TextureTarget.Texture2D, 0, PixelFormat.Rgba, PixelType.UnsignedByte, ptr);
+        }
+        gl.BindTexture(TextureTarget.Texture2D, 0);
+        return pixels;
+    }
+
+    private static int CountDifferingPixels(byte[] a, byte[] b, int channelThreshold = 8)
+    {
+        int diff = 0;
+        for (int i = 0; i + 3 < Math.Min(a.Length, b.Length); i += 4)
+        {
+            if (Math.Abs(a[i] - b[i]) > channelThreshold ||
+                Math.Abs(a[i + 1] - b[i + 1]) > channelThreshold ||
+                Math.Abs(a[i + 2] - b[i + 2]) > channelThreshold)
+            {
+                diff++;
+            }
+        }
+        return diff;
+    }
+
+    [TestMethod]
+    public void AuxChannelCompute_GeneratesValidDeTrapStripeAndInteriorAcrossPrecisionsAndSplitPasses()
+    {
+        GpuTestRunner.Run((gl, _, _) =>
+        {
+            using var compute = new MandelbrotCompute(gl, 128, 128)
+            {
+                EnableCoarsePreview = false,
+                FractalType = FractalKind.Mandelbrot,
+                CenterX = -0.55,
+                CenterY = 0.0,
+                Zoom = 1.1,
+                MaxIterations = 256
+            };
+
+            // Default disabled -> no aux texture allocated and standard 4 B/px footprint
+            compute.EnableAuxiliaryFeatures = false;
+            HeightFieldFrame noAux = compute.Compute();
+            gl.Finish();
+            Assert.AreEqual(0u, noAux.AuxTextureHandle);
+            Assert.AreEqual(ComputeResourceLimiter.CalculateSurfaceBytes(128, 128, includeAux: false), compute.LiveSurfaceBytes);
+
+            // Enabled across FP32, DF64, and FP64 + forced split passes
+            compute.EnableAuxiliaryFeatures = true;
+            foreach (PrecisionMode mode in new[] { PrecisionMode.ForceFP32, PrecisionMode.ForceDF64, PrecisionMode.ForceFP64 })
+            {
+                compute.CurrentPrecisionMode = mode;
+                compute.MaxPassWorkUnits = mode == PrecisionMode.ForceDF64 ? 4_000_000L : MandelbrotCompute.DefaultMaxPassWorkUnits;
+                HeightFieldFrame frame = compute.Compute();
+                gl.Finish();
+
+                Assert.IsTrue(frame.AuxTextureHandle != 0u, $"Expected AuxTextureHandle for {mode}.");
+                Assert.AreEqual(GLEnum.NoError, gl.GetError());
+
+                float[] heights = GpuTestRunner.ReadHeightTexture(gl, frame.TextureHandle, 128, 128);
+                byte[] aux = ReadAuxTextureRgba(gl, frame.AuxTextureHandle, 128, 128);
+
+                int interiorNonZero = 0;
+                int exteriorDeHigh = 0;
+                int exteriorDeLow = 0;
+                var trapDistinct = new HashSet<byte>();
+                var stripeDistinct = new HashSet<byte>();
+
+                for (int i = 0; i < 128 * 128; i++)
+                {
+                    byte deOrPot = aux[i * 4 + 0];
+                    byte trap = aux[i * 4 + 1];
+                    byte stripe = aux[i * 4 + 2];
+                    byte angle = aux[i * 4 + 3];
+
+                    if (heights[i] <= 0f)
+                    {
+                        if (deOrPot > 5 || angle > 5)
+                            interiorNonZero++;
+                    }
+                    else
+                    {
+                        if (deOrPot >= 140)
+                            exteriorDeHigh++;
+                        if (deOrPot <= 40)
+                            exteriorDeLow++;
+                        trapDistinct.Add(trap);
+                        stripeDistinct.Add(stripe);
+                    }
+                }
+
+                Assert.IsTrue(interiorNonZero > 200, $"[{mode}] Expected rich interior aux values, saw {interiorNonZero}.");
+                Assert.IsTrue(exteriorDeHigh > 50, $"[{mode}] Expected high DE ridges near set boundary, saw {exteriorDeHigh}.");
+                Assert.IsTrue(exteriorDeLow > 50, $"[{mode}] Expected low DE far outside set, saw {exteriorDeLow}.");
+                Assert.IsTrue(trapDistinct.Count > 25, $"[{mode}] Expected diverse orbit traps, saw {trapDistinct.Count}.");
+                Assert.IsTrue(stripeDistinct.Count > 25, $"[{mode}] Expected diverse stripe values, saw {stripeDistinct.Count}.");
+            }
+
+            long expectedAuxPoolBytes = ComputeResourceLimiter.CalculateSurfaceBytes(128, 128, includeAux: true) * compute.LiveSurfaceCount;
+            Assert.AreEqual(expectedAuxPoolBytes, compute.LiveSurfaceBytes);
+            Assert.AreEqual(GLEnum.NoError, gl.GetError());
+        });
+    }
+
+    [TestMethod]
+    public void VisualUpgradeModes_RenderWithoutGlErrorsAndProduceDistinctOutput()
+    {
+        GpuTestRunner.Run((gl, window, gpuInfo) =>
+        {
+            using var app = new MandelbrotApp();
+            app.InitializeHeadless(gl, window);
+            app.DispatchTestCommand(SilkKey.Number1);
+            for (int i = 0; i < 24 && app.GetHudSnapshot().IsComputing; i++)
+                app.StepHeadlessFrame(1.0 / 60.0);
+
+            int fbW = window.FramebufferSize.X > 0 ? window.FramebufferSize.X : window.Size.X;
+            int fbH = window.FramebufferSize.Y > 0 ? window.FramebufferSize.Y : window.Size.Y;
+
+            // Baseline 3D frame under Full shading & turbulent preset 2 so lighting/sparkle variants are exercised
+            app.ApplyPresetByIndex(1);
+            app.SetShadingMode(ShadingMode.Full);
+            for (int i = 0; i < 60 && app.GetHudSnapshot().IsComputing; i++)
+                app.StepHeadlessFrame(1.0 / 60.0);
+
+            app.SetVisualSettings(VisualSettings.Default);
+            app.StepHeadlessFrame(1.0 / 60.0);
+            byte[] baseline3d = ReadBackBufferBgra(gl, fbW, fbH);
+            Assert.AreEqual(GLEnum.NoError, gl.GetError(), gpuInfo.Renderer);
+
+            VisualSettings[] variants3d =
+            [
+                VisualSettings.Default with { ColoringMode = ColoringMode.DistanceGlow },
+                VisualSettings.Default with { ColoringMode = ColoringMode.OrbitTrap, InteriorMode = InteriorColorMode.DeepGlass },
+                VisualSettings.Default with { ColoringMode = ColoringMode.StripeAverage, InteriorMode = InteriorColorMode.CyclePhase },
+                VisualSettings.Default with { ColoringMode = ColoringMode.Combined, ToneMapping = ToneMappingMode.AcesFilmic },
+                VisualSettings.Default with { HeightSource = HeightSourceMode.DistanceEstimate, HeightCurvePower = 1.6f },
+                VisualSettings.Default with { HeightShadowsEnabled = true, LightAzimuthDegrees = -65f, LightElevationDegrees = 22f },
+                VisualSettings.Default with { SurfaceMaterial = SurfaceMaterialMode.MetallicSlope, WaterLevel = 0.25f, SkyGradientEnabled = true },
+                VisualSettings.Default with { AntiSparkleEnabled = true }
+            ];
+
+            foreach (VisualSettings variant in variants3d)
+            {
+                app.SetVisualSettings(variant);
+                for (int i = 0; i < 60 && app.GetHudSnapshot().IsComputing; i++)
+                    app.StepHeadlessFrame(1.0 / 60.0);
+
+                app.RenderHeadlessOnly(1.0 / 60.0);
+                gl.Finish();
+                Assert.AreEqual(GLEnum.NoError, gl.GetError(), $"3D mode failed GL error check: {variant}");
+
+                byte[] pixels = ReadBackBufferBgra(gl, fbW, fbH);
+                int diff = CountDifferingPixels(baseline3d, pixels, channelThreshold: 4);
+                Assert.IsTrue(diff > 100, $"Expected 3D variant {variant} to alter rendered image cleanly (diff={diff}).");
+            }
+
+            // 2D Top-Down checks (color modes + 2x2 / 4x4 real-time SS)
+            app.SetViewTopDown(true);
+            app.SetVisualSettings(VisualSettings.Default);
+            app.StepHeadlessFrame(1.0 / 60.0);
+            byte[] baseline2d = ReadBackBufferBgra(gl, fbW, fbH);
+            Assert.AreEqual(GLEnum.NoError, gl.GetError());
+
+            foreach (VisualSettings variant2d in new[]
+            {
+                VisualSettings.Default with { ColoringMode = ColoringMode.Combined, InteriorMode = InteriorColorMode.DeepGlass, ToneMapping = ToneMappingMode.AcesFilmic },
+                VisualSettings.Default with { TopDownSuperSample = TopDownSuperSampleMode.Grid2x2 },
+                VisualSettings.Default with { TopDownSuperSample = TopDownSuperSampleMode.Grid4x4 }
+            })
+            {
+                app.SetVisualSettings(variant2d);
+                for (int i = 0; i < 60 && app.GetHudSnapshot().IsComputing; i++)
+                    app.StepHeadlessFrame(1.0 / 60.0);
+
+                app.RenderHeadlessOnly(1.0 / 60.0);
+                gl.Finish();
+                Assert.AreEqual(GLEnum.NoError, gl.GetError(), $"2D mode failed GL error check: {variant2d}");
+
+                byte[] pixels2d = ReadBackBufferBgra(gl, fbW, fbH);
+                int diff2d = CountDifferingPixels(baseline2d, pixels2d, channelThreshold: 4);
+                Assert.IsTrue(diff2d > 50, $"Expected 2D variant {variant2d} to alter rendered output (diff={diff2d}).");
+            }
+        }, samples: 4, width: 256, height: 256);
+    }
+
+    [TestMethod]
+    public void ProgressiveIdleAA_AccumulatesToMaxSamplesResetsOnChangeAndPreservesTerrainPicking()
+    {
+        GpuTestRunner.Run((gl, window, _) =>
+        {
+            using var app = new MandelbrotApp();
+            app.InitializeHeadless(gl, window);
+            for (int i = 0; i < 30 && app.GetHudSnapshot().IsComputing; i++)
+                app.StepHeadlessFrame(1.0 / 60.0);
+
+            app.SetVisualSettings(VisualSettings.Default with { ProgressiveAAEnabled = true });
+
+            for (int f = 0; f < ProgressiveAccumulationTarget.MaxSamples + 2; f++)
+                app.StepHeadlessFrame(1.0 / 60.0);
+
+            gl.Finish();
+            Assert.AreEqual(GLEnum.NoError, gl.GetError());
+            Assert.AreEqual(ProgressiveAccumulationTarget.MaxSamples, app.ProgressiveSampleCount);
+            Assert.AreEqual(ProgressiveAccumulationTarget.MaxSamples, app.GetHudSnapshot().ProgressiveSampleCount);
+
+            // Visual parameter change resets sample counter and re-converges
+            app.SetVisualSettings(VisualSettings.Default with { ProgressiveAAEnabled = true, WaterLevel = 0.15f });
+            Assert.AreEqual(0, app.ProgressiveSampleCount);
+            app.StepHeadlessFrame(1.0 / 60.0);
+            Assert.AreEqual(1, app.ProgressiveSampleCount);
+
+            for (int f = 1; f < ProgressiveAccumulationTarget.MaxSamples; f++)
+                app.StepHeadlessFrame(1.0 / 60.0);
+            Assert.AreEqual(ProgressiveAccumulationTarget.MaxSamples, app.ProgressiveSampleCount);
+
+            // Resize resets sample counter cleanly
+            app.TriggerTestResize(192, 192);
+            app.StepHeadlessFrame(1.0 / 60.0);
+            Assert.AreEqual(1, app.ProgressiveSampleCount);
+
+            // Terrain depth picking skips progressive FBO and still resolves exact world depth
+            double zoomBeforePick = app.GetHudSnapshot().Zoom;
+            app.QueueTestTerrainPick(new Vector2(96f, 96f), zoomFactor: 2.5);
+            app.StepHeadlessFrame(1.0 / 60.0);
+            for (int i = 0; i < 60 && app.GetHudSnapshot().IsComputing; i++)
+                app.StepHeadlessFrame(1.0 / 60.0);
+
+            gl.Finish();
+            Assert.AreEqual(zoomBeforePick * 2.5, app.GetHudSnapshot().Zoom, 1e-6);
+            Assert.AreEqual(GLEnum.NoError, gl.GetError());
+        }, samples: 4, width: 200, height: 200);
+    }
+
+    [TestMethod]
+    public void UiActionQueue_AppliesVisualAndFractalChangesThreadSafely()
+    {
+        GpuTestRunner.Run((gl, window, _) =>
+        {
+            using var app = new MandelbrotApp();
+            app.InitializeHeadless(gl, window);
+            for (int i = 0; i < 30 && app.GetHudSnapshot().IsComputing; i++)
+                app.StepHeadlessFrame(1.0 / 60.0);
+
+            Assert.IsFalse(app.GetHudSnapshot().AuxChannelActive);
+
+            // Switch to DistanceGlow -> triggers aux recompute automatically
+            app.EnqueueUiAction(a =>
+            {
+                a.SetPaletteIndex(5);
+                a.SetVisualSettings(a.CurrentVisualSettings with { ColoringMode = ColoringMode.DistanceGlow });
+            });
+            app.StepHeadlessFrame(1.0 / 60.0);
+            for (int i = 0; i < 60 && (app.GetHudSnapshot().IsComputing || !app.GetHudSnapshot().AuxChannelActive); i++)
+                app.StepHeadlessFrame(1.0 / 60.0);
+
+            HudSnapshot snap1 = app.GetHudSnapshot();
+            Assert.AreEqual(5, snap1.PaletteIndex);
+            Assert.IsTrue(snap1.AuxChannelActive);
+            Assert.AreEqual(ColoringMode.DistanceGlow, snap1.VisualSettings.ColoringMode);
+
+            // Switching between aux modes reuses existing aux texture with zero recompute
+            ulong jobIdBefore = app.CurrentDisplayedFrame!.JobId;
+            app.EnqueueUiAction(a => a.SetVisualSettings(a.CurrentVisualSettings with { ColoringMode = ColoringMode.Combined, InteriorMode = InteriorColorMode.CyclePhase }));
+            app.StepHeadlessFrame(1.0 / 60.0);
+            Assert.IsFalse(app.GetHudSnapshot().IsComputing);
+            Assert.AreEqual(jobIdBefore, app.CurrentDisplayedFrame!.JobId);
+            Assert.AreEqual(ColoringMode.Combined, app.GetHudSnapshot().VisualSettings.ColoringMode);
+
+            // Fractal, preset, and manual/auto iterations via UI actions
+            app.EnqueueUiAction(a =>
+            {
+                a.SetFractalByIndex(2);
+                a.ApplyPresetByIndex(3);
+                a.SetMaxIterationsManual(512);
+            });
+            app.StepHeadlessFrame(1.0 / 60.0);
+            for (int i = 0; i < 60 && app.GetHudSnapshot().IsComputing; i++)
+                app.StepHeadlessFrame(1.0 / 60.0);
+
+            HudSnapshot snap2 = app.GetHudSnapshot();
+            Assert.AreEqual(2, snap2.FractalIndex);
+            Assert.AreEqual(512, snap2.MaxIterations);
+            Assert.IsFalse(snap2.AutoIterationsEnabled);
+            Assert.AreEqual(GLEnum.NoError, gl.GetError());
+        }, samples: 4, width: 200, height: 200);
+    }
 }

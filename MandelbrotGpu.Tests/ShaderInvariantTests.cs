@@ -13,47 +13,62 @@ public sealed class ShaderInvariantTests
         {
             foreach (ComputePrecision precision in Enum.GetValues<ComputePrecision>())
             {
-                string source = Shaders.BuildComputeShaderSource(kind, precision);
-
-                Assert.IsTrue(
-                    source.StartsWith("#version 430 core", StringComparison.Ordinal),
-                    $"Shader for {kind} ({precision}) must start with #version 430 core.");
-
-                Assert.IsTrue(
-                    source.Contains($"#define ACTIVE_FRACTAL {(int)kind}", StringComparison.Ordinal),
-                    $"Shader for {kind} ({precision}) must define ACTIVE_FRACTAL.");
-
-                int mainIndex = source.IndexOf("void main()", StringComparison.Ordinal);
-                Assert.IsTrue(mainIndex >= 0, $"Shader for {kind} ({precision}) must contain void main().");
-                string mainBody = source[mainIndex..];
-
-                Assert.IsFalse(
-                    Regex.IsMatch(mainBody, @"\breturn\b"),
-                    $"Compute shader main() for {kind} ({precision}) must not contain early return statements before barrier().");
-
-                Assert.IsTrue(source.Contains("memoryBarrierShared()", StringComparison.Ordinal));
-                Assert.IsTrue(source.Contains("barrier()", StringComparison.Ordinal));
-                Assert.IsTrue(source.Contains("local_size_x = 8", StringComparison.Ordinal));
-                Assert.IsTrue(source.Contains("local_size_y = 8", StringComparison.Ordinal));
-                Assert.IsTrue(source.Contains("uTileOffset", StringComparison.Ordinal));
-                Assert.IsTrue(source.Contains("uTileMax", StringComparison.Ordinal));
-                Assert.IsTrue(source.Contains("uTileWidth", StringComparison.Ordinal));
-                Assert.IsTrue(source.Contains("uPassStartIteration", StringComparison.Ordinal));
-                Assert.IsTrue(source.Contains("uPassEndIteration", StringComparison.Ordinal));
-                Assert.IsTrue(source.Contains("uPersistState", StringComparison.Ordinal));
-                Assert.IsTrue(source.Contains("OrbitStateBuffer", StringComparison.Ordinal));
-                Assert.IsTrue(source.Contains("ActiveCountBuffer", StringComparison.Ordinal));
-                Assert.IsTrue(source.Contains("log2(1.0 + smoothIter)", StringComparison.Ordinal));
-
-                if (precision == ComputePrecision.DF64)
+                foreach (bool enableAux in new[] { false, true })
                 {
-                    Assert.IsTrue(source.Contains("precise", StringComparison.Ordinal));
-                    Assert.IsTrue(source.Contains("fma(", StringComparison.Ordinal));
-                    Assert.IsTrue(source.Contains("zx.x == oldX.x && zx.y == oldX.y && zy.x == oldY.x && zy.y == oldY.y", StringComparison.Ordinal));
-                }
-                else
-                {
-                    Assert.IsTrue(source.Contains("zx == oldX && zy == oldY", StringComparison.Ordinal));
+                    string source = Shaders.BuildComputeShaderSource(kind, precision, enableAux);
+
+                    Assert.IsTrue(
+                        source.StartsWith("#version 430 core", StringComparison.Ordinal),
+                        $"Shader for {kind} ({precision}, aux={enableAux}) must start with #version 430 core.");
+
+                    Assert.IsTrue(
+                        source.Contains($"#define ACTIVE_FRACTAL {(int)kind}", StringComparison.Ordinal),
+                        $"Shader for {kind} ({precision}, aux={enableAux}) must define ACTIVE_FRACTAL.");
+
+                    Assert.IsTrue(
+                        source.Contains($"#define ENABLE_AUX {(enableAux ? 1 : 0)}", StringComparison.Ordinal));
+
+                    int mainIndex = source.IndexOf("void main()", StringComparison.Ordinal);
+                    Assert.IsTrue(mainIndex >= 0, $"Shader for {kind} ({precision}) must contain void main().");
+                    string mainBody = source[mainIndex..];
+
+                    Assert.IsFalse(
+                        Regex.IsMatch(mainBody, @"\breturn\b"),
+                        $"Compute shader main() for {kind} ({precision}, aux={enableAux}) must not contain early return statements before barrier().");
+
+                    Assert.IsTrue(source.Contains("memoryBarrierShared()", StringComparison.Ordinal));
+                    Assert.IsTrue(source.Contains("barrier()", StringComparison.Ordinal));
+                    Assert.IsTrue(source.Contains("local_size_x = 8", StringComparison.Ordinal));
+                    Assert.IsTrue(source.Contains("local_size_y = 8", StringComparison.Ordinal));
+                    Assert.IsTrue(source.Contains("uTileOffset", StringComparison.Ordinal));
+                    Assert.IsTrue(source.Contains("uTileMax", StringComparison.Ordinal));
+                    Assert.IsTrue(source.Contains("uTileWidth", StringComparison.Ordinal));
+                    Assert.IsTrue(source.Contains("uPassStartIteration", StringComparison.Ordinal));
+                    Assert.IsTrue(source.Contains("uPassEndIteration", StringComparison.Ordinal));
+                    Assert.IsTrue(source.Contains("uPersistState", StringComparison.Ordinal));
+                    Assert.IsTrue(source.Contains("OrbitStateBuffer", StringComparison.Ordinal));
+                    Assert.IsTrue(source.Contains("ActiveCountBuffer", StringComparison.Ordinal));
+                    Assert.IsTrue(source.Contains("log2(1.0 + smoothIter)", StringComparison.Ordinal));
+
+                    if (enableAux)
+                    {
+                        Assert.IsTrue(source.Contains("uAuxImage", StringComparison.Ordinal));
+                        Assert.IsTrue(source.Contains("AuxOrbitStateBuffer", StringComparison.Ordinal));
+                        Assert.IsTrue(source.Contains("uLog2PixelStep", StringComparison.Ordinal));
+                        Assert.IsTrue(source.Contains("storeAuxEscaped(", StringComparison.Ordinal));
+                        Assert.IsTrue(source.Contains("storeAuxInterior(", StringComparison.Ordinal));
+                    }
+
+                    if (precision == ComputePrecision.DF64)
+                    {
+                        Assert.IsTrue(source.Contains("precise", StringComparison.Ordinal));
+                        Assert.IsTrue(source.Contains("fma(", StringComparison.Ordinal));
+                        Assert.IsTrue(source.Contains("zx.x == oldX.x && zx.y == oldX.y && zy.x == oldY.x && zy.y == oldY.y", StringComparison.Ordinal));
+                    }
+                    else
+                    {
+                        Assert.IsTrue(source.Contains("zx == oldX && zy == oldY", StringComparison.Ordinal));
+                    }
                 }
             }
         }
@@ -91,5 +106,16 @@ public sealed class ShaderInvariantTests
         Assert.IsTrue(downFs.TrimStart().StartsWith("#version 430 core", StringComparison.Ordinal));
         Assert.IsTrue(downFs.Contains("texelFetch", StringComparison.Ordinal));
         Assert.IsTrue(downFs.Contains("1.0 / 2.2", StringComparison.Ordinal));
+
+        Assert.IsTrue(fragment.Contains("uHeightShadows", StringComparison.Ordinal));
+        Assert.IsTrue(fragment.Contains("uAntiSparkle", StringComparison.Ordinal));
+        Assert.IsTrue(fragment.Contains("uToneMapping", StringComparison.Ordinal));
+        Assert.IsTrue(topDownFs.Contains("uSuperSample", StringComparison.Ordinal));
+        Assert.IsTrue(Shaders.SkyVertexShader.TrimStart().StartsWith("#version 430 core", StringComparison.Ordinal));
+        Assert.IsTrue(Shaders.SkyFragmentShader.TrimStart().StartsWith("#version 430 core", StringComparison.Ordinal));
+        Assert.IsTrue(Shaders.SkyFragmentShader.Contains("uInvViewProj", StringComparison.Ordinal));
+        Assert.IsTrue(Shaders.AccumulateAddFragmentShader.TrimStart().StartsWith("#version 430 core", StringComparison.Ordinal));
+        Assert.IsTrue(Shaders.AccumulateResolveFragmentShader.TrimStart().StartsWith("#version 430 core", StringComparison.Ordinal));
+        Assert.IsTrue(Shaders.AccumulateResolveFragmentShader.Contains("uSampleCount", StringComparison.Ordinal));
     }
 }

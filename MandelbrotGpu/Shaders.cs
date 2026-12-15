@@ -1613,7 +1613,7 @@ void main()
                 float value = log2(1.0 + smoothIter);
                 imageStore(uOutputImage, pixelCoords, vec4(value, 0.0, 0.0, 0.0));
 #if ENABLE_AUX
-                storeAuxEscaped(pixelCoords, zn, zx, zy, nu, dzx, dzy, dzLog2Scale, trapMin, stripeSum, prevStripe, auxSteps);
+                storeAuxEscaped(pixelCoords, zn, zx.x, zy.x, nu, dzx, dzy, dzLog2Scale, trapMin, stripeSum, prevStripe, auxSteps);
 #endif
 
                 uint uVal = floatBitsToUint(value);
@@ -1627,7 +1627,7 @@ void main()
             {
                 imageStore(uOutputImage, pixelCoords, vec4(0.0));
 #if ENABLE_AUX
-                storeAuxInterior(pixelCoords, insideSet, x0, y0, zx, zy, trapMin, stripeSum, auxSteps);
+                storeAuxInterior(pixelCoords, insideSet, x0.x, y0.x, zx.x, zy.x, trapMin, stripeSum, auxSteps);
 #endif
                 if (uPersistState != 0)
                     states[stateIdx].status = 2u;

@@ -69,7 +69,7 @@ public sealed record VisualSettings(
 {
     // Matches atan2(0.3, 0.5) and asin(1.0 / sqrt(1.34)) so default light direction equals normalize(0.5, 1.0, 0.3).
     public const float DefaultLightAzimuthDegrees = 30.963757f;
-    public const float DefaultLightElevationDegrees = 59.743563f;
+    public const float DefaultLightElevationDegrees = 59.754059f;
 
     public const float MinPaletteCyclesMultiplier = 0.25f;
     public const float MaxPaletteCyclesMultiplier = 4.0f;
