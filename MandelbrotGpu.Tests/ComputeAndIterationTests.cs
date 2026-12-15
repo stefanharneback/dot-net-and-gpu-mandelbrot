@@ -685,4 +685,55 @@ public sealed class ComputeAndIterationTests
         Assert.AreEqual((2, 2, 0), (view2D.Submitted, view2D.Measured, view2D.Missing));
         Assert.AreEqual(0.020, view2D.MedianMs, 1e-6);
     }
+
+    [TestMethod]
+    public void R6_ResourceLimiter_EnforcesMemoryLimitOnFirstAllocationAndRejectsOversizedRequests()
+    {
+        long surface4Mb = ComputeResourceLimiter.CalculateSurfaceBytes(1024, 1024);
+        Assert.AreEqual(4L * 1024L * 1024L, surface4Mb);
+
+        // Empty-pool exact fit succeeds; 1 byte over fails even on the first allocation.
+        ComputeResourceLimits tight4Mb = ComputeResourceLimiter.CreateLimits(maxLiveSurfaceBytes: surface4Mb);
+        Assert.IsTrue(ComputeResourceLimiter.CanAllocateSurface(0, 0, surface4Mb, tight4Mb));
+        Assert.IsFalse(ComputeResourceLimiter.CanAllocateSurface(0, 0, surface4Mb + 1, tight4Mb));
+        Assert.IsFalse(ComputeResourceLimiter.CanAllocateSurface(0, 0, ComputeResourceLimiter.CalculateSurfaceBytes(8192, 8192), ComputeResourceLimiter.DefaultLimits));
+
+        // Exact fit in empty ComputeCapacityTracker runs and drains cleanly.
+        var exactTracker = new ComputeCapacityTracker<int>(tight4Mb);
+        exactTracker.SubmitRestart(new TrackedComputeRequest<int>(1024, 1024, 0, 0, 1, 1_000L, 0L, 1));
+        exactTracker.DrainAll();
+        Assert.AreEqual(1, exactTracker.LastPublishedPayload);
+        Assert.AreEqual(surface4Mb, exactTracker.PeakLiveSurfaceBytes);
+
+        // One byte over budget on empty tracker throws immediately without allocating or queuing.
+        ComputeResourceLimits shortByOneByte = ComputeResourceLimiter.CreateLimits(maxLiveSurfaceBytes: surface4Mb - 1);
+        var overByOneTracker = new ComputeCapacityTracker<int>(shortByOneByte);
+        Assert.ThrowsException<InvalidOperationException>(() =>
+            overByOneTracker.SubmitRestart(new TrackedComputeRequest<int>(1024, 1024, 0, 0, 1, 1_000L, 0L, 1)));
+        Assert.IsFalse(overByOneTracker.HasPendingRequest);
+        Assert.AreEqual(0, overByOneTracker.TotalAllocatedSurfaces);
+
+        // 8192x8192 (256 MB) exceeds default 200 MB budget immediately with zero allocations.
+        var defaultTracker = new ComputeCapacityTracker<int>(ComputeResourceLimiter.DefaultLimits);
+        Assert.ThrowsException<InvalidOperationException>(() =>
+            defaultTracker.SubmitRestart(new TrackedComputeRequest<int>(8192, 8192, 192, 192, 64, 1_000L, 100L, 1)));
+        Assert.IsFalse(defaultTracker.HasPendingRequest);
+        Assert.AreEqual(0, defaultTracker.TotalAllocatedSurfaces);
+
+        // Temporary shortage (published 4 MB + retired 4 MB under 8 MB cap) remains retryable and completes once reclaimed.
+        ComputeResourceLimits twoSurfaceBudget = ComputeResourceLimiter.CreateLimits(maxLiveSurfaceBytes: surface4Mb * 2);
+        var retryTracker = new ComputeCapacityTracker<int>(twoSurfaceBudget);
+        retryTracker.SubmitRestart(new TrackedComputeRequest<int>(1024, 1024, 0, 0, 1, 1_000L, 0L, 1));
+        retryTracker.DrainAll();
+        Assert.AreEqual(1, retryTracker.LastPublishedPayload);
+
+        retryTracker.SubmitRestart(new TrackedComputeRequest<int>(1024, 1024, 0, 0, 4, 1_000L, 0L, 2));
+        retryTracker.Step(desiredBatchTiles: 1);
+        retryTracker.SubmitRestart(new TrackedComputeRequest<int>(1024, 1024, 0, 0, 2, 1_000L, 0L, 3));
+        Assert.IsTrue(retryTracker.HasPendingRequest);
+        retryTracker.DrainAll();
+        Assert.AreEqual(3, retryTracker.LastPublishedPayload);
+        Assert.IsTrue(retryTracker.LastPublishedComplete);
+        Assert.IsTrue(retryTracker.PeakLiveSurfaceBytes <= twoSurfaceBudget.MaxLiveSurfaceBytes);
+    }
 }

@@ -426,10 +426,12 @@ public sealed class MandelbrotCompute : IDisposable
     internal const long MaxLiveSurfaceBytes = ComputeResourceLimiter.DefaultMaxLiveSurfaceBytes;
     internal const int MaxGlobalOutstandingDispatches = ComputeResourceLimiter.DefaultMaxGlobalOutstandingDispatches;
 
+    internal long MaxLiveSurfaceBytesLimit { get; set; } = MaxLiveSurfaceBytes;
+
     internal ComputeResourceLimits ResourceLimits => ComputeResourceLimiter.CreateLimits(
         MaxPassWorkUnits,
         MaxLiveSurfaces,
-        MaxLiveSurfaceBytes,
+        MaxLiveSurfaceBytesLimit,
         MaxGlobalOutstandingDispatches);
 
     internal int LiveSurfaceCount =>
@@ -778,17 +780,41 @@ public sealed class MandelbrotCompute : IDisposable
     /// </summary>
     public ulong BeginCompute()
     {
+        ComputeResourceLimits limits = ResourceLimits;
+        DispatchPlan plan = PlanDispatch();
+        CoarsePreviewPlan? previewPlan = EnableCoarsePreview
+            ? PlanCoarsePreview(Width, Height, MaxIterations, CenterX, CenterY, Zoom, CurrentPrecisionMode, plan, MaxPassWorkUnits)
+            : null;
+
+        long fullBytes = ComputeResourceLimiter.CalculateSurfaceBytes(Width, Height);
+        long previewBytes = previewPlan.HasValue
+            ? ComputeResourceLimiter.CalculateSurfaceBytes(previewPlan.Value.Width, previewPlan.Value.Height)
+            : 0L;
+        long pinnedPublishedBytes = _publishedSurface is { Disposed: false } pub
+            ? ComputeResourceLimiter.CalculateSurfaceBytes(pub.Width, pub.Height)
+            : 0L;
+
+        if (previewPlan.HasValue &&
+            !ComputeResourceLimiter.CanRequestEverFit(fullBytes, previewBytes, pinnedPublishedBytes, limits, out _) &&
+            ComputeResourceLimiter.CanRequestEverFit(fullBytes, 0L, pinnedPublishedBytes, limits, out _))
+        {
+            previewPlan = null;
+            previewBytes = 0L;
+        }
+
+        if (!ComputeResourceLimiter.CanRequestEverFit(fullBytes, previewBytes, pinnedPublishedBytes, limits, out string? fitReason))
+        {
+            throw new InvalidOperationException(
+                $"Cannot queue {Width}x{Height} compute request within surface memory budget " +
+                $"({limits.MaxLiveSurfaceBytes:N0} bytes max): {fitReason}");
+        }
+
         RetireActiveJob();
         ReclaimRetiredSurfaces();
 
         double aspectRatio = (double)Width / Math.Max(Height, 1);
         double rangeY = 2.0 / Zoom;
         double rangeX = rangeY * aspectRatio;
-
-        DispatchPlan plan = PlanDispatch();
-        CoarsePreviewPlan? previewPlan = EnableCoarsePreview
-            ? PlanCoarsePreview(Width, Height, MaxIterations, CenterX, CenterY, Zoom, CurrentPrecisionMode, plan, MaxPassWorkUnits)
-            : null;
 
         ulong jobId = _nextJobId++;
         _pendingRequest = new ComputeRequestSnapshot(
@@ -1629,12 +1655,13 @@ public sealed class MandelbrotCompute : IDisposable
         if (surface.Disposed)
             return;
 
+        ComputeResourceLimits limits = ResourceLimits;
         long bytes = ComputeResourceLimiter.CalculateSurfaceBytes(surface.Width, surface.Height);
         if (surface.Width == Width &&
             surface.Height == Height &&
             _freeSurfaces.Count < MaxPooledFreeSurfaces &&
-            LiveSurfaceCount < MaxLiveSurfaces &&
-            LiveSurfaceBytes + bytes <= MaxLiveSurfaceBytes)
+            LiveSurfaceCount < limits.MaxLiveSurfaces &&
+            LiveSurfaceBytes + bytes <= limits.MaxLiveSurfaceBytes)
         {
             _freeSurfaces.Push(surface);
             return;
@@ -1651,9 +1678,10 @@ public sealed class MandelbrotCompute : IDisposable
         _cachedPreviewSurface?.Dispose();
         _cachedPreviewSurface = null;
 
+        ComputeResourceLimits limits = ResourceLimits;
         long bytes = ComputeResourceLimiter.CalculateSurfaceBytes(surface.Width, surface.Height);
-        if (LiveSurfaceCount < MaxLiveSurfaces &&
-            LiveSurfaceBytes + bytes <= MaxLiveSurfaceBytes)
+        if (LiveSurfaceCount < limits.MaxLiveSurfaces &&
+            LiveSurfaceBytes + bytes <= limits.MaxLiveSurfaceBytes)
         {
             _cachedPreviewSurface = surface;
             return;

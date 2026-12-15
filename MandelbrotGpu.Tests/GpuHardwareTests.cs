@@ -3322,4 +3322,105 @@ public sealed class GpuHardwareTests
                 Directory.Delete(tempDir, recursive: true);
         }
     }
+
+    [TestMethod]
+    public void R6_ComputeMemoryLimit_EnforcesExactFitRejectsOversizedPromptlyAndRetriesTemporaryShortage()
+    {
+        GpuTestRunner.Run((gl, _, _) =>
+        {
+            long bytes64x64 = ComputeResourceLimiter.CalculateSurfaceBytes(64, 64);
+            Assert.AreEqual(16_384L, bytes64x64);
+
+            // Case 1: Empty pool exact fit (16,384 bytes) succeeds on first allocation.
+            using (var exactCompute = new MandelbrotCompute(gl, 64, 64)
+            {
+                EnableCoarsePreview = false,
+                MaxLiveSurfaceBytesLimit = bytes64x64
+            })
+            {
+                HeightFieldFrame frame = exactCompute.Compute();
+                gl.Finish();
+                Assert.IsTrue(frame.IsComplete);
+                Assert.AreEqual(1, exactCompute.LiveSurfaceCount);
+                Assert.AreEqual(bytes64x64, exactCompute.LiveSurfaceBytes);
+                Assert.IsTrue(exactCompute.LastCompletedJobConfirmedByFence);
+            }
+
+            // Case 2: One byte over budget (16,383 bytes limit for 16,384 byte surface) fails promptly without queuing or allocating.
+            using (var overByOneCompute = new MandelbrotCompute(gl, 64, 64)
+            {
+                EnableCoarsePreview = false,
+                MaxLiveSurfaceBytesLimit = bytes64x64 - 1
+            })
+            {
+                var sw = Stopwatch.StartNew();
+                Assert.ThrowsException<InvalidOperationException>(() => overByOneCompute.BeginCompute());
+                Assert.ThrowsException<InvalidOperationException>(() => overByOneCompute.Compute());
+                sw.Stop();
+
+                Assert.IsTrue(sw.Elapsed < TimeSpan.FromMilliseconds(250), $"Rejection took unexpectedly long: {sw.Elapsed.TotalMilliseconds:F1} ms");
+                Assert.AreEqual(0, overByOneCompute.LiveSurfaceCount);
+                Assert.AreEqual(0L, overByOneCompute.LiveSurfaceBytes);
+                Assert.IsFalse(overByOneCompute.HasPendingCompute);
+                Assert.AreEqual(0UL, overByOneCompute.ActiveJobId);
+            }
+
+            // Case 3: Default 200 MB limit rejects oversized 8192x8192 (256 MB) request promptly (preview ON and OFF).
+            foreach (bool enablePreview in new[] { true, false })
+            {
+                using var oversizedCompute = new MandelbrotCompute(gl, 8192, 8192)
+                {
+                    EnableCoarsePreview = enablePreview
+                };
+
+                var sw = Stopwatch.StartNew();
+                InvalidOperationException ex = Assert.ThrowsException<InvalidOperationException>(() => oversizedCompute.BeginCompute());
+                sw.Stop();
+
+                Assert.IsTrue(ex.Message.Contains("8192x8192", StringComparison.Ordinal), ex.Message);
+                Assert.IsTrue(sw.Elapsed < TimeSpan.FromMilliseconds(250), $"Oversized rejection took {sw.Elapsed.TotalMilliseconds:F1} ms");
+                Assert.AreEqual(0, oversizedCompute.LiveSurfaceCount);
+                Assert.AreEqual(0L, oversizedCompute.LiveSurfaceBytes);
+                Assert.IsFalse(oversizedCompute.HasPendingCompute);
+            }
+
+            // Case 4: Temporary surface shortage from in-flight/retired work remains retryable and completes cleanly.
+            long bytes256x256 = ComputeResourceLimiter.CalculateSurfaceBytes(256, 256);
+            using var retryCompute = new MandelbrotCompute(gl, 256, 256)
+            {
+                EnableCoarsePreview = false,
+                MaxLiveSurfaceBytesLimit = 2L * bytes256x256
+            };
+
+            HeightFieldFrame initial = retryCompute.Compute();
+            Assert.IsTrue(initial.IsComplete);
+
+            retryCompute.CurrentPrecisionMode = PrecisionMode.ForceFP64;
+            retryCompute.MaxIterations = 4096;
+            retryCompute.Zoom = 120.0;
+            retryCompute.BeginCompute();
+            retryCompute.StepCompute(0); // Allocate 2nd surface and leave pass in-flight
+
+            retryCompute.Zoom = 200.0;
+            retryCompute.MaxIterations = 256;
+            retryCompute.BeginCompute(); // Retires 2nd surface; must remain retryable under 2-surface budget
+            Assert.IsTrue(retryCompute.HasPendingCompute);
+
+            var drainSw = Stopwatch.StartNew();
+            while (retryCompute.HasPendingCompute || retryCompute.RetiredSurfaceCount > 0)
+            {
+                retryCompute.StepCompute(2.0);
+                Assert.IsTrue(retryCompute.LiveSurfaceBytes <= retryCompute.ResourceLimits.MaxLiveSurfaceBytes);
+                Assert.IsTrue(drainSw.Elapsed < TimeSpan.FromSeconds(15), "Timed out draining retryable temporary shortage job.");
+                Thread.Sleep(0);
+            }
+
+            gl.Finish();
+            Assert.IsNotNull(retryCompute.PublishedFrame);
+            Assert.IsTrue(retryCompute.PublishedFrame.IsComplete);
+            Assert.AreEqual(200.0, retryCompute.PublishedFrame.Zoom, 1e-9);
+            Assert.IsTrue(retryCompute.PeakLiveSurfaceBytes <= 2L * bytes256x256);
+            Assert.AreEqual(GLEnum.NoError, gl.GetError());
+        });
+    }
 }

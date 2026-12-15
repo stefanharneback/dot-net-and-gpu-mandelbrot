@@ -66,11 +66,89 @@ public static class ComputeResourceLimiter
         long neededBytes,
         in ComputeResourceLimits limits)
     {
-        if (currentLiveSurfaces == 0 && currentLiveBytes == 0)
-            return true;
+        if (currentLiveSurfaces < 0 || currentLiveBytes < 0 || neededBytes < 0)
+            return false;
 
         return currentLiveSurfaces < limits.MaxLiveSurfaces &&
-               currentLiveBytes + neededBytes <= limits.MaxLiveSurfaceBytes;
+               neededBytes <= limits.MaxLiveSurfaceBytes - currentLiveBytes;
+    }
+
+    /// <summary>
+    /// Validates whether a request can ever satisfy the live surface count and memory budget
+    /// once transient retired/pooled allocations reclaim, rejecting permanently oversized requests upfront.
+    /// </summary>
+    public static bool CanRequestEverFit(
+        long fullSurfaceBytes,
+        long previewSurfaceBytes,
+        long pinnedPublishedBytes,
+        in ComputeResourceLimits limits,
+        out string? reason)
+    {
+        if (limits.MaxLiveSurfaces < 1 || limits.MaxLiveSurfaceBytes <= 0)
+        {
+            reason = "Surface budget must allow at least 1 surface and positive bytes.";
+            return false;
+        }
+
+        if (fullSurfaceBytes <= 0)
+        {
+            reason = $"Requested full surface byte size ({fullSurfaceBytes}) must be positive.";
+            return false;
+        }
+
+        if (fullSurfaceBytes > limits.MaxLiveSurfaceBytes)
+        {
+            reason = $"Full work surface requires {fullSurfaceBytes:N0} bytes, exceeding limit of {limits.MaxLiveSurfaceBytes:N0} bytes.";
+            return false;
+        }
+
+        if (pinnedPublishedBytes < 0)
+        {
+            reason = $"Published surface byte size ({pinnedPublishedBytes}) cannot be negative.";
+            return false;
+        }
+
+        int baseSurfaces = pinnedPublishedBytes > 0 ? 2 : 1;
+        if (baseSurfaces > limits.MaxLiveSurfaces)
+        {
+            reason = $"Need {baseSurfaces} concurrent surfaces, exceeding limit of {limits.MaxLiveSurfaces}.";
+            return false;
+        }
+
+        if (previewSurfaceBytes > 0)
+        {
+            if (previewSurfaceBytes > limits.MaxLiveSurfaceBytes)
+            {
+                reason = $"Preview surface requires {previewSurfaceBytes:N0} bytes, exceeding limit of {limits.MaxLiveSurfaceBytes:N0} bytes.";
+                return false;
+            }
+
+            if (limits.MaxLiveSurfaces < 2)
+            {
+                reason = "Coarse preview requires at least 2 live surface slots.";
+                return false;
+            }
+
+            if (pinnedPublishedBytes > limits.MaxLiveSurfaceBytes - previewSurfaceBytes)
+            {
+                reason = $"Published ({pinnedPublishedBytes:N0} B) + preview ({previewSurfaceBytes:N0} B) exceeds limit of {limits.MaxLiveSurfaceBytes:N0} bytes.";
+                return false;
+            }
+
+            if (fullSurfaceBytes > limits.MaxLiveSurfaceBytes - previewSurfaceBytes)
+            {
+                reason = $"Published preview ({previewSurfaceBytes:N0} B) + full surface ({fullSurfaceBytes:N0} B) exceeds limit of {limits.MaxLiveSurfaceBytes:N0} bytes.";
+                return false;
+            }
+        }
+        else if (pinnedPublishedBytes > limits.MaxLiveSurfaceBytes - fullSurfaceBytes)
+        {
+            reason = $"Published ({pinnedPublishedBytes:N0} B) + full surface ({fullSurfaceBytes:N0} B) exceeds limit of {limits.MaxLiveSurfaceBytes:N0} bytes.";
+            return false;
+        }
+
+        reason = null;
+        return true;
     }
 
     public static bool CanSubmitDispatch(
@@ -225,6 +303,23 @@ internal sealed class ComputeCapacityTracker<T>
 
     public void SubmitRestart(TrackedComputeRequest<T> request)
     {
+        long fullBytes = ComputeResourceLimiter.CalculateSurfaceBytes(request.Width, request.Height);
+        long previewBytes = request.PreviewWidth > 0 && request.PreviewHeight > 0
+            ? ComputeResourceLimiter.CalculateSurfaceBytes(request.PreviewWidth, request.PreviewHeight)
+            : 0L;
+        long pinnedPublishedBytes = _published?.Bytes ?? 0L;
+
+        if (previewBytes > 0 &&
+            !ComputeResourceLimiter.CanRequestEverFit(fullBytes, previewBytes, pinnedPublishedBytes, Limits, out _) &&
+            ComputeResourceLimiter.CanRequestEverFit(fullBytes, 0L, pinnedPublishedBytes, Limits, out _))
+        {
+            request = request with { PreviewWidth = 0, PreviewHeight = 0, PreviewWorkUnits = 0 };
+            previewBytes = 0L;
+        }
+
+        if (!ComputeResourceLimiter.CanRequestEverFit(fullBytes, previewBytes, pinnedPublishedBytes, Limits, out string? reason))
+            throw new InvalidOperationException($"Compute request exceeds GPU surface budget: {reason}");
+
         RetireActive();
 
         if (_deferred.HasValue)
