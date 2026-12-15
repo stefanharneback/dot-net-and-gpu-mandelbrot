@@ -818,6 +818,43 @@ void main()
 }
 ";
 
+    public const string AccumulateAddFragmentShader = @"
+#version 430 core
+
+in vec2 vUv;
+
+uniform sampler2D uSampleColor;
+
+out vec4 FragColor;
+
+void main()
+{
+    ivec2 coord = ivec2(gl_FragCoord.xy);
+    vec3 sampleLin = texelFetch(uSampleColor, coord, 0).rgb;
+    FragColor = vec4(sampleLin, 1.0);
+}
+";
+
+    public const string AccumulateResolveFragmentShader = @"
+#version 430 core
+
+in vec2 vUv;
+
+uniform sampler2D uAccumColor;
+uniform int uSampleCount;
+
+out vec4 FragColor;
+
+void main()
+{
+    ivec2 coord = ivec2(gl_FragCoord.xy);
+    vec3 sumLin = texelFetch(uAccumColor, coord, 0).rgb;
+    vec3 avgLin = sumLin / float(max(uSampleCount, 1));
+    vec3 encoded = pow(max(avgLin, vec3(0.0)), vec3(1.0 / 2.2));
+    FragColor = vec4(encoded, 1.0);
+}
+";
+
     public static string BuildComputeShaderSource(FractalKind fractalKind, bool useF64) =>
         BuildComputeShaderSource(fractalKind, useF64 ? ComputePrecision.FP64 : ComputePrecision.FP32, enableAux: false);
 

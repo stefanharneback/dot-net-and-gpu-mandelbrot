@@ -44,7 +44,7 @@ public sealed class MandelbrotApp : IDisposable
     private readonly IterationController _iterationController;
     private readonly Camera _camera = new();
     private readonly ConcurrentQueue<AppCommand> _pendingCommands = new();
-    private readonly string[] _paletteNames = ["Vibrant", "Fire", "Ocean", "Neon"];
+    private readonly string[] _paletteNames = ColorPalette.PaletteNames;
     private readonly object _hudWindowLock = new();
 
     private IWindow _window = null!;
@@ -55,6 +55,7 @@ public sealed class MandelbrotApp : IDisposable
 
     private uint _terrainShaderProgram;
     private uint _topDownShaderProgram;
+    private uint _skyShaderProgram;
     private uint _gridShaderProgram;
     private uint _gridVao;
     private uint _gridVbo;
@@ -62,8 +63,11 @@ public sealed class MandelbrotApp : IDisposable
     private int _gridViewProjectionLocation;
     private int _gridLinearOutputLocation;
     private SupersampledCaptureTarget? _supersampledCapture;
+    private ProgressiveAccumulationTarget? _progressiveTarget;
+    private AccumulationStateKey _lastAccumKey;
 
     private PerformanceSettings _performanceSettings;
+    private VisualSettings _visualSettings = VisualSettings.Default;
     private int _resolutionTierIndex;
     private readonly AsyncMetricsTracker _metricsTracker = new();
     private readonly List<CompletedGpuTiming> _completedGpuTimings = new();
@@ -78,6 +82,26 @@ public sealed class MandelbrotApp : IDisposable
     private bool _wireframeMode;
 
     private readonly record struct PendingTerrainPick(Vector2 MousePos, double ZoomFactor);
+
+    private readonly record struct AccumulationStateKey(
+        int FbWidth,
+        int FbHeight,
+        ulong JobId,
+        uint TextureHandle,
+        uint AuxTextureHandle,
+        bool IsPreview,
+        Vector3 CameraPosition,
+        Vector3 CameraTarget,
+        float Azimuth,
+        float Elevation,
+        float Distance,
+        bool IsTopDown,
+        float HeightScale,
+        int PaletteIndex,
+        ShadingMode ShadingMode,
+        bool ShowGrid,
+        bool WireframeMode,
+        VisualSettings VisualSettings);
 
     private bool _leftMouseDown;
     private bool _middleMouseDown;
@@ -154,6 +178,32 @@ public sealed class MandelbrotApp : IDisposable
     internal string LastNotification => _lastNotification;
 
     internal int SupersampledAllocationGeneration => _supersampledCapture?.AllocationGeneration ?? 0;
+
+    internal VisualSettings CurrentVisualSettings => _visualSettings;
+
+    internal int ProgressiveSampleCount =>
+        _visualSettings.ProgressiveAAEnabled ? (_progressiveTarget?.SampleCount ?? 0) : 0;
+
+    internal void SetVisualSettings(VisualSettings settings)
+    {
+        VisualSettings sanitized = (settings ?? VisualSettings.Default).Sanitized();
+        if (sanitized.Equals(_visualSettings))
+            return;
+
+        bool prevAux = _visualSettings.RequiresAuxiliaryChannel;
+        bool nextAux = sanitized.RequiresAuxiliaryChannel;
+        _visualSettings = sanitized;
+        _progressiveTarget?.Reset();
+
+        if (_compute != null)
+        {
+            _compute.EnableAuxiliaryFeatures = nextAux;
+            if (nextAux && (!prevAux || _currentFrame == null || _currentFrame.AuxTextureHandle == 0))
+                MarkDirty(preservePreset: true);
+        }
+
+        PublishHudSnapshot();
+    }
 
     public MandelbrotApp()
     {
@@ -448,7 +498,8 @@ public sealed class MandelbrotApp : IDisposable
         _timerQueries = new GpuTimerQueryPool(_gl);
         _compute = new MandelbrotCompute(_gl, _performanceSettings.ComputeResolution, _performanceSettings.ComputeResolution, _timerQueries)
         {
-            EnableCoarsePreview = true
+            EnableCoarsePreview = true,
+            EnableAuxiliaryFeatures = _visualSettings.RequiresAuxiliaryChannel
         };
         ApplyFractalDefinition(0, logToConsole: false);
         _palette = ColorPalette.GeneratePalette(_currentPalette);
@@ -456,11 +507,12 @@ public sealed class MandelbrotApp : IDisposable
 
         _terrainShaderProgram = CreateShaderProgram(Shaders.TerrainVertexShader, Shaders.TerrainFragmentShader);
         _topDownShaderProgram = CreateShaderProgram(Shaders.TopDownVertexShader, Shaders.TopDownFragmentShader);
+        _skyShaderProgram = CreateShaderProgram(Shaders.SkyVertexShader, Shaders.SkyFragmentShader);
         _gridShaderProgram = CreateShaderProgram(Shaders.GridVertexShader, Shaders.GridFragmentShader);
         _gridViewProjectionLocation = _gl.GetUniformLocation(_gridShaderProgram, "uViewProjection");
         _gridLinearOutputLocation = _gl.GetUniformLocation(_gridShaderProgram, "uLinearOutput");
 
-        _terrainRenderer = new HeightFieldRenderer(_gl, _terrainShaderProgram, _topDownShaderProgram);
+        _terrainRenderer = new HeightFieldRenderer(_gl, _terrainShaderProgram, _topDownShaderProgram, _skyShaderProgram);
         _terrainRenderer.SetRenderMeshResolution(_performanceSettings.RenderMeshResolution);
         _terrainRenderer.UploadPalette(_palette);
         _paletteDirty = false;
@@ -841,7 +893,8 @@ public sealed class MandelbrotApp : IDisposable
         bool hadCommands = DrainPendingCommands();
         bool hadContinuousMove = ApplyContinuousNavigation(deltaTime);
         bool hadJuliaAnim = StepJuliaAnimationUpdate(deltaTime);
-        bool stateChanged = hadCommands || hadContinuousMove || hadJuliaAnim;
+        bool hadPaletteAnim = StepPaletteAnimationUpdate(deltaTime);
+        bool stateChanged = hadCommands || hadContinuousMove || hadJuliaAnim || hadPaletteAnim;
 
         if (_timerQueries != null)
         {
@@ -990,6 +1043,20 @@ public sealed class MandelbrotApp : IDisposable
         return true;
     }
 
+    private bool StepPaletteAnimationUpdate(double deltaTime)
+    {
+        if (!_visualSettings.PaletteAnimate)
+            return false;
+
+        double dt = Math.Clamp(deltaTime, 0.001, 0.05);
+        float nextPhase = _visualSettings.PalettePhase + (float)(dt * 0.08);
+        nextPhase -= MathF.Floor(nextPhase);
+        _visualSettings = _visualSettings with { PalettePhase = nextPhase };
+        _progressiveTarget?.Reset();
+        MarkInteractionActivity();
+        return true;
+    }
+
     private void UpdateWindowTitle()
     {
         string computeStatus = _compute.HasPendingCompute
@@ -1023,7 +1090,67 @@ public sealed class MandelbrotApp : IDisposable
             out drawId) ?? false;
 
         float aspect = (float)_window.Size.X / _window.Size.Y;
-        RenderScene(aspect, linearOutput: false);
+        int fbW = _window.FramebufferSize.X > 0 ? _window.FramebufferSize.X : _window.Size.X;
+        int fbH = _window.FramebufferSize.Y > 0 ? _window.FramebufferSize.Y : _window.Size.Y;
+
+        bool useProgressiveAA =
+            _visualSettings.ProgressiveAAEnabled &&
+            !_needsRecompute &&
+            !(_compute?.HasPendingCompute ?? false) &&
+            _currentFrame is { IsComplete: true } &&
+            !_visualSettings.PaletteAnimate &&
+            !_iterationController.JuliaAnimationEnabled &&
+            !_pendingTerrainPick.HasValue &&
+            _heldNavKeys.Count == 0 &&
+            _syntheticHeldNavKeys.Count == 0;
+
+        bool renderedProgressive = false;
+        if (useProgressiveAA)
+        {
+            _progressiveTarget ??= new ProgressiveAccumulationTarget(_gl);
+            var key = new AccumulationStateKey(
+                fbW,
+                fbH,
+                _currentFrame!.JobId,
+                _currentFrame.TextureHandle,
+                _currentFrame.AuxTextureHandle,
+                _currentFrame.IsPreview,
+                _camera.Position,
+                _camera.Target,
+                _camera.Azimuth,
+                _camera.Elevation,
+                _camera.Distance,
+                _camera.IsTopDownMode,
+                HeightScale,
+                _currentPalette,
+                _performanceSettings.ShadingMode,
+                _performanceSettings.ShowGrid,
+                _wireframeMode,
+                _visualSettings);
+
+            if (!key.Equals(_lastAccumKey))
+            {
+                _progressiveTarget.Reset();
+                _lastAccumKey = key;
+            }
+
+            int beforeSamples = _progressiveTarget.SampleCount;
+            renderedProgressive = _progressiveTarget.RenderAndPresent(
+                fbW,
+                fbH,
+                _performanceSettings.MsaaSamples > 0,
+                (sampleAspect, sampleIndex) => RenderScene(sampleAspect, linearOutput: true, progressiveSampleIndex: sampleIndex));
+
+            if (renderedProgressive && _progressiveTarget.SampleCount != beforeSamples)
+                PublishHudSnapshot();
+        }
+        else
+        {
+            _progressiveTarget?.Reset();
+        }
+
+        if (!renderedProgressive)
+            RenderScene(aspect, linearOutput: false);
 
         if (drawQueryStarted)
         {
@@ -1049,11 +1176,14 @@ public sealed class MandelbrotApp : IDisposable
             CaptureFramebufferScreenshot(supersampled);
         }
 
+        bool progressiveConverging = renderedProgressive && !_progressiveTarget!.IsConverged;
         if (_ownsWindowResources &&
             !_performanceSettings.VSyncEnabled &&
+            !progressiveConverging &&
             !_needsRecompute &&
             !(_compute?.HasPendingCompute ?? false) &&
             !_iterationController.JuliaAnimationEnabled &&
+            !_visualSettings.PaletteAnimate &&
             _heldNavKeys.Count == 0 &&
             Stopwatch.GetElapsedTime(Volatile.Read(ref _lastActivityTimestamp)).TotalMilliseconds > 250.0)
         {
@@ -1061,7 +1191,7 @@ public sealed class MandelbrotApp : IDisposable
         }
     }
 
-    private void RenderScene(float aspect, bool linearOutput)
+    private void RenderScene(float aspect, bool linearOutput, int progressiveSampleIndex = -1)
     {
         if (_currentFrame == null)
             return;
@@ -1071,11 +1201,21 @@ public sealed class MandelbrotApp : IDisposable
 
         Matrix4x4 view = _camera.GetViewMatrix();
         Matrix4x4 projection = _camera.GetActiveProjectionMatrix(aspect);
+        if (progressiveSampleIndex >= 0)
+        {
+            int fbW = _window.FramebufferSize.X > 0 ? _window.FramebufferSize.X : _window.Size.X;
+            int fbH = _window.FramebufferSize.Y > 0 ? _window.FramebufferSize.Y : _window.Size.Y;
+            projection = ProgressiveAccumulationTarget.ApplySubpixelJitter(projection, progressiveSampleIndex, fbW, fbH);
+        }
+
         Matrix4x4 model = Matrix4x4.Identity;
         float effectiveHeightScale = _camera.IsTopDownMode ? 0f : HeightScale;
         Vector3 lightDir = _camera.IsTopDownMode
             ? Vector3.UnitY
-            : Vector3.Normalize(new Vector3(0.5f, 1.0f, 0.3f));
+            : _visualSettings.GetLightDirection();
+
+        if (_visualSettings.SkyGradientEnabled && !_camera.IsTopDownMode)
+            _terrainRenderer.RenderSky(view, projection, lightDir, _visualSettings, linearOutput);
 
         _terrainRenderer.Render(
             model,
@@ -1089,7 +1229,8 @@ public sealed class MandelbrotApp : IDisposable
             _performanceSettings.ShadingMode,
             _wireframeMode,
             isTopDownMode: _camera.IsTopDownMode,
-            linearOutput: linearOutput);
+            linearOutput: linearOutput,
+            visualSettings: _visualSettings);
 
         if (!linearOutput && _pendingTerrainPick is { } pick)
         {
@@ -1890,6 +2031,7 @@ public sealed class MandelbrotApp : IDisposable
 
         MarkInteractionActivity();
         _gl.Viewport(size);
+        _progressiveTarget?.Reset();
     }
 
     private void OnClosing()
@@ -1933,6 +2075,8 @@ public sealed class MandelbrotApp : IDisposable
         _terrainRenderer?.Dispose();
         _supersampledCapture?.Dispose();
         _supersampledCapture = null;
+        _progressiveTarget?.Dispose();
+        _progressiveTarget = null;
 
         if (_gl != null)
         {
@@ -1940,11 +2084,13 @@ public sealed class MandelbrotApp : IDisposable
             if (_gridVbo != 0) _gl.DeleteBuffer(_gridVbo);
             if (_terrainShaderProgram != 0) _gl.DeleteProgram(_terrainShaderProgram);
             if (_topDownShaderProgram != 0) _gl.DeleteProgram(_topDownShaderProgram);
+            if (_skyShaderProgram != 0) _gl.DeleteProgram(_skyShaderProgram);
             if (_gridShaderProgram != 0) _gl.DeleteProgram(_gridShaderProgram);
             _gridVao = 0;
             _gridVbo = 0;
             _terrainShaderProgram = 0;
             _topDownShaderProgram = 0;
+            _skyShaderProgram = 0;
             _gridShaderProgram = 0;
         }
     }
