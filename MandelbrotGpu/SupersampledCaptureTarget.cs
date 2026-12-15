@@ -1,7 +1,26 @@
 using System.Diagnostics;
+using System.Globalization;
 using Silk.NET.OpenGL;
 
 namespace MandelbrotGpu;
+
+/// <summary>
+/// Resolved supersampling capture geometry and naming metadata bounded by OpenGL and memory limits.
+/// </summary>
+internal readonly record struct SupersampleCapturePlan(
+    int OutputWidth,
+    int OutputHeight,
+    int SuperWidth,
+    int SuperHeight,
+    int ScaleX,
+    int ScaleY,
+    bool ExactBox,
+    bool UseSupersampling,
+    double EffectiveScaleX,
+    double EffectiveScaleY,
+    string ScaleLabel,
+    string? FileSuffix,
+    string? FallbackReason);
 
 /// <summary>
 /// Renders frames into a bounded supersampled HDR linear offscreen target and downsamples
@@ -63,6 +82,111 @@ internal sealed unsafe class SupersampledCaptureTarget : IDisposable
 
     public int AllocationGeneration { get; private set; }
 
+    internal int? MaxDimensionOverride { get; set; }
+
+    internal long? MaxPixelsOverride { get; set; }
+
+    internal static SupersampleCapturePlan PlanCapture(
+        int outputWidth,
+        int outputHeight,
+        int maxTextureSize,
+        int maxRenderbufferSize,
+        int requestedScale = DefaultScale,
+        long maxSupersampledPixels = MaxSupersampledPixels,
+        int maxDimensionCap = MaxSupersampledDimension)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(outputWidth);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(outputHeight);
+
+        int hwMaxDim = Math.Min(Math.Max(maxTextureSize, 1), Math.Max(maxRenderbufferSize, 1));
+        int effectiveMaxDim = Math.Min(hwMaxDim, Math.Max(maxDimensionCap, 1));
+        long effectiveMaxPixels = Math.Max(1L, maxSupersampledPixels);
+        int scale = Math.Clamp(requestedScale, 1, 4);
+
+        long idealW = (long)outputWidth * scale;
+        long idealH = (long)outputHeight * scale;
+        if (scale > 1 &&
+            idealW <= effectiveMaxDim &&
+            idealH <= effectiveMaxDim &&
+            idealW * idealH <= effectiveMaxPixels)
+        {
+            return new SupersampleCapturePlan(
+                outputWidth,
+                outputHeight,
+                (int)idealW,
+                (int)idealH,
+                scale,
+                scale,
+                ExactBox: true,
+                UseSupersampling: true,
+                EffectiveScaleX: scale,
+                EffectiveScaleY: scale,
+                ScaleLabel: $"{scale}x",
+                FileSuffix: $"ss{scale}x",
+                FallbackReason: null);
+        }
+
+        double dimScaleX = (double)effectiveMaxDim / outputWidth;
+        double dimScaleY = (double)effectiveMaxDim / outputHeight;
+        double pixelScale = Math.Sqrt((double)effectiveMaxPixels / ((double)outputWidth * outputHeight));
+        double clampedScale = Math.Min(Math.Min(dimScaleX, dimScaleY), pixelScale);
+
+        int ssW = Math.Clamp((int)Math.Round(outputWidth * clampedScale), 1, effectiveMaxDim);
+        int ssH = Math.Clamp((int)Math.Round(outputHeight * clampedScale), 1, effectiveMaxDim);
+        while ((long)ssW * ssH > effectiveMaxPixels && ssW > 1 && ssH > 1)
+        {
+            if (ssW >= ssH)
+                ssW--;
+            else
+                ssH--;
+        }
+
+        if (ssW <= outputWidth || ssH <= outputHeight || scale <= 1)
+        {
+            string maxMp = (effectiveMaxPixels / 1_000_000.0).ToString("F2", CultureInfo.InvariantCulture);
+            return new SupersampleCapturePlan(
+                outputWidth,
+                outputHeight,
+                outputWidth,
+                outputHeight,
+                1,
+                1,
+                ExactBox: false,
+                UseSupersampling: false,
+                EffectiveScaleX: 1.0,
+                EffectiveScaleY: 1.0,
+                ScaleLabel: "1x (native)",
+                FileSuffix: null,
+                FallbackReason: $"Supersampling unavailable for {outputWidth}x{outputHeight} within {effectiveMaxDim}px / {maxMp}MP cap — using native F12 capture.");
+        }
+
+        double effectiveScaleX = (double)ssW / outputWidth;
+        double effectiveScaleY = (double)ssH / outputHeight;
+        double displayScale = Math.Min(effectiveScaleX, effectiveScaleY);
+        if (displayScale >= scale)
+            displayScale = scale - 0.01;
+
+        string formattedScale = Math.Abs(displayScale - Math.Round(displayScale, 1)) < 0.005
+            ? displayScale.ToString("0.0", CultureInfo.InvariantCulture)
+            : displayScale.ToString("0.00", CultureInfo.InvariantCulture);
+
+        string scaleToken = formattedScale.Replace('.', '_');
+        return new SupersampleCapturePlan(
+            outputWidth,
+            outputHeight,
+            ssW,
+            ssH,
+            ScaleX: 0,
+            ScaleY: 0,
+            ExactBox: false,
+            UseSupersampling: true,
+            EffectiveScaleX: effectiveScaleX,
+            EffectiveScaleY: effectiveScaleY,
+            ScaleLabel: $"{formattedScale}x",
+            FileSuffix: $"ss{scaleToken}x_{ssW}x{ssH}",
+            FallbackReason: null);
+    }
+
     internal static (int SuperWidth, int SuperHeight, int ScaleX, int ScaleY, bool ExactBox) CalculateSupersampledDimensions(
         int outputWidth,
         int outputHeight,
@@ -71,27 +195,28 @@ internal sealed unsafe class SupersampledCaptureTarget : IDisposable
         int requestedScale = DefaultScale,
         long maxSupersampledPixels = MaxSupersampledPixels)
     {
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(outputWidth);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(outputHeight);
+        SupersampleCapturePlan plan = PlanCapture(
+            outputWidth,
+            outputHeight,
+            maxTextureSize,
+            maxRenderbufferSize,
+            requestedScale,
+            maxSupersampledPixels);
+        return (plan.SuperWidth, plan.SuperHeight, plan.ScaleX, plan.ScaleY, plan.ExactBox);
+    }
 
-        int maxDim = Math.Min(Math.Min(Math.Max(maxTextureSize, 1), Math.Max(maxRenderbufferSize, 1)), MaxSupersampledDimension);
-        int scale = Math.Clamp(requestedScale, 1, 4);
-
-        long idealW = (long)outputWidth * scale;
-        long idealH = (long)outputHeight * scale;
-        if (idealW <= maxDim && idealH <= maxDim && idealW * idealH <= maxSupersampledPixels)
-            return ((int)idealW, (int)idealH, scale, scale, true);
-
-        double dimScaleX = (double)maxDim / outputWidth;
-        double dimScaleY = (double)maxDim / outputHeight;
-        double pixelScale = Math.Sqrt((double)maxSupersampledPixels / ((double)outputWidth * outputHeight));
-        double clampedScale = Math.Min(Math.Min(dimScaleX, dimScaleY), pixelScale);
-        if (clampedScale < 1.0)
-            clampedScale = Math.Max(clampedScale, 0.25);
-
-        int ssW = Math.Clamp((int)Math.Round(outputWidth * clampedScale), 1, maxDim);
-        int ssH = Math.Clamp((int)Math.Round(outputHeight * clampedScale), 1, maxDim);
-        return (ssW, ssH, 0, 0, false);
+    public SupersampleCapturePlan PlanCaptureForTarget(
+        int outputWidth,
+        int outputHeight,
+        int requestedScale = DefaultScale)
+    {
+        int capDim = MaxDimensionOverride is > 0
+            ? Math.Min(MaxDimensionOverride.Value, MaxSupersampledDimension)
+            : MaxSupersampledDimension;
+        long capPixels = MaxPixelsOverride is > 0
+            ? Math.Min(MaxPixelsOverride.Value, MaxSupersampledPixels)
+            : MaxSupersampledPixels;
+        return PlanCapture(outputWidth, outputHeight, _maxTextureSize, _maxRenderbufferSize, requestedScale, capPixels, capDim);
     }
 
     public bool Capture(
@@ -102,21 +227,35 @@ internal sealed unsafe class SupersampledCaptureTarget : IDisposable
         out byte[] bgraPixels,
         out string? error)
     {
+        SupersampleCapturePlan plan = PlanCaptureForTarget(outputWidth, outputHeight);
+        return Capture(plan, renderLinearScene, restoreMultisample, out bgraPixels, out error);
+    }
+
+    public bool Capture(
+        SupersampleCapturePlan plan,
+        Action<float> renderLinearScene,
+        bool restoreMultisample,
+        out byte[] bgraPixels,
+        out string? error)
+    {
         bgraPixels = Array.Empty<byte>();
         error = null;
 
+        int outputWidth = plan.OutputWidth;
+        int outputHeight = plan.OutputHeight;
         if (_disposed || outputWidth <= 0 || outputHeight <= 0)
         {
             error = "Invalid capture target dimensions.";
             return false;
         }
 
+        int ssW = plan.SuperWidth;
+        int ssH = plan.SuperHeight;
+        int scaleX = plan.ScaleX;
+        int scaleY = plan.ScaleY;
+        bool exactBox = plan.ExactBox;
+
         long captureStart = Stopwatch.GetTimestamp();
-        (int ssW, int ssH, int scaleX, int scaleY, bool exactBox) = CalculateSupersampledDimensions(
-            outputWidth,
-            outputHeight,
-            _maxTextureSize,
-            _maxRenderbufferSize);
 
         if (!EnsureTargets(outputWidth, outputHeight, ssW, ssH, out error))
             return false;

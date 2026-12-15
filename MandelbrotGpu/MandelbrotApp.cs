@@ -129,6 +129,8 @@ public sealed class MandelbrotApp : IDisposable
 
     internal string? ScreenshotOutputDirectoryOverride { get; set; }
 
+    internal int? SupersampledMaxDimensionOverride { get; set; }
+
     internal string? LastScreenshotPngPath { get; private set; }
 
     internal string? LastScreenshotMetadataPath { get; private set; }
@@ -138,6 +140,10 @@ public sealed class MandelbrotApp : IDisposable
     internal long LastScreenshotAllocatedGpuBytes { get; private set; }
 
     internal bool LastScreenshotSupersampled { get; private set; }
+
+    internal SupersampleCapturePlan LastScreenshotPlan { get; private set; }
+
+    internal string LastNotification => _lastNotification;
 
     internal int SupersampledAllocationGeneration => _supersampledCapture?.AllocationGeneration ?? 0;
 
@@ -767,7 +773,7 @@ public sealed class MandelbrotApp : IDisposable
             case Key.F12:
                 _screenshotPending = true;
                 _screenshotSupersampled = command.Shift;
-                string modeLabel = command.Shift ? "2x supersampled PNG" : "PNG screenshot";
+                string modeLabel = command.Shift ? "supersampled PNG" : "PNG screenshot";
                 _lastNotification = _compute.HasPendingCompute
                     ? $"{modeLabel} queued (waiting for compute)..."
                     : $"Capturing {modeLabel}...";
@@ -1254,13 +1260,33 @@ public sealed class MandelbrotApp : IDisposable
 
             long captureStart = Stopwatch.GetTimestamp();
             byte[] bgraPixels;
+            SupersampleCapturePlan capturePlan = new(
+                fbW,
+                fbH,
+                fbW,
+                fbH,
+                1,
+                1,
+                ExactBox: false,
+                UseSupersampling: false,
+                EffectiveScaleX: 1.0,
+                EffectiveScaleY: 1.0,
+                ScaleLabel: "1x (native)",
+                FileSuffix: null,
+                FallbackReason: null);
 
             if (supersampled)
             {
                 _supersampledCapture ??= new SupersampledCaptureTarget(_gl);
-                bool ok = _supersampledCapture.Capture(
-                    fbW,
-                    fbH,
+                _supersampledCapture.MaxDimensionOverride = SupersampledMaxDimensionOverride;
+                capturePlan = _supersampledCapture.PlanCaptureForTarget(fbW, fbH);
+            }
+
+            bool executedSupersampled = supersampled && capturePlan.UseSupersampling;
+            if (executedSupersampled)
+            {
+                bool ok = _supersampledCapture!.Capture(
+                    capturePlan,
                     aspect =>
                     {
                         _gl.Clear(ClearBufferMask.ColorBufferBit | ClearBufferMask.DepthBufferBit);
@@ -1307,17 +1333,31 @@ public sealed class MandelbrotApp : IDisposable
                 fbH,
                 metadata,
                 outputDir,
-                fileSuffix: supersampled ? "ss2x" : null);
+                fileSuffix: executedSupersampled ? capturePlan.FileSuffix : null);
 
             LastScreenshotPngPath = pngPath;
             LastScreenshotMetadataPath = jsonPath;
             LastScreenshotCaptureMs = Stopwatch.GetElapsedTime(captureStart).TotalMilliseconds;
-            LastScreenshotAllocatedGpuBytes = supersampled ? (_supersampledCapture?.LastAllocatedGpuBytes ?? 0) : 0;
-            LastScreenshotSupersampled = supersampled;
+            LastScreenshotAllocatedGpuBytes = executedSupersampled ? (_supersampledCapture?.LastAllocatedGpuBytes ?? 0) : 0;
+            LastScreenshotSupersampled = executedSupersampled;
+            LastScreenshotPlan = capturePlan;
 
-            _lastNotification = supersampled
-                ? $"Saved 2x PNG: {Path.GetFileName(pngPath)}"
-                : $"Saved PNG: {Path.GetFileName(pngPath)}";
+            if (executedSupersampled)
+            {
+                _lastNotification =
+                    $"Saved {capturePlan.ScaleLabel} supersampled PNG ({capturePlan.SuperWidth}x{capturePlan.SuperHeight} -> {fbW}x{fbH}): {Path.GetFileName(pngPath)}";
+            }
+            else if (supersampled && !string.IsNullOrWhiteSpace(capturePlan.FallbackReason))
+            {
+                _lastNotification =
+                    $"{capturePlan.FallbackReason} Saved native PNG ({fbW}x{fbH}): {Path.GetFileName(pngPath)}";
+            }
+            else
+            {
+                _lastNotification = $"Saved PNG: {Path.GetFileName(pngPath)}";
+            }
+
+            Console.WriteLine(_lastNotification);
             Console.WriteLine($"Saved screenshot -> {pngPath} (+ {jsonPath})");
             PublishHudSnapshot();
         }

@@ -53,7 +53,7 @@ internal static class HotkeyBindings
     public static readonly IReadOnlyList<ControlLegend> UtilityControls =
     [
         new("Curated presets", "1 .. 6", "active fractal"),
-        new("Save PNG screenshot", "F12 / Shift+F12", "+ JSON / 2x SS"),
+        new("Save PNG screenshot", "F12 / Shift+F12", "+ JSON / up to 2x SS"),
         new("Save / cycle bookmark", "B / F9", "Shift+B also loads"),
         new("Exit application", Exit)
     ];
@@ -70,7 +70,7 @@ internal static class HotkeyBindings
         $"Adaptive res: {AdaptiveResolution} | HUDs: {FocusHud} | VSync: {VSync} | Dump: {StateDump}",
         $"2D Top-Down: {ToggleTopDown} | Center: Shift+Click / 2xClick",
         "Julia c: J (jump/seed) | Q/E Z/X (edit) | Y (animate)",
-        "Capture: F12 (PNG+JSON) | Shift+F12 (2x SS) | B/F9 Mark",
+        "Capture: F12 (PNG+JSON) | Shift+F12 (up to 2x SS, native fallback at cap) | B/F9 Mark",
         $"T switches sets and lands on preset 1 | Exit: {Exit}"
     ];
 

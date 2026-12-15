@@ -2445,8 +2445,13 @@ public sealed class GpuHardwareTests
                 app.StepHeadlessFrame(1.0 / 60.0);
                 window.SwapBuffers();
                 Assert.IsTrue(app.LastScreenshotSupersampled);
+                Assert.IsTrue(app.LastScreenshotPlan.ExactBox);
+                Assert.AreEqual("2x", app.LastScreenshotPlan.ScaleLabel);
                 string ssPngPath = app.LastScreenshotPngPath!;
                 string ssJsonPath = app.LastScreenshotMetadataPath!;
+                Assert.IsTrue(Path.GetFileName(ssPngPath).Contains("-ss2x.", StringComparison.Ordinal));
+                Assert.IsTrue(app.LastNotification.Contains("2x", StringComparison.Ordinal));
+                Assert.IsTrue(app.LastNotification.Contains($"{app.LastScreenshotPlan.SuperWidth}x{app.LastScreenshotPlan.SuperHeight}", StringComparison.Ordinal));
                 double ssMs = app.LastScreenshotCaptureMs;
                 long ssGpuBytes = app.LastScreenshotAllocatedGpuBytes;
                 int genAfterFirst = app.SupersampledAllocationGeneration;
@@ -2508,7 +2513,47 @@ public sealed class GpuHardwareTests
                 Assert.AreEqual(3, Directory.GetFiles(tempDir, "*.png").Length);
                 Assert.AreEqual(genAfterFirst, app.SupersampledAllocationGeneration, "Repeated capture at same size must reuse FBO.");
 
-                // 4. Resize reallocates once and outputs matching resized dimensions
+                // 3b. Simulated tight dimension cap (960px on 640x360) -> fractional 1.5x (960x540), never labeled -ss2x
+                app.SupersampledMaxDimensionOverride = 960;
+                app.DispatchTestCommand(SilkKey.F12, shift: true);
+                app.StepHeadlessFrame(1.0 / 60.0);
+                Assert.IsTrue(app.LastScreenshotSupersampled);
+                Assert.IsFalse(app.LastScreenshotPlan.ExactBox);
+                Assert.AreEqual((960, 540), (app.LastScreenshotPlan.SuperWidth, app.LastScreenshotPlan.SuperHeight));
+                Assert.AreEqual("1.5x", app.LastScreenshotPlan.ScaleLabel);
+                string fracFileName = Path.GetFileName(app.LastScreenshotPngPath!);
+                Assert.IsTrue(fracFileName.Contains("-ss1_5x_960x540.", StringComparison.Ordinal), fracFileName);
+                Assert.IsFalse(fracFileName.Contains("-ss2x", StringComparison.Ordinal), fracFileName);
+                Assert.IsTrue(app.LastNotification.Contains("1.5x", StringComparison.Ordinal));
+                Assert.IsTrue(app.LastNotification.Contains("960x540", StringComparison.Ordinal));
+                (int fracW, int fracH, byte[] fracPx) = DecodePng(app.LastScreenshotPngPath!);
+                Assert.AreEqual((fbW, fbH), (fracW, fracH));
+                Assert.IsTrue(fracPx.Length >= fracW * fracH * 3);
+                Assert.IsTrue(BookmarkStore.TryDeserialize(File.ReadAllText(app.LastScreenshotMetadataPath!), out ViewBookmark? fracMeta) && fracMeta != null);
+                int genAfterFrac = app.SupersampledAllocationGeneration;
+                Assert.AreEqual(genAfterFirst + 1, genAfterFrac);
+
+                // 3c. Simulated cap below 2x/supersample threshold (512px on 640x360) -> native F12 fallback with explanation
+                app.SupersampledMaxDimensionOverride = 512;
+                app.DispatchTestCommand(SilkKey.F12, shift: true);
+                app.StepHeadlessFrame(1.0 / 60.0);
+                Assert.IsFalse(app.LastScreenshotSupersampled);
+                Assert.IsFalse(app.LastScreenshotPlan.UseSupersampling);
+                Assert.IsNull(app.LastScreenshotPlan.FileSuffix);
+                Assert.IsFalse(string.IsNullOrWhiteSpace(app.LastScreenshotPlan.FallbackReason));
+                Assert.AreEqual(0L, app.LastScreenshotAllocatedGpuBytes);
+                string fallbackFileName = Path.GetFileName(app.LastScreenshotPngPath!);
+                Assert.IsFalse(fallbackFileName.Contains("-ss", StringComparison.Ordinal), fallbackFileName);
+                Assert.IsTrue(app.LastNotification.Contains("native F12 capture", StringComparison.OrdinalIgnoreCase), app.LastNotification);
+                (int fbCapW, int fbCapH, byte[] fbCapPx) = DecodePng(app.LastScreenshotPngPath!);
+                Assert.AreEqual((fbW, fbH), (fbCapW, fbCapH));
+                Assert.IsTrue(fbCapPx.Length >= fbCapW * fbCapH * 3);
+                Assert.IsTrue(BookmarkStore.TryDeserialize(File.ReadAllText(app.LastScreenshotMetadataPath!), out ViewBookmark? fallbackMeta) && fallbackMeta != null);
+                Assert.AreEqual(genAfterFrac, app.SupersampledAllocationGeneration, "Native fallback must not reallocate supersample FBO.");
+
+                app.SupersampledMaxDimensionOverride = null;
+
+                // 4. Resize reallocates cleanly and outputs matching resized dimensions at exact 2x
                 app.TriggerTestResize(512, 384);
                 app.StepHeadlessFrame(1.0 / 60.0);
                 window.SwapBuffers();
@@ -2516,8 +2561,8 @@ public sealed class GpuHardwareTests
                 int resizedH = window.FramebufferSize.Y > 0 ? window.FramebufferSize.Y : 384;
                 app.DispatchTestCommand(SilkKey.F12, shift: true);
                 app.StepHeadlessFrame(1.0 / 60.0);
-                Assert.AreEqual(4, Directory.GetFiles(tempDir, "*.png").Length);
-                Assert.AreEqual(genAfterFirst + 1, app.SupersampledAllocationGeneration, "Resized capture must reallocate target once.");
+                Assert.AreEqual(6, Directory.GetFiles(tempDir, "*.png").Length);
+                Assert.AreEqual(genAfterFrac + 1, app.SupersampledAllocationGeneration, "Resized capture must reallocate target once.");
                 (int rW, int rH, byte[] resizedPx) = DecodePng(app.LastScreenshotPngPath!);
                 Assert.AreEqual((resizedW, resizedH), (rW, rH));
                 Assert.IsTrue(resizedPx.Length >= rW * rH * 3);

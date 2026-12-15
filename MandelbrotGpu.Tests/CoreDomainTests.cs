@@ -495,6 +495,80 @@ public sealed class CoreDomainTests
             MandelbrotApp.ValidateGraphicsCapabilities(4, 2, 4, "4.2.0", "MockVendor", "MockRenderer"));
     }
 
+    [TestMethod]
+    public void R3_SupersampledCaptureTarget_PlanCapture_HandlesExactFractionalPortraitEdgeAndFallback()
+    {
+        // 1920x1080 -> 3840x2160 exact 2x
+        SupersampleCapturePlan fhd = SupersampledCaptureTarget.PlanCapture(1920, 1080, 16384, 16384);
+        Assert.IsTrue(fhd.UseSupersampling);
+        Assert.IsTrue(fhd.ExactBox);
+        Assert.AreEqual((3840, 2160, 2, 2), (fhd.SuperWidth, fhd.SuperHeight, fhd.ScaleX, fhd.ScaleY));
+        Assert.AreEqual("2x", fhd.ScaleLabel);
+        Assert.AreEqual("ss2x", fhd.FileSuffix);
+        Assert.IsNull(fhd.FallbackReason);
+
+        // 2560x1440 -> 4096x2304 (1.6x)
+        SupersampleCapturePlan qhd = SupersampledCaptureTarget.PlanCapture(2560, 1440, 16384, 16384);
+        Assert.IsTrue(qhd.UseSupersampling);
+        Assert.IsFalse(qhd.ExactBox);
+        Assert.AreEqual((4096, 2304), (qhd.SuperWidth, qhd.SuperHeight));
+        Assert.AreEqual("1.6x", qhd.ScaleLabel);
+        Assert.AreEqual("ss1_6x_4096x2304", qhd.FileSuffix);
+
+        // 3840x2160 -> 4096x2304 (1.07x)
+        SupersampleCapturePlan uhd = SupersampledCaptureTarget.PlanCapture(3840, 2160, 16384, 16384);
+        Assert.IsTrue(uhd.UseSupersampling);
+        Assert.IsFalse(uhd.ExactBox);
+        Assert.AreEqual((4096, 2304), (uhd.SuperWidth, uhd.SuperHeight));
+        Assert.AreEqual("1.07x", uhd.ScaleLabel);
+        Assert.AreEqual("ss1_07x_4096x2304", uhd.FileSuffix);
+
+        // 5120x2880 -> native F12 fallback
+        SupersampleCapturePlan fiveK = SupersampledCaptureTarget.PlanCapture(5120, 2880, 16384, 16384);
+        Assert.IsFalse(fiveK.UseSupersampling);
+        Assert.AreEqual((5120, 2880), (fiveK.SuperWidth, fiveK.SuperHeight));
+        Assert.IsNull(fiveK.FileSuffix);
+        Assert.IsFalse(string.IsNullOrWhiteSpace(fiveK.FallbackReason));
+
+        // Exact 4096-pixel edge -> cannot exceed native on constrained axis -> fallback
+        foreach ((int w, int h) in new[] { (4096, 2304), (4096, 4096), (2048, 4096) })
+        {
+            SupersampleCapturePlan edge = SupersampledCaptureTarget.PlanCapture(w, h, 16384, 16384);
+            Assert.IsFalse(edge.UseSupersampling, $"Expected native fallback at {w}x{h}");
+            Assert.AreEqual((w, h), (edge.SuperWidth, edge.SuperHeight));
+            Assert.IsNull(edge.FileSuffix);
+            Assert.IsFalse(string.IsNullOrWhiteSpace(edge.FallbackReason));
+        }
+
+        // Portrait orientations (2x, fractional, and fallback)
+        SupersampleCapturePlan portrait2x = SupersampledCaptureTarget.PlanCapture(1080, 1920, 16384, 16384);
+        Assert.IsTrue(portrait2x.UseSupersampling);
+        Assert.IsTrue(portrait2x.ExactBox);
+        Assert.AreEqual((2160, 3840), (portrait2x.SuperWidth, portrait2x.SuperHeight));
+        Assert.AreEqual("ss2x", portrait2x.FileSuffix);
+
+        SupersampleCapturePlan portraitFrac = SupersampledCaptureTarget.PlanCapture(1440, 2560, 16384, 16384);
+        Assert.IsTrue(portraitFrac.UseSupersampling);
+        Assert.IsFalse(portraitFrac.ExactBox);
+        Assert.AreEqual((2304, 4096), (portraitFrac.SuperWidth, portraitFrac.SuperHeight));
+        Assert.AreEqual("1.6x", portraitFrac.ScaleLabel);
+
+        SupersampleCapturePlan portraitFallback = SupersampledCaptureTarget.PlanCapture(2880, 5120, 16384, 16384);
+        Assert.IsFalse(portraitFallback.UseSupersampling);
+        Assert.IsNull(portraitFallback.FileSuffix);
+
+        // Smaller simulated hardware limit
+        SupersampleCapturePlan smallCapFrac = SupersampledCaptureTarget.PlanCapture(640, 360, 1024, 1024);
+        Assert.IsTrue(smallCapFrac.UseSupersampling);
+        Assert.IsFalse(smallCapFrac.ExactBox);
+        Assert.AreEqual((1024, 576), (smallCapFrac.SuperWidth, smallCapFrac.SuperHeight));
+        Assert.AreEqual("1.6x", smallCapFrac.ScaleLabel);
+
+        SupersampleCapturePlan smallCapFallback = SupersampledCaptureTarget.PlanCapture(1024, 768, 1024, 1024);
+        Assert.IsFalse(smallCapFallback.UseSupersampling);
+        Assert.IsNull(smallCapFallback.FileSuffix);
+    }
+
     private static void AssertFiniteMatrix(Matrix4x4 m)
     {
         float[] elements =
