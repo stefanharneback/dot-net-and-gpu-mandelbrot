@@ -3535,11 +3535,22 @@ public sealed class GpuHardwareTests
     {
         GpuTestRunner.Run((gl, window, gpuInfo) =>
         {
+            static void WaitForRenderedFrame(MandelbrotApp app)
+            {
+                var elapsed = Stopwatch.StartNew();
+                do
+                {
+                    app.StepHeadlessFrame(1.0 / 60.0);
+                    if (!app.GetHudSnapshot().IsComputing && app.CurrentDisplayedFrame is { IsComplete: true })
+                        return;
+                    Thread.Sleep(0);
+                } while (elapsed.Elapsed < TimeSpan.FromSeconds(10));
+
+                Assert.Fail("Timed out waiting for the visual settings to publish a completed frame.");
+            }
+
             using var app = new MandelbrotApp();
             app.InitializeHeadless(gl, window);
-            app.DispatchTestCommand(SilkKey.Number1);
-            for (int i = 0; i < 24 && app.GetHudSnapshot().IsComputing; i++)
-                app.StepHeadlessFrame(1.0 / 60.0);
 
             int fbW = window.FramebufferSize.X > 0 ? window.FramebufferSize.X : window.Size.X;
             int fbH = window.FramebufferSize.Y > 0 ? window.FramebufferSize.Y : window.Size.Y;
@@ -3547,11 +3558,8 @@ public sealed class GpuHardwareTests
             // Baseline 3D frame under Full shading & turbulent preset 2 so lighting/sparkle variants are exercised
             app.ApplyPresetByIndex(1);
             app.SetShadingMode(ShadingMode.Full);
-            for (int i = 0; i < 60 && app.GetHudSnapshot().IsComputing; i++)
-                app.StepHeadlessFrame(1.0 / 60.0);
-
             app.SetVisualSettings(VisualSettings.Default);
-            app.StepHeadlessFrame(1.0 / 60.0);
+            WaitForRenderedFrame(app);
             byte[] baseline3d = ReadBackBufferBgra(gl, fbW, fbH);
             Assert.AreEqual(GLEnum.NoError, gl.GetError(), gpuInfo.Renderer);
 
@@ -3570,8 +3578,7 @@ public sealed class GpuHardwareTests
             foreach (VisualSettings variant in variants3d)
             {
                 app.SetVisualSettings(variant);
-                for (int i = 0; i < 60 && app.GetHudSnapshot().IsComputing; i++)
-                    app.StepHeadlessFrame(1.0 / 60.0);
+                WaitForRenderedFrame(app);
 
                 app.RenderHeadlessOnly(1.0 / 60.0);
                 gl.Finish();
@@ -3585,7 +3592,7 @@ public sealed class GpuHardwareTests
             // 2D Top-Down checks (color modes + 2x2 / 4x4 real-time SS)
             app.SetViewTopDown(true);
             app.SetVisualSettings(VisualSettings.Default);
-            app.StepHeadlessFrame(1.0 / 60.0);
+            WaitForRenderedFrame(app);
             byte[] baseline2d = ReadBackBufferBgra(gl, fbW, fbH);
             Assert.AreEqual(GLEnum.NoError, gl.GetError());
 
@@ -3597,8 +3604,7 @@ public sealed class GpuHardwareTests
             })
             {
                 app.SetVisualSettings(variant2d);
-                for (int i = 0; i < 60 && app.GetHudSnapshot().IsComputing; i++)
-                    app.StepHeadlessFrame(1.0 / 60.0);
+                WaitForRenderedFrame(app);
 
                 app.RenderHeadlessOnly(1.0 / 60.0);
                 gl.Finish();
