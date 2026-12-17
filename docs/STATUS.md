@@ -1,10 +1,10 @@
 # Project status
 
-**2026-12-17 · Mandelbrot and Julia deep zoom is committed on the local branch `feature/deep-zoom-perturbation`.** It has not been merged or pushed. The code passed its [desktop check](#desktop-check), and a [review](#review-findings) found problems that remain open. The next step is to [fix the black image beyond `1e13×`](#next-action).
+**2026-12-17 · Mandelbrot and Julia deep zoom is on the branch `feature/deep-zoom-perturbation`, which is also on GitHub. It has not been merged.** The problems from the [review](#review-findings) are fixed, and deep views no longer turn black and render 20 to 30 times faster. The [desktop check](#desktop-check) has not been repeated since then. The next step is to [repeat it](#next-action).
 
 ## Which version is here?
 
-The implementation is commit `a1bfa6b`. The branch starts from `b7bb39e`, which added the original brief. `main` and a clone from GitHub lack the implementation until the branch is merged and pushed. To check what you have, run these read-only commands at the repository root.
+The branch starts from `b7bb39e`, which added the original brief. Its latest commit contains the work. `main` lacks the implementation until the branch is merged. To check what you have, run these read-only commands at the repository root.
 
 ```powershell
 git status --short --branch --untracked-files=all
@@ -16,17 +16,34 @@ Expect **four paths** from the last command. If any are missing, switch to the b
 
 ## Verified baseline
 
-- On 2026-12-17 a clean clone of `a1bfa6b` built in Release without warnings. On an RTX 4060 with driver 621.47, 44 core and 32 GPU tests passed and none were skipped. The test change before it, `4dded41`, passed all 71 tests.
-- Framework-dependent publish of the same sources succeeded before the commit, and `MandelbrotGpu.dll` had the [recorded hash](workflows/handoff-codex-perturbation.md#local-evidence).
-- An earlier CPU-only run passed 44 and skipped 32. It was not repeated.
-- [Results and artifact hashes](workflows/handoff-codex-perturbation.md#implementation-status) cover correctness at extreme zoom and timing at ordinary zoom. Representative deep zoom timings remain open, apart from the single view in the [review findings](#review-findings).
+- On 2026-12-17 a clean clone built every code commit on the branch in Release without warnings, and every test passed with none skipped. For `852fb51` that was 46 core and 37 GPU tests on an RTX 4060 with driver 621.47.
+- The implementation commit `a1bfa6b` passed 44 core and 32 GPU tests. Its framework-dependent publish had the [recorded hash](workflows/handoff-codex-perturbation.md#local-evidence). An earlier CPU-only run passed 44 and skipped 32. It was not repeated.
 - [Precision limits](../MandelbrotGpu/ARCHITECTURE.md#perturbation-for-mandelbrot-and-julia) include basic coloring in perturbation mode and an FP64 fallback for Burning Ship, Tricorn and Celtic.
+
+## Deep zoom timings
+
+Measured on 2026-12-17 on the RTX 4060 at 1024 × 1024, in a hidden window without VSync unless a rate is given. The view is the Seahorse Valley detail from the review. Before is `a1bfa6b` and after is `852fb51`.
+
+| View | Before | After |
+| --- | --- | --- |
+| `1e13×`, Auto | 25.7 s, black until done | 1.0 s, preview after 0.1 s |
+| `1e13×` at 60 Hz | 55 s or more, calculated | 1.2 s |
+| `1e16×` | Unfinished after 60 s | 4.0 s |
+| `1e20×` | Unfinished after 60 s | 3.3 s |
+| `1e28×` | Not measured | 6.8 s |
+| Preset `6`, forced perturbation, 3,200 iterations, 144 Hz | 17.2 s | 0.59 s, against 0.23 s with FP64 |
+| A zoom step past `1e13×` in the app | Black for 25 s | Preview after 0.06 s, done after 1.0 s |
+| Compiling the perturbation shader | 0.7 to 1.6 s | 20 ms up to `3e150×`, about 0.7 s beyond |
+
+The new kernel's images match the old one's. Between 0.04% and 0.12% of the pixels differ by more than 0.01. They are chaotic points, and both kernels are equally far from a 170-bit CPU reference there. Up to `1e150×` every pixel agrees within one millionth. While a navigation key is held, the app shows 11 to 26 pictures per second at `1e13×` and 5 to 9 at `1e16×` and `1e20×`. Computing the reference orbit dominates there, see the [roadmap](ROADMAP.md#reuse-the-reference-orbit-while-navigating).
+
+The evidence is in `V:\runs\dot-net-and-gpu-mandelbrot\deep-zoom-fixes--m6tz` on the original machine. Start with `summary.md`. Another program kept up to ten of the twelve processor cores busy during the measurements, so frame times vary.
 
 ## Desktop check
 
-Every row of the [desktop check](TESTING.md#desktop-check) passed on 2026-12-17, and the application caused no failed step. This completes the roadmap item [Verify the desktop experience](ROADMAP.md#verify-the-desktop-experience).
+Every row of the [desktop check](TESTING.md#desktop-check) passed on 2026-12-17 for `a1bfa6b`, and the application caused no failed step. Later commits changed the scheduling, the perturbation kernel and the status text, so the check needs to be repeated.
 
-The check used the published build above on the same RTX 4060, with OpenGL 4.3, Windows 11 and 100% display scaling. The main window's client area was 1281 × 1281. A script operated the app's real windows, so nobody has judged how the controls feel.
+The check used the published build on the same RTX 4060, with OpenGL 4.3, Windows 11 and 100% display scaling. The main window's client area was 1281 × 1281. A script operated the app's real windows, so nobody has judged how the controls feel.
 
 | Area | Result |
 | --- | --- |
@@ -38,34 +55,38 @@ The check used the published build above on the same RTX 4060, with OpenGL 4.3, 
 | Fallback labels | Basic coloring with Orbit Trap. FP64 fallback with Burning Ship. |
 | `Esc` during a heavy render | Exit code 0 in about 0.2 seconds with FP64 and with perturbation, logged as `CleanExit (Cancelled)`. |
 
-The first row was repeated in full, because a scripted click missed a check box and one reading came during the freeze described below. The evidence is in `V:\runs\dot-net-and-gpu-mandelbrot\desktop-check--eihp` on the original machine. Start with `summary.md`, which also lists the failed attempts. `hashes.json` has the checksums.
+The evidence is in `V:\runs\dot-net-and-gpu-mandelbrot\desktop-check--eihp` on the original machine. Start with `summary.md`, which also lists the failed attempts.
 
 ## Found during the check
 
-None of these fail the check, and nothing was changed. The first two concern perturbation. The others were already in `b7bb39e`.
+The first two are fixed in `852fb51`. The others were already in `b7bb39e` and remain open.
 
-- **Freeze on first use** — The window stops responding for about a second while the first perturbation shader compiles. Until then the status panel shows the previous precision and `Ready`. The graphics driver caches the shader for later runs.
-- **Slow at high iteration counts** — Preset `6` with forced perturbation and 3,200 iterations took about 13 seconds at 1024 × 1024, against 0.2 seconds with FP64. The window stayed responsive. Auto selects DF64 for that view.
+- **Freeze on first use** — The first perturbation shader took about a second to compile while the window stopped responding. The new kernel compiles in about 20 ms. Beyond `3e150×` the slower kernel still takes about 0.7 seconds the first time.
+- **Slow at high iteration counts** — See the [timings](#deep-zoom-timings).
 - **Mirrored view** — The positive real axis points left in 2D and in the default 3D view. In 2D, `A` moves the view right and `D` moves it left.
 - **Swedish keyboard** — In the main window, `+` zooms out and `-` does nothing. The numeric keypad works. This was tested with simulated key codes.
 - **Settings panel** — `Auto Iter` ignored the Windows automation interface that screen readers use. The other check boxes are connected the same way. The labels `Adaptive Res (O)` and `Switch 2D (Space)` are cut off.
 
 ## Review findings
 
-The code was reviewed on 2026-12-17 before it was committed. These five problems were reproduced by running the built code on the RTX 4060, with a hidden window and VSync off. None are fixed. The last one was already in `b7bb39e`.
+The code was reviewed on 2026-12-17. Each fix has tests. Those for the last three failed on the code before the fix.
 
-- **Black image beyond `1e13×`** — In a detailed view, each zoom step replaces the image with a black preview until the full render finishes. That took 25 seconds at 1024 × 1024. The preview stops at 89 iterations, and the first pixel in that view escapes after about 2,065. FP64 previews are black there too, but the full render followed within half a second.
-- **Slow render** — The same view at `1e13×` took 26 seconds with perturbation and 0.5 seconds with forced FP64. At `1e16×` and `1e20×` it was unfinished after 60 seconds.
-- **Lost zoom steps** — From `1e10×`, a click uses the zoom of the displayed image instead of the latest request. Two quick double-clicks zoomed 2.5× instead of 6.25×, and a click to center undid a zoom step that was still rendering.
-- **Needless recompute** — With orbit-based coloring on, every change of a visual setting restarts a finished perturbation render.
-- **Erased bookmarks** — One unreadable entry in `bookmarks.json` makes the next save overwrite all the others. An older build cannot read a bookmark saved with forced perturbation.
+- **Black image beyond `1e13×`** — Fixed in `852fb51`. The preview continues until it shows the view, or until two seconds have passed with nothing to show. In that case the image on screen stays.
+- **Slow render** — Fixed in `852fb51`.
+- **Lost zoom steps** — Fixed in `082918c`. A click now takes only the center from the displayed image.
+- **Needless recompute** — Fixed in `17789ac`. The status shows basic coloring without a new render.
+- **Erased bookmarks** — Fixed in `2d0ab39`. Unreadable entries are skipped when loading and kept when saving. A file that is not a JSON array is left unchanged, and the save reports it. An older build still cannot read a bookmark saved with forced perturbation.
 
-Four smaller findings come from reading the code. The fallback for Burning Ship, Tricorn and Celtic shows a limit warning even at `1×`. Orbit-based coloring stops the reuse of compute surfaces in perturbation. The reference orbit advances only 2 ms per frame, which delays the first preview. The state dump from `P` and `last-dispatch.log` show rounded coordinates.
+Of the four smaller findings, the reference orbit now uses the rest of the frame budget. Three remain open. The fallback for Burning Ship, Tricorn and Celtic shows a limit warning even at `1×`. Orbit-based coloring stops the reuse of compute surfaces in perturbation. The state dump from `P` and `last-dispatch.log` show rounded coordinates.
 
-The evidence is in `V:\runs\dot-net-and-gpu-mandelbrot\deep-zoom-review--r4vd` on the original machine. Start with `summary.md`, which has the exact view.
+The review evidence is in `V:\runs\dot-net-and-gpu-mandelbrot\deep-zoom-review--r4vd` on the original machine.
+
+## Found during the fixes
+
+- **A log write for every render** — The app writes `last-dispatch.log` whenever a heavy render starts, which means every frame while navigating. In a trace of 288 frames on the busy test machine, a write took 19 ms on average and up to 690 ms. That was more than all other work in the update step. This was already in `b7bb39e`.
 
 ## Next action
 
-Keep a useful image on screen while perturbation renders beyond `1e13×`, and shorten that render. Start from the first two [review findings](#review-findings) and the [measurement proposal](ROADMAP.md#measure-representative-deep-views). Do this before the branch is merged.
+Repeat the [desktop check](TESTING.md#desktop-check) on the branch, including the new row for zooming past `1e13×`. Merging into `main` needs the owner's approval.
 
 AMD and Intel drivers, a live tagged release, other window sizes and display scaling, and hands-on use remain unverified. [Further work](ROADMAP.md) is optional.
