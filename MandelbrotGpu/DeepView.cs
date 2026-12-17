@@ -48,6 +48,18 @@ internal readonly record struct DeepView(BigInteger X, BigInteger Y, int Fractio
         Y = Y + FromDouble(y / ZoomMantissa, FractionBits - ZoomExponent)
     };
 
+    // Keeps this zoom. The other view can use a different fixed-point scale.
+    public DeepView CenteredOn(DeepView other)
+    {
+        int bits = Math.Max(FractionBits, other.FractionBits);
+        return this with
+        {
+            X = other.X << (bits - other.FractionBits),
+            Y = other.Y << (bits - other.FractionBits),
+            FractionBits = bits
+        };
+    }
+
     public DeepView ZoomBy(double factor)
     {
         int factorExponent = Math.ILogB(factor);

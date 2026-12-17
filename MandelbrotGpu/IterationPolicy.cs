@@ -360,9 +360,19 @@ internal sealed class IterationController
             MaxIterations = AutoIterationsForView();
     }
 
-    internal void CenterOn(DeepView view, double zoomFactor)
+    /// <summary>
+    /// Centers on a point picked in the displayed frame. Only the center comes from that frame,
+    /// because the requested zoom can be newer than the image on screen.
+    /// </summary>
+    internal void CenterOn(DeepView point, double zoomFactor)
     {
-        SetExactView(view);
+        if (ExactView is null && Zoom < DeepView.NavigationThreshold)
+        {
+            CenterOn(point.ApproximateX, point.ApproximateY, zoomFactor);
+            return;
+        }
+
+        SetExactView((ExactView ?? DeepView.FromDouble(CenterX, CenterY, Zoom)).CenteredOn(point));
         ZoomBy(zoomFactor);
     }
 

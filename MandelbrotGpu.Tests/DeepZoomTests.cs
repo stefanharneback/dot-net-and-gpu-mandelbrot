@@ -48,6 +48,42 @@ public sealed class DeepZoomTests
     }
 
     [TestMethod]
+    public void CenteringOnAnOlderFrameKeepsTheRequestedZoom()
+    {
+        var controller = new IterationController(FractalCatalog.Definitions) { CenterX = -0.75, CenterY = 0.1, Zoom = 1e12 };
+        controller.ZoomBy(1.0);
+        DeepView displayed = controller.ExactView!.Value;
+        DeepView clicked = displayed.Pan(0.25, -0.5);
+
+        // The second double-click arrives while the first one still renders.
+        controller.CenterOn(clicked, 2.5);
+        controller.CenterOn(clicked, 2.5);
+        Assert.AreEqual(displayed.Log10Zoom + 2 * Math.Log10(2.5), controller.ExactView!.Value.Log10Zoom, 1e-12);
+        AssertSameCenter(clicked, controller.ExactView.Value);
+
+        // A deeper request uses more fraction bits than the displayed frame.
+        controller.ZoomBy(1e200);
+        double requested = controller.ExactView.Value.Log10Zoom;
+        controller.CenterOn(clicked, 1.0);
+        Assert.AreEqual(requested, controller.ExactView.Value.Log10Zoom);
+        AssertSameCenter(clicked, controller.ExactView.Value);
+
+        // After a reset, a click in the old frame must not bring the deep zoom back.
+        controller.ResetView();
+        controller.CenterOn(clicked, 1.0);
+        Assert.IsNull(controller.ExactView);
+        Assert.AreEqual(controller.CurrentFractal.DefaultZoom, controller.Zoom);
+        Assert.AreEqual(clicked.ApproximateX, controller.CenterX);
+
+        static void AssertSameCenter(DeepView expected, DeepView actual)
+        {
+            int bits = Math.Max(expected.FractionBits, actual.FractionBits);
+            Assert.AreEqual(expected.X << (bits - expected.FractionBits), actual.X << (bits - actual.FractionBits));
+            Assert.AreEqual(expected.Y << (bits - expected.FractionBits), actual.Y << (bits - actual.FractionBits));
+        }
+    }
+
+    [TestMethod]
     public void AutoPrecisionSelectsPerturbationBeyondFp64()
     {
         Assert.AreEqual(ComputePrecision.FP64, MandelbrotCompute.ResolvePrecision(1024, 1024, -0.75, 0.1, 1e12, PrecisionMode.Auto));
@@ -147,6 +183,19 @@ public sealed class DeepZoomTests
                 HeightFieldFrame picked = PumpApp(app, moved.JobId);
                 Assert.AreEqual(moved.ExactView.Value.Log10Zoom + Math.Log10(2), picked.ExactView!.Value.Log10Zoom, 1e-12);
                 Assert.AreNotEqual(moved.ExactView.Value.X, picked.ExactView.Value.X);
+
+                // Two double-clicks before a new image is ready must both count.
+                var point = new Vector2(window.Size.X * 0.45f, window.Size.Y * 0.55f);
+                app.QueueTestTerrainPick(point, zoomFactor: 2);
+                app.StepHeadlessFrame(1.0 / 60);
+                app.QueueTestTerrainPick(point, zoomFactor: 2);
+                app.StepHeadlessFrame(1.0 / 60);
+                double pickedTwice = picked.ExactView.Value.Log10Zoom + Math.Log10(4);
+                do
+                {
+                    picked = PumpApp(app, picked.JobId);
+                } while (app.GetHudSnapshot().IsComputing);
+                Assert.AreEqual(pickedTwice, picked.ExactView!.Value.Log10Zoom, 1e-12);
 
                 app.DispatchTestCommand(Key.B);
                 ViewBookmark saved = BookmarkStore.LoadAll(path)[^1];
