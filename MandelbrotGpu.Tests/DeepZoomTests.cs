@@ -343,6 +343,176 @@ public sealed class DeepZoomTests
         });
     }
 
+    [TestMethod]
+    [TestCategory("GPU")]
+    public void OrdinaryAndExtendedKernelsGiveTheSameImage()
+    {
+        GpuTestRunner.Run((gl, _, _) =>
+        {
+            const int size = 96;
+            // i is a branch point of both sets, so there is detail at every zoom and its coordinates are exact.
+            using var compute = new MandelbrotCompute(gl, size, size)
+            {
+                CenterX = 0,
+                CenterY = 1,
+                JuliaConstantX = 0,
+                JuliaConstantY = 1,
+                MaxIterations = 2048
+            };
+            foreach (FractalKind kind in new[] { FractalKind.Mandelbrot, FractalKind.Julia })
+            {
+                foreach (double zoom in new[] { 1e16, 1e45, 1e150 })
+                {
+                    compute.FractalType = kind;
+                    compute.Zoom = zoom;
+                    compute.ForceExtendedRange = false;
+                    float[] ordinary = GpuTestRunner.ReadHeightTexture(gl, Complete(compute).TextureHandle, size, size);
+                    compute.ForceExtendedRange = true;
+                    float[] extended = GpuTestRunner.ReadHeightTexture(gl, Complete(compute).TextureHandle, size, size);
+
+                    Assert.IsTrue(ordinary.Min() > 0f && ordinary.Max() - ordinary.Min() > 0.01f, $"{kind} at {zoom:G} should have detail.");
+                    for (int i = 0; i < ordinary.Length; i++)
+                        Assert.AreEqual(extended[i], ordinary[i], 1e-5, $"{kind} at {zoom:G}, pixel {i}");
+                }
+            }
+            Assert.AreEqual(GLEnum.NoError, gl.GetError());
+        });
+    }
+
+    [TestMethod]
+    [TestCategory("GPU")]
+    public void PreviewWaitsUntilADetailedViewHasSomethingToShow()
+    {
+        GpuTestRunner.Run((gl, _, _) =>
+        {
+            foreach ((string zoom, ComputePrecision precision) in new[] { ("1e12", ComputePrecision.FP64), ("1e13", ComputePrecision.Perturbation) })
+            {
+                Assert.IsTrue(DeepView.TryParse("-0.743643887037158704752191506114774", "0.131825904205311970493132056385139", zoom, out DeepView view));
+                using var compute = new MandelbrotCompute(gl, 384, 384)
+                {
+                    CenterX = view.ApproximateX,
+                    CenterY = view.ApproximateY,
+                    Zoom = view.ApproximateZoom,
+                    ExactView = view,
+                    MaxIterations = MandelbrotApp.CalculateAutoIterations(view.ApproximateZoom, 256),
+                    EnableCoarsePreview = true
+                };
+
+                compute.BeginCompute();
+                HeightFieldFrame preview = NextFrame(compute);
+                Assert.AreEqual(precision, compute.LastDispatchPrecision);
+                Assert.IsTrue(preview.IsPreview);
+                float[] heights = GpuTestRunner.ReadHeightTexture(gl, preview.TextureHandle, preview.Width, preview.Height);
+                Assert.IsTrue(heights.Count(value => value > 0f) > heights.Length / 2, $"The preview at {zoom} should show the view.");
+                Assert.IsTrue(preview.MaxIterations > Math.Pow(2, heights.Where(value => value > 0f).Min()) - 1);
+
+                Assert.IsTrue(NextFrame(compute).IsComplete);
+                Assert.AreEqual(GLEnum.NoError, gl.GetError());
+            }
+        });
+    }
+
+    [TestMethod]
+    [TestCategory("GPU")]
+    public void PreviewWithoutEscapedPixelsLeavesTheImageInPlace()
+    {
+        GpuTestRunner.Run((gl, _, _) =>
+        {
+            using var compute = new MandelbrotCompute(gl, 384, 384) { EnableCoarsePreview = true };
+            HeightFieldFrame before = Complete(compute);
+
+            // Every pixel in this view is interior, which perturbation only knows at the iteration limit.
+            compute.CenterX = -0.1;
+            compute.Zoom = 1e13;
+            compute.MaxIterations = 4096;
+            compute.PreviewTimeoutMs = 0;
+            compute.BeginCompute();
+            var timeout = Stopwatch.StartNew();
+            HeightFieldFrame? next;
+            while ((next = compute.StepCompute()) == null && timeout.Elapsed < TimeSpan.FromSeconds(15))
+                Assert.AreEqual(before.TextureHandle, compute.PublishedFrame!.TextureHandle);
+            Assert.IsTrue(next is { IsComplete: true, IsPreview: false });
+
+            // With enough time, the preview reaches the limit and shows the interior.
+            compute.PreviewTimeoutMs = 15_000;
+            compute.BeginCompute();
+            HeightFieldFrame preview = NextFrame(compute);
+            Assert.IsTrue(preview.IsPreview);
+            Assert.AreEqual(4096, preview.MaxIterations);
+            Assert.IsTrue(GpuTestRunner.ReadHeightTexture(gl, preview.TextureHandle, preview.Width, preview.Height).All(value => value == 0f));
+            Assert.IsTrue(NextFrame(compute).IsComplete);
+            Assert.AreEqual(GLEnum.NoError, gl.GetError());
+        });
+    }
+
+    [TestMethod]
+    [TestCategory("GPU")]
+    public void ParallelTilesWithSeveralPassesMatchASinglePass()
+    {
+        GpuTestRunner.Run((gl, _, _) =>
+        {
+            const int width = 173;
+            const int height = 141;
+            const int iterations = 600;
+            using var compute = new MandelbrotCompute(gl, width, height) { CenterX = -0.745, CenterY = 0.105, Zoom = 180, MaxIterations = iterations };
+            foreach ((PrecisionMode mode, ComputePrecision precision, bool aux) in new[]
+            {
+                (PrecisionMode.ForceFP32, ComputePrecision.FP32, true),
+                (PrecisionMode.ForceDF64, ComputePrecision.DF64, true),
+                (PrecisionMode.ForceFP64, ComputePrecision.FP64, true),
+                (PrecisionMode.ForcePerturbation, ComputePrecision.Perturbation, false)
+            })
+            {
+                compute.CurrentPrecisionMode = mode;
+                compute.EnableAuxiliaryFeatures = aux;
+                compute.MaxPassWorkUnits = long.MaxValue / 64;
+                HeightFieldFrame whole = Complete(compute);
+                Assert.AreEqual(1, compute.PlanDispatch().TotalPasses);
+                float[] expected = GpuTestRunner.ReadHeightTexture(gl, whole.TextureHandle, width, height);
+                (uint Min, uint Max) expectedBounds = GpuTestRunner.ReadMinMax(gl, whole.BoundsBufferHandle);
+                byte[] expectedAux = ReadAux(gl, whole, aux);
+
+                // More tiles than can be open at once, each with several passes.
+                compute.MaxPassWorkUnits = 32L * 32L * 64L * MandelbrotCompute.GetPrecisionWeight(precision);
+                DispatchPlan plan = compute.PlanDispatch();
+                Assert.IsTrue(plan.TileCount > 12 && plan.PassesPerTile > 4);
+                HeightFieldFrame split = Complete(compute);
+                CollectionAssert.AreEqual(expected, GpuTestRunner.ReadHeightTexture(gl, split.TextureHandle, width, height), $"{precision} heights");
+                Assert.AreEqual(expectedBounds, GpuTestRunner.ReadMinMax(gl, split.BoundsBufferHandle), $"{precision} bounds");
+                CollectionAssert.AreEqual(expectedAux, ReadAux(gl, split, aux), $"{precision} auxiliary data");
+                Assert.IsTrue(compute.PeakGlobalOutstandingDispatches is > 1 and <= MandelbrotCompute.MaxGlobalOutstandingDispatches);
+            }
+            Assert.AreEqual(GLEnum.NoError, gl.GetError());
+        });
+
+        static unsafe byte[] ReadAux(GL gl, HeightFieldFrame frame, bool expected)
+        {
+            Assert.AreEqual(expected, frame.AuxTextureHandle != 0);
+            if (!expected)
+                return [];
+
+            byte[] pixels = new byte[frame.Width * frame.Height * 4];
+            gl.BindTexture(TextureTarget.Texture2D, frame.AuxTextureHandle);
+            fixed (byte* ptr = pixels)
+                gl.GetTexImage(TextureTarget.Texture2D, 0, PixelFormat.Rgba, PixelType.UnsignedByte, ptr);
+            gl.BindTexture(TextureTarget.Texture2D, 0);
+            return pixels;
+        }
+    }
+
+    private static HeightFieldFrame NextFrame(MandelbrotCompute compute)
+    {
+        var timeout = Stopwatch.StartNew();
+        do
+        {
+            if (compute.StepCompute() is { } frame)
+                return frame;
+            Thread.Sleep(0);
+        } while (timeout.Elapsed < TimeSpan.FromSeconds(30));
+
+        throw new TimeoutException("The job did not publish a frame.");
+    }
+
     private static HeightFieldFrame Complete(MandelbrotCompute compute)
     {
         compute.BeginCompute();

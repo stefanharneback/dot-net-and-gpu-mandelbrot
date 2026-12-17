@@ -13,11 +13,14 @@ public sealed class ShaderInvariantTests
         {
             foreach (ComputePrecision precision in Enum.GetValues<ComputePrecision>())
             {
-                foreach (bool enableAux in new[] { false, true })
+                foreach ((bool enableAux, bool extendedRange) in new[] { (false, false), (true, false), (false, true) })
                 {
-                    string source = Shaders.BuildComputeShaderSource(kind, precision, enableAux);
+                    string source = Shaders.BuildComputeShaderSource(kind, precision, enableAux, extendedRange);
                     bool perturbation = precision == ComputePrecision.Perturbation && PerturbationOrbit.Supports(kind);
                     bool shaderHasAux = enableAux && !perturbation;
+
+                    // The length passed to the driver counts characters, so a multi-byte character cuts off the end.
+                    Assert.IsTrue(source.All(char.IsAscii), $"Shader for {kind} ({precision}) must use ASCII only.");
 
                     Assert.IsTrue(
                         source.StartsWith("#version 430 core", StringComparison.Ordinal),
@@ -67,6 +70,7 @@ public sealed class ShaderInvariantTests
                         Assert.IsTrue(source.Contains("MinMaxBuffer", StringComparison.Ordinal));
                         Assert.IsTrue(source.Contains("uViewExponent", StringComparison.Ordinal));
                         Assert.IsTrue(source.Contains("smallerNorm(actual, glitchThreshold)", StringComparison.Ordinal));
+                        Assert.IsTrue(source.Contains($"#define EXTENDED_RANGE {(extendedRange ? 1 : 0)}", StringComparison.Ordinal));
                     }
                     else if (precision == ComputePrecision.DF64)
                     {

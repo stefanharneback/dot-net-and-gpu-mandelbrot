@@ -1608,7 +1608,8 @@ public sealed class GpuHardwareTests
             static (double PreviewMs, double CompleteMs, double ComputeGpuMs, int Steps, int Tiles, int PassesPerTile, double GpuUtilPct)
                 RunComputeBenchmark(MandelbrotApp appInstance, IWindow hostWindow, double paceMs)
             {
-                ulong initialJobId = appInstance.CurrentDisplayedFrame?.JobId ?? 0;
+                // A preview on screen can already belong to the job that this call waits for.
+                ulong initialJobId = appInstance.CurrentDisplayedFrame is { IsComplete: true } finished ? finished.JobId : 0;
                 long startTs = Stopwatch.GetTimestamp();
                 double previewMs = -1.0;
                 int steps = 0;

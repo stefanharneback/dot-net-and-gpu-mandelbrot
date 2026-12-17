@@ -60,11 +60,18 @@ public sealed class MandelbrotCompute : IDisposable
     internal const int WorkgroupSize = 8;
     internal const int MinTileSize = 32;
     internal const long DefaultMaxPassWorkUnits = 1_500_000_000L;
+    internal const double DefaultFrameBudgetMs = 10.0; // Leaves time to draw the frame at 60 Hz.
     private const int OrbitStateStrideBytes = 48; // Covers both FP32 (32B) and FP64 (48B) std430 OrbitState structs.
     private const int AuxOrbitStateStrideBytes = 32; // Covers std430 AuxOrbitState struct.
     private const nuint SmallOrbitStateBytes = OrbitStateStrideBytes * 2;
     private const nuint SmallAuxOrbitStateBytes = AuxOrbitStateStrideBytes * 2;
+    private const int BufferRangeAlignment = 256; // The largest storage buffer offset alignment that OpenGL allows.
+    private const int MaxOpenTiles = ComputeResourceLimiter.DefaultMaxGlobalOutstandingDispatches;
+    private const int ActiveCountBufferBytes = MaxOpenTiles * BufferRangeAlignment; // One counter for each open tile.
     private const int MaxPooledFreeSurfaces = 2;
+    private const long ExtendedRangeCost = 16L; // Measured time per iteration relative to the ordinary perturbation kernel.
+    private const long MinPreviewPassIterations = 64L;
+    private const double PreviewIterationMargin = 1.5; // Most pixels of a detailed view escape soon after the first one.
 
     private readonly record struct ComputeProgramBinding(
         uint Handle,
@@ -95,10 +102,20 @@ public sealed class MandelbrotCompute : IDisposable
 
     private readonly record struct InFlightPass(
         nint Fence,
-        bool IsMultiPassTile,
-        bool IsFinalPassOfTile,
+        bool IsMultiPass,
         int PassCountSpan,
         long WorkUnits);
+
+    /// <summary>
+    /// A tile of a multi-pass job that is not finished. Its index in the job selects its range in the state buffers.
+    /// </summary>
+    private sealed class OpenTile(int x, int y)
+    {
+        public int X { get; } = x;
+        public int Y { get; } = y;
+        public int PassIndex { get; set; }
+        public bool InFlight { get; set; }
+    }
 
     private readonly record struct RetiredSurface(
         HeightFieldSurface Surface,
@@ -126,7 +143,8 @@ public sealed class MandelbrotCompute : IDisposable
         DispatchPlan Plan,
         CoarsePreviewPlan? PreviewPlan,
         long AllocatedBefore,
-        DeepView? ExactView);
+        DeepView? ExactView,
+        bool ExtendedRange);
 
     private sealed unsafe class HeightFieldSurface : IDisposable
     {
@@ -226,6 +244,7 @@ public sealed class MandelbrotCompute : IDisposable
         public required ComputeProgramBinding Binding { get; init; }
         public required FractalKind FractalType { get; init; }
         public required bool EnableAux { get; init; }
+        public required bool ExtendedRange { get; init; }
         public required double CenterX { get; init; }
         public required double CenterY { get; init; }
         public required double Zoom { get; init; }
@@ -241,15 +260,17 @@ public sealed class MandelbrotCompute : IDisposable
         public PerturbationOrbit? Reference { get; set; }
         public CoarsePreviewPlan? PreviewPlan { get; init; }
         public HeightFieldSurface? PreviewSurface { get; set; }
-        public bool PreviewSubmitted { get; set; }
-        public bool PreviewPublished { get; set; }
+        public bool PreviewFinished { get; set; }
         public nint PreviewFence { get; set; }
         public long PreviewWorkUnits { get; set; }
+        public long PreviewStarted { get; set; }
+        public int PreviewIteration { get; set; }
+        public int PreviewLimit { get; set; }
         public int NextTileX { get; set; }
         public int NextTileY { get; set; }
-        public int CurrentPassIndex { get; set; }
+        public bool AllTilesStarted { get; set; }
+        public OpenTile?[] OpenTiles { get; } = new OpenTile?[MaxOpenTiles];
         public int CompletedPasses { get; set; }
-        public bool AllPassesSubmitted { get; set; }
         public long AllocatedBefore { get; init; }
         public double AccumulatedSubmitMs { get; set; }
         public double AccumulatedWaitMs { get; set; }
@@ -300,6 +321,8 @@ public sealed class MandelbrotCompute : IDisposable
     public int Width { get; private set; }
     public int Height { get; private set; }
     internal long MaxPassWorkUnits { get; set; } = DefaultMaxPassWorkUnits;
+    internal double PreviewTimeoutMs { get; set; } = 2000.0;
+    internal bool ForceExtendedRange { get; set; } // Lets a test run both perturbation kernels on the same view.
 
     public string PrecisionStatus => RequestedPrecision == ComputePrecision.Perturbation
         ? DescribePerturbation()
@@ -606,7 +629,7 @@ public sealed class MandelbrotCompute : IDisposable
 
     private readonly GL _gl;
     private readonly GpuTimerQueryPool? _timerQueries;
-    private readonly Dictionary<(FractalKind Kind, ComputePrecision Precision, bool EnableAux), ComputeProgramBinding> _programs = new();
+    private readonly Dictionary<(FractalKind Kind, ComputePrecision Precision, bool EnableAux, bool ExtendedRange), ComputeProgramBinding> _programs = new();
     private readonly List<RetiredSurface> _retiredSurfaces = new();
     private readonly Stack<HeightFieldSurface> _freeSurfaces = new();
     private readonly uint _ssboOrbitState;
@@ -625,8 +648,8 @@ public sealed class MandelbrotCompute : IDisposable
     internal int ActiveInFlightFenceCount => (_activeJob?.InFlight.Count ?? 0) + (_activeJob is { PreviewFence: not 0 } ? 1 : 0);
     internal bool LastCompletedJobConfirmedByFence { get; private set; }
     internal bool IsAwaitingInitialFrame => _pendingRequest.HasValue || (_activeJob != null &&
-        ((_activeJob.PreviewPlan != null && !_activeJob.PreviewPublished) ||
-         (_activeJob.Plan.TotalPasses == 1 && !_activeJob.PreviewPublished)));
+        ((_activeJob.PreviewPlan != null && !_activeJob.PreviewFinished) ||
+         (_activeJob.Plan.TotalPasses == 1 && !_activeJob.PreviewFinished)));
 
     private HeightFieldSurface? _publishedSurface;
     private HeightFieldSurface? _cachedPreviewSurface;
@@ -676,22 +699,22 @@ public sealed class MandelbrotCompute : IDisposable
                 _auxOrbitStateCapacityBytes = SmallAuxOrbitStateBytes;
             }
 
-            uint zero = 0u;
             _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, _ssboActiveCount);
-            _gl.BufferData(BufferTargetARB.ShaderStorageBuffer, sizeof(uint), &zero, BufferUsageARB.DynamicRead);
+            _gl.BufferData(BufferTargetARB.ShaderStorageBuffer, ActiveCountBufferBytes, null, BufferUsageARB.DynamicRead);
+            ClearActiveCount();
             _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, 0);
         }
 
         Console.WriteLine("Fractal compute initialized with OpenGL Compute Shaders.");
     }
 
-    private ComputeProgramBinding GetOrCreateProgram(FractalKind kind, ComputePrecision precision, bool enableAux)
+    private ComputeProgramBinding GetOrCreateProgram(FractalKind kind, ComputePrecision precision, bool enableAux, bool extendedRange = false)
     {
-        var key = (kind, precision, enableAux);
+        var key = (kind, precision, enableAux, extendedRange);
         if (_programs.TryGetValue(key, out ComputeProgramBinding existing))
             return existing;
 
-        string source = Shaders.BuildComputeShaderSource(kind, precision, enableAux);
+        string source = Shaders.BuildComputeShaderSource(kind, precision, enableAux, extendedRange);
         uint handle = CreateComputeProgram(source);
         var binding = new ComputeProgramBinding(
             handle,
@@ -758,8 +781,15 @@ public sealed class MandelbrotCompute : IDisposable
     public DispatchPlan PlanDispatch()
     {
         ComputePrecision precision = ActivePrecision;
-        return CalculateDispatchPlan(Width, Height, GetDispatchIterations(precision), precision, MaxPassWorkUnits);
+        return CalculateDispatchPlan(Width, Height, GetDispatchIterations(precision), precision, GetPassBudget(NeedsExtendedRange(precision)));
     }
+
+    private bool NeedsExtendedRange(ComputePrecision precision) =>
+        precision == ComputePrecision.Perturbation &&
+        (ForceExtendedRange || (ExactView?.ZoomExponent ?? Math.ILogB(Zoom)) > PerturbationOrbit.MaxOrdinaryZoomExponent);
+
+    private long GetPassBudget(bool extendedRange) =>
+        extendedRange ? Math.Max(1L, MaxPassWorkUnits / ExtendedRangeCost) : MaxPassWorkUnits;
 
     private int GetDispatchIterations(ComputePrecision precision) => precision == ComputePrecision.Perturbation
         ? Math.Clamp(MaxIterations, 1, PerturbationOrbit.MaxIterations)
@@ -778,7 +808,7 @@ public sealed class MandelbrotCompute : IDisposable
     {
         ComputePrecision.FP32 => 1L,
         ComputePrecision.DF64 => 8L,
-        ComputePrecision.Perturbation => 1024L,
+        ComputePrecision.Perturbation => 192L,
         _ => 64L
     };
 
@@ -863,17 +893,19 @@ public sealed class MandelbrotCompute : IDisposable
         if (fullPlan.TotalPasses <= 1 || width < 384 || height < 384)
             return null;
 
+        long weight = GetPrecisionWeight(fullPlan.Precision);
         int maxDim = Math.Max(width, height);
         int previewLimit = fullPlan.Precision == ComputePrecision.Perturbation ? 128 : 192;
+        // The extended-range kernel has a smaller budget. It needs a smaller preview to fit the shortest pass.
+        if (fullPlan.Precision == ComputePrecision.Perturbation && previewLimit * previewLimit * MinPreviewPassIterations * weight > maxPassWorkUnits)
+            previewLimit = 64;
         double scale = Math.Min(1.0, (double)previewLimit / maxDim);
         int prevW = Math.Clamp(((int)Math.Round(width * scale) / WorkgroupSize) * WorkgroupSize, 64, 192);
         int prevH = Math.Clamp(((int)Math.Round(height * scale) / WorkgroupSize) * WorkgroupSize, 64, 192);
 
-        long weight = GetPrecisionWeight(fullPlan.Precision);
-
         int maxCap = Math.Min(Math.Max(maxIterations, 1), 4096);
         long rawCap = Math.Max(1L, maxPassWorkUnits) / Math.Max(1L, (long)prevW * prevH * weight);
-        int previewIters = (int)Math.Clamp(rawCap, Math.Min(64, maxCap), Math.Max(Math.Min(64, maxCap), maxCap));
+        int previewIters = (int)Math.Clamp(rawCap, Math.Min(MinPreviewPassIterations, maxCap), maxCap);
 
         DispatchPlan previewDispatch = CalculateDispatchPlan(
             prevW,
@@ -909,12 +941,14 @@ public sealed class MandelbrotCompute : IDisposable
         ComputeResourceLimits limits = ResourceLimits;
         if (perturbation)
             limits = limits with { MaxLiveSurfaceBytes = limits.MaxLiveSurfaceBytes - PerturbationOrbit.CalculateBufferBytes(iterations, FractalType) };
-        DispatchPlan plan = CalculateDispatchPlan(Width, Height, iterations, precision, MaxPassWorkUnits);
+        bool extendedRange = NeedsExtendedRange(precision);
+        long passBudget = GetPassBudget(extendedRange);
+        DispatchPlan plan = CalculateDispatchPlan(Width, Height, iterations, precision, passBudget);
         PrecisionMode previewMode = requested == ComputePrecision.Perturbation
             ? (perturbation ? PrecisionMode.ForcePerturbation : PrecisionMode.ForceFP64)
             : CurrentPrecisionMode;
         CoarsePreviewPlan? previewPlan = EnableCoarsePreview
-            ? PlanCoarsePreview(Width, Height, iterations, CenterX, CenterY, Zoom, previewMode, plan, MaxPassWorkUnits)
+            ? PlanCoarsePreview(Width, Height, iterations, CenterX, CenterY, Zoom, previewMode, plan, passBudget)
             : null;
 
         long fullBytes = ComputeResourceLimiter.CalculateSurfaceBytes(Width, Height, enableAux);
@@ -968,7 +1002,8 @@ public sealed class MandelbrotCompute : IDisposable
             plan,
             previewPlan,
             GC.GetTotalAllocatedBytes(false),
-            ExactView ?? (perturbation ? DeepView.FromDouble(CenterX, CenterY, Zoom) : null));
+            ExactView ?? (perturbation ? DeepView.FromDouble(CenterX, CenterY, Zoom) : null),
+            extendedRange);
 
         LastTileSize = plan.TileSize;
         LastTileCount = plan.TileCount;
@@ -1015,7 +1050,7 @@ public sealed class MandelbrotCompute : IDisposable
         }
 
         _pendingRequest = null;
-        ComputeProgramBinding binding = GetOrCreateProgram(request.FractalType, request.Plan.Precision, request.EnableAux);
+        ComputeProgramBinding binding = GetOrCreateProgram(request.FractalType, request.Plan.Precision, request.EnableAux, request.ExtendedRange);
         _activeJob = new ComputeJobState
         {
             JobId = request.JobId,
@@ -1026,6 +1061,7 @@ public sealed class MandelbrotCompute : IDisposable
             Binding = binding,
             FractalType = request.FractalType,
             EnableAux = request.EnableAux,
+            ExtendedRange = request.ExtendedRange,
             CenterX = request.CenterX,
             CenterY = request.CenterY,
             Zoom = request.Zoom,
@@ -1038,6 +1074,7 @@ public sealed class MandelbrotCompute : IDisposable
             JuliaX = request.JuliaX,
             JuliaY = request.JuliaY,
             PreviewPlan = request.PreviewPlan,
+            PreviewLimit = request.MaxIterations,
             AllocatedBefore = request.AllocatedBefore,
             ExactView = request.ExactView
         };
@@ -1052,12 +1089,12 @@ public sealed class MandelbrotCompute : IDisposable
     }
 
     /// <summary>
-    /// Polls in-flight GPU fences without blocking and submits bounded compute passes
-    /// within <paramref name="targetBudgetMs"/>. Returns a completed <see cref="HeightFieldFrame"/>
-    /// only when the entire active job finishes; otherwise returns <c>null</c> and leaves the
-    /// published display surface untouched.
+    /// Submits bounded compute passes within <paramref name="targetBudgetMs"/>. Passes that depend on each other
+    /// wait for their fence inside that budget, so several fit in one frame. A zero budget never waits.
+    /// Returns the coarse preview or the completed <see cref="HeightFieldFrame"/> when it is published;
+    /// otherwise returns <c>null</c> and leaves the published display surface untouched.
     /// </summary>
-    public HeightFieldFrame? StepCompute(double targetBudgetMs = 12.0)
+    public HeightFieldFrame? StepCompute(double targetBudgetMs = DefaultFrameBudgetMs)
     {
         ReclaimRetiredSurfaces();
         if (_referenceBuffer != 0 && _referenceBufferJobId != _activeJob?.JobId && GlobalOutstandingDispatches == 0)
@@ -1076,16 +1113,16 @@ public sealed class MandelbrotCompute : IDisposable
 
         long stepStart = Stopwatch.GetTimestamp();
 
-        if (job.Plan.Precision == ComputePrecision.Perturbation && !PrepareReference(job))
+        if (job.Plan.Precision == ComputePrecision.Perturbation && !PrepareReference(job, targetBudgetMs))
         {
             RecordResourcePeaks();
             return null;
         }
 
-        if (job.PreviewPlan is { } previewPlan && !job.PreviewPublished)
+        if (job.PreviewPlan is { } previewPlan && !job.PreviewFinished)
         {
-            HeightFieldFrame? previewFrame = StepCoarsePreview(job, previewPlan);
-            if (!job.PreviewPublished)
+            HeightFieldFrame? previewFrame = StepCoarsePreview(job, previewPlan, stepStart, targetBudgetMs);
+            if (!job.PreviewFinished)
             {
                 ComputeProgress = 0.02f;
                 RecordResourcePeaks();
@@ -1100,33 +1137,36 @@ public sealed class MandelbrotCompute : IDisposable
             }
         }
 
+        bool isMultiPass = job.Plan.PassesPerTile > 1;
+        bool isSinglePassMultiTile = !isMultiPass && job.Plan.TileCount > 1;
+        if (isMultiPass && job.InFlight.Count > 0)
+            WaitForFence(job, job.InFlight[0].Fence, stepStart, targetBudgetMs);
+
         long waitStart = Stopwatch.GetTimestamp();
         PollJobFences(job);
         job.AccumulatedWaitMs += Stopwatch.GetElapsedTime(waitStart).TotalMilliseconds;
 
-        bool isMultiPass = job.Plan.PassesPerTile > 1;
-        bool isSinglePassMultiTile = !isMultiPass && job.Plan.TileCount > 1;
         bool hasPendingRetiredSurfaces = _retiredSurfaces.Count > 0;
-
-        int maxInFlightTiles = isMultiPass
-            ? 1
-            : (isSinglePassMultiTile
-                ? (hasPendingRetiredSurfaces ? 2 : 12)
-                : 1);
+        int maxInFlightTiles = isSinglePassMultiTile
+            ? (hasPendingRetiredSurfaces ? 2 : 12)
+            : 1;
         int maxBatchTiles = isSinglePassMultiTile
             ? (hasPendingRetiredSurfaces ? 2 : 6)
             : 1;
 
         int inFlightTiles = CountInFlightTiles(job);
         int submittedThisStep = 0;
+        bool canSubmit = isMultiPass
+            ? job.InFlight.Count == 0 && job.CompletedPasses < job.Plan.TotalPasses
+            : !job.AllTilesStarted && inFlightTiles < maxInFlightTiles;
 
-        if (!job.AllPassesSubmitted && inFlightTiles < maxInFlightTiles)
+        if (canSubmit)
         {
             if (job.Surface == null)
             {
                 if (!TryAcquireWorkSurface(job.Width, job.Height, job.EnableAux, out HeightFieldSurface? workSurface) || workSurface == null)
                 {
-                    ComputeProgress = Math.Max(ComputeProgress, job.PreviewPublished ? 0.05f : 0.01f);
+                    ComputeProgress = Math.Max(ComputeProgress, job.PreviewFinished ? 0.05f : 0.01f);
                     RecordResourcePeaks();
                     return null;
                 }
@@ -1134,10 +1174,9 @@ public sealed class MandelbrotCompute : IDisposable
                 workSurface.ClearBounds();
                 if (isMultiPass)
                 {
-                    int maxTilePixels = Math.Min(job.Plan.TileSize, job.Width) * Math.Min(job.Plan.TileSize, job.Height);
-                    EnsureOrbitStateCapacity(maxTilePixels);
+                    EnsureOrbitStateCapacity(MaxOpenTiles * GetStateRangeBytes(job, OrbitStateStrideBytes));
                     if (job.EnableAux)
-                        EnsureAuxOrbitStateCapacity(maxTilePixels);
+                        EnsureAuxOrbitStateCapacity(MaxOpenTiles * GetStateRangeBytes(job, AuxOrbitStateStrideBytes));
                 }
 
                 job.Surface = workSurface;
@@ -1145,6 +1184,7 @@ public sealed class MandelbrotCompute : IDisposable
 
             ComputeResourceLimits limits = ResourceLimits;
             long submitStart = Stopwatch.GetTimestamp();
+            double waitedBeforeMs = job.AccumulatedWaitMs;
 
             BindComputeResources(
                 job.Binding,
@@ -1162,7 +1202,19 @@ public sealed class MandelbrotCompute : IDisposable
             if (job.Reference != null)
                 BindReference(job);
 
-            if (isSinglePassMultiTile)
+            if (isMultiPass)
+            {
+                // The next passes need these results. Waiting for the next frame instead would leave the GPU idle.
+                while (job.CompletedPasses < job.Plan.TotalPasses &&
+                       SubmitTilePasses(job, limits) &&
+                       WaitForFence(job, job.InFlight[0].Fence, stepStart, targetBudgetMs))
+                {
+                    PollJobFences(job);
+                    if (Stopwatch.GetElapsedTime(stepStart).TotalMilliseconds >= targetBudgetMs)
+                        break;
+                }
+            }
+            else
             {
                 int batchCount = 0;
                 long batchWorkUnits = 0;
@@ -1170,12 +1222,12 @@ public sealed class MandelbrotCompute : IDisposable
                 long baseGlobalWorkUnits = GlobalOutstandingWorkUnits;
                 bool queryStarted = false;
 
-                while (!job.AllPassesSubmitted &&
+                while (!job.AllTilesStarted &&
                        inFlightTiles < maxInFlightTiles &&
                        batchCount < maxBatchTiles &&
                        (submittedThisStep == 0 || Stopwatch.GetElapsedTime(stepStart).TotalMilliseconds < targetBudgetMs))
                 {
-                    (int tileW, int tileH) = GetCurrentTileDimensions(job);
+                    (int tileW, int tileH) = GetTileDimensions(job, job.NextTileX, job.NextTileY);
                     long tileWorkUnits = CalculateDispatchWorkUnits(tileW, tileH, job.MaxIterations, job.Plan.Precision);
                     if (!ComputeResourceLimiter.CanSubmitDispatch(
                             baseGlobalDispatches + batchCount,
@@ -1189,7 +1241,7 @@ public sealed class MandelbrotCompute : IDisposable
                     if (!queryStarted)
                         queryStarted = _timerQueries?.Begin(job.JobId, GpuTimingCategory.Compute) ?? false;
 
-                    DispatchTileUniformsAndKernel(job, 0, job.MaxIterations);
+                    DispatchTile(job, job.NextTileX, job.NextTileY, 0, job.MaxIterations);
                     AdvanceTileCursor(job);
                     batchCount++;
                     batchWorkUnits += tileWorkUnits;
@@ -1204,62 +1256,16 @@ public sealed class MandelbrotCompute : IDisposable
                 {
                     nint fence = _gl.FenceSync(SyncCondition.SyncGpuCommandsComplete, (SyncBehaviorFlags)0);
                     _gl.Flush();
-                    job.InFlight.Add(new InFlightPass(fence, IsMultiPassTile: false, IsFinalPassOfTile: false, batchCount, batchWorkUnits));
-                }
-            }
-            else
-            {
-                while (!job.AllPassesSubmitted &&
-                       inFlightTiles < maxInFlightTiles &&
-                       (submittedThisStep == 0 || Stopwatch.GetElapsedTime(stepStart).TotalMilliseconds < targetBudgetMs))
-                {
-                    int passStart = job.CurrentPassIndex * job.Plan.IterationsPerPass;
-                    int passEnd = Math.Min(job.MaxIterations, passStart + job.Plan.IterationsPerPass);
-                    (int tileW, int tileH) = GetCurrentTileDimensions(job);
-                    long passWorkUnits = CalculateDispatchWorkUnits(tileW, tileH, Math.Max(1, passEnd - passStart), job.Plan.Precision);
-
-                    if (!ComputeResourceLimiter.CanSubmitDispatch(
-                            GlobalOutstandingDispatches,
-                            GlobalOutstandingWorkUnits,
-                            passWorkUnits,
-                            limits))
-                    {
-                        break;
-                    }
-
-                    if (isMultiPass)
-                    {
-                        ClearActiveCount();
-                        if (job.CurrentPassIndex > 0)
-                            _gl.MemoryBarrier(MemoryBarrierMask.ShaderStorageBarrierBit);
-                    }
-
-                    bool queryStarted = _timerQueries?.Begin(job.JobId, GpuTimingCategory.Compute) ?? false;
-                    DispatchTileUniformsAndKernel(job, passStart, passEnd);
-                    if (queryStarted)
-                        _timerQueries!.End();
-
-                    if (isMultiPass)
-                        _gl.MemoryBarrier(MemoryBarrierMask.ShaderStorageBarrierBit | MemoryBarrierMask.BufferUpdateBarrierBit);
-
-                    nint fence = _gl.FenceSync(SyncCondition.SyncGpuCommandsComplete, (SyncBehaviorFlags)0);
-                    _gl.Flush();
-                    bool isFinalPass = passEnd >= job.MaxIterations;
-                    job.InFlight.Add(new InFlightPass(fence, isMultiPass, isFinalPass, 1, passWorkUnits));
-
-                    if (!isMultiPass)
-                        AdvanceTileCursor(job);
-
-                    inFlightTiles++;
-                    submittedThisStep++;
+                    job.InFlight.Add(new InFlightPass(fence, IsMultiPass: false, batchCount, batchWorkUnits));
                 }
             }
 
-            job.AccumulatedSubmitMs += Stopwatch.GetElapsedTime(submitStart).TotalMilliseconds;
+            double waitedMs = job.AccumulatedWaitMs - waitedBeforeMs;
+            job.AccumulatedSubmitMs += Stopwatch.GetElapsedTime(submitStart).TotalMilliseconds - waitedMs;
         }
 
         bool jobCompleted = job.Surface != null &&
-                            job.AllPassesSubmitted &&
+                            job.AllTilesStarted &&
                             job.InFlight.Count == 0 &&
                             job.CompletedPasses >= job.Plan.TotalPasses;
         if (jobCompleted)
@@ -1318,99 +1324,60 @@ public sealed class MandelbrotCompute : IDisposable
         }
 
         ComputeProgress = Math.Clamp((float)job.CompletedPasses / Math.Max(job.Plan.TotalPasses, 1), 0f, 0.999f);
-        if (job.PreviewPublished)
+        if (job.PreviewFinished)
             ComputeProgress = Math.Max(ComputeProgress, 0.05f);
 
         RecordResourcePeaks();
         return null;
     }
 
-    private HeightFieldFrame? StepCoarsePreview(ComputeJobState job, CoarsePreviewPlan previewPlan)
+    /// <summary>
+    /// Renders the preview in bounded passes until it has something to show. The first pass is often too short
+    /// for a deep view, and publishing it then would replace the image on screen with an all-interior one.
+    /// </summary>
+    private HeightFieldFrame? StepCoarsePreview(ComputeJobState job, CoarsePreviewPlan previewPlan, long stepStart, double targetBudgetMs)
     {
-        if (!job.PreviewSubmitted)
+        bool complete = false;
+        while (!complete)
         {
-            long previewWorkUnits = CalculateDispatchWorkUnits(
-                previewPlan.Width,
-                previewPlan.Height,
-                previewPlan.MaxIterations,
-                previewPlan.Dispatch.Precision);
-
-            if (!ComputeResourceLimiter.CanSubmitDispatch(
-                    GlobalOutstandingDispatches,
-                    GlobalOutstandingWorkUnits,
-                    previewWorkUnits,
-                    ResourceLimits))
-            {
+            if (job.PreviewFence == 0 && !TrySubmitPreviewPass(job, previewPlan))
                 return null;
-            }
 
-            if (!TryAcquirePreviewSurface(previewPlan.Width, previewPlan.Height, job.EnableAux, out HeightFieldSurface? previewSurface) ||
-                previewSurface == null)
-            {
-                return null;
-            }
-
-            long submitStart = Stopwatch.GetTimestamp();
-            ComputeProgramBinding previewBinding = GetOrCreateProgram(job.FractalType, previewPlan.Dispatch.Precision, job.EnableAux);
-            previewSurface.ClearBounds();
-            job.PreviewSurface = previewSurface;
-            job.PreviewWorkUnits = previewWorkUnits;
-
-            BindComputeResources(
-                previewBinding,
-                previewSurface,
-                job.EnableAux,
-                persistOrbitState: false,
-                previewPlan.MaxIterations,
-                previewPlan.Dispatch.Precision,
-                job.XMin,
-                job.XMax,
-                job.YMin,
-                job.YMax,
-                job.JuliaX,
-                job.JuliaY);
-
-            if (job.Reference != null)
-                BindReference(job, previewBinding);
-
-            _gl.Uniform2(previewBinding.UTileOffset, 0, 0);
-            _gl.Uniform2(previewBinding.UTileMax, previewPlan.Width, previewPlan.Height);
-            _gl.Uniform1(previewBinding.UTileWidth, previewPlan.Width);
-            _gl.Uniform1(previewBinding.UPassStartIteration, 0);
-            _gl.Uniform1(previewBinding.UPassEndIteration, previewPlan.MaxIterations);
-
-            uint numGroupsX = (uint)((previewPlan.Width + WorkgroupSize - 1) / WorkgroupSize);
-            uint numGroupsY = (uint)((previewPlan.Height + WorkgroupSize - 1) / WorkgroupSize);
-
-            bool queryStarted = _timerQueries?.Begin(job.JobId, GpuTimingCategory.Compute) ?? false;
-            _gl.DispatchCompute(numGroupsX, numGroupsY, 1);
-            if (queryStarted)
-                _timerQueries!.End();
-
-            job.PreviewFence = _gl.FenceSync(SyncCondition.SyncGpuCommandsComplete, (SyncBehaviorFlags)0);
-            _gl.Flush();
-            job.PreviewSubmitted = true;
-            job.AccumulatedSubmitMs += Stopwatch.GetElapsedTime(submitStart).TotalMilliseconds;
-            return null;
-        }
-
-        if (job.PreviewFence != 0)
-        {
-            long waitStart = Stopwatch.GetTimestamp();
-            GLEnum status = _gl.ClientWaitSync(job.PreviewFence, (SyncObjectMask)0, 0);
-            job.AccumulatedWaitMs += Stopwatch.GetElapsedTime(waitStart).TotalMilliseconds;
-            if (status != GLEnum.AlreadySignaled && status != GLEnum.ConditionSatisfied)
+            // The first pass is usually enough. Waiting for it would keep the CPU and GPU from overlapping
+            // during navigation, so only the extra passes of a deep view wait within the frame budget.
+            bool extraPass = job.PreviewIteration > previewPlan.MaxIterations;
+            if (!WaitForFence(job, job.PreviewFence, stepStart, extraPass ? targetBudgetMs : 0.0))
                 return null;
 
             _gl.DeleteSync(job.PreviewFence);
             job.PreviewFence = 0;
+
+            uint activePixels = job.PreviewIteration < job.PreviewLimit ? ReadActiveCount() : 0u;
+            complete = activePixels == 0;
+            if (!complete)
+            {
+                double firstEscape = ReadFirstEscapeIteration(job.PreviewSurface!);
+                bool nearlyDone = activePixels * 10L <= (long)previewPlan.Width * previewPlan.Height;
+                bool timedOut = Stopwatch.GetElapsedTime(job.PreviewStarted).TotalMilliseconds >= PreviewTimeoutMs;
+                if (nearlyDone || job.PreviewIteration >= PreviewIterationMargin * firstEscape || (timedOut && double.IsFinite(firstEscape)))
+                {
+                    // One more pass without iterations stores the unfinished pixels as interior.
+                    job.PreviewLimit = job.PreviewIteration;
+                }
+                else if (timedOut)
+                {
+                    // Nothing has escaped yet. Keep the image on screen and go on with the full render.
+                    ReturnPreviewSurfaceToPool(job.PreviewSurface!);
+                    job.PreviewSurface = null;
+                    job.PreviewFinished = true;
+                    return null;
+                }
+            }
         }
 
-        HeightFieldSurface? surface = job.PreviewSurface;
+        HeightFieldSurface surface = job.PreviewSurface!;
         job.PreviewSurface = null;
-        job.PreviewPublished = true;
-        if (surface == null)
-            return null;
+        job.PreviewFinished = true;
 
         _gl.MemoryBarrier(
             MemoryBarrierMask.ShaderImageAccessBarrierBit |
@@ -1442,7 +1409,7 @@ public sealed class MandelbrotCompute : IDisposable
             CenterY = job.CenterY,
             Zoom = job.Zoom,
             ExactView = job.ExactView,
-            MaxIterations = previewPlan.MaxIterations,
+            MaxIterations = job.PreviewLimit,
             TextureHandle = surface.HeightTexture,
             AuxTextureHandle = surface.AuxTexture,
             BoundsBufferHandle = surface.BoundsBuffer,
@@ -1455,7 +1422,100 @@ public sealed class MandelbrotCompute : IDisposable
         return previewFrame;
     }
 
-    private unsafe bool PrepareReference(ComputeJobState job)
+    private bool TrySubmitPreviewPass(ComputeJobState job, CoarsePreviewPlan previewPlan)
+    {
+        ComputePrecision precision = previewPlan.Dispatch.Precision;
+        int passEnd = Math.Min(job.PreviewLimit, job.PreviewIteration + previewPlan.MaxIterations);
+        long workUnits = CalculateDispatchWorkUnits(previewPlan.Width, previewPlan.Height, passEnd - job.PreviewIteration, precision);
+        if (!ComputeResourceLimiter.CanSubmitDispatch(
+                GlobalOutstandingDispatches,
+                GlobalOutstandingWorkUnits,
+                workUnits,
+                ResourceLimits))
+        {
+            return false;
+        }
+
+        if (job.PreviewSurface == null)
+        {
+            if (!TryAcquirePreviewSurface(previewPlan.Width, previewPlan.Height, job.EnableAux, out HeightFieldSurface? acquired) || acquired == null)
+                return false;
+
+            acquired.ClearBounds();
+            int previewPixels = previewPlan.Width * previewPlan.Height;
+            EnsureOrbitStateCapacity(previewPixels * OrbitStateStrideBytes);
+            if (job.EnableAux)
+                EnsureAuxOrbitStateCapacity(previewPixels * AuxOrbitStateStrideBytes);
+            job.PreviewSurface = acquired;
+            job.PreviewStarted = Stopwatch.GetTimestamp();
+        }
+
+        long submitStart = Stopwatch.GetTimestamp();
+        ComputeProgramBinding binding = GetOrCreateProgram(job.FractalType, precision, job.EnableAux, job.ExtendedRange);
+        BindComputeResources(
+            binding,
+            job.PreviewSurface,
+            job.EnableAux,
+            persistOrbitState: true,
+            job.PreviewLimit,
+            precision,
+            job.XMin,
+            job.XMax,
+            job.YMin,
+            job.YMax,
+            job.JuliaX,
+            job.JuliaY);
+        if (job.Reference != null)
+            BindReference(job, binding);
+
+        _gl.Uniform2(binding.UTileOffset, 0, 0);
+        _gl.Uniform2(binding.UTileMax, previewPlan.Width, previewPlan.Height);
+        _gl.Uniform1(binding.UTileWidth, previewPlan.Width);
+        _gl.Uniform1(binding.UPassStartIteration, job.PreviewIteration);
+        _gl.Uniform1(binding.UPassEndIteration, passEnd);
+        ClearActiveCount();
+
+        uint numGroupsX = (uint)((previewPlan.Width + WorkgroupSize - 1) / WorkgroupSize);
+        uint numGroupsY = (uint)((previewPlan.Height + WorkgroupSize - 1) / WorkgroupSize);
+        bool queryStarted = _timerQueries?.Begin(job.JobId, GpuTimingCategory.Compute) ?? false;
+        _gl.DispatchCompute(numGroupsX, numGroupsY, 1);
+        if (queryStarted)
+            _timerQueries!.End();
+
+        _gl.MemoryBarrier(MemoryBarrierMask.ShaderStorageBarrierBit | MemoryBarrierMask.BufferUpdateBarrierBit);
+        job.PreviewFence = _gl.FenceSync(SyncCondition.SyncGpuCommandsComplete, (SyncBehaviorFlags)0);
+        _gl.Flush();
+        job.PreviewIteration = passEnd;
+        job.PreviewWorkUnits = workUnits;
+        job.AccumulatedSubmitMs += Stopwatch.GetElapsedTime(submitStart).TotalMilliseconds;
+        RecordResourcePeaks();
+        return true;
+    }
+
+    private bool WaitForFence(ComputeJobState job, nint fence, long stepStart, double targetBudgetMs)
+    {
+        long waitStart = Stopwatch.GetTimestamp();
+        double remainingMs = Math.Clamp(targetBudgetMs - Stopwatch.GetElapsedTime(stepStart).TotalMilliseconds, 0.0, 1000.0);
+        GLEnum status = _gl.ClientWaitSync(fence, (SyncObjectMask)0, (ulong)(remainingMs * 1e6));
+        job.AccumulatedWaitMs += Stopwatch.GetElapsedTime(waitStart).TotalMilliseconds;
+        return status is GLEnum.AlreadySignaled or GLEnum.ConditionSatisfied;
+    }
+
+    /// <summary>
+    /// Returns the smallest iteration at which a pixel has escaped, or infinity while none has.
+    /// </summary>
+    private unsafe double ReadFirstEscapeIteration(HeightFieldSurface surface)
+    {
+        uint minBits = uint.MaxValue;
+        _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, surface.BoundsBuffer);
+        _gl.GetBufferSubData(BufferTargetARB.ShaderStorageBuffer, 0, sizeof(uint), &minBits);
+        _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, 0);
+        return minBits == uint.MaxValue
+            ? double.PositiveInfinity
+            : Math.Pow(2.0, BitConverter.UInt32BitsToSingle(minBits)) - 1.0;
+    }
+
+    private unsafe bool PrepareReference(ComputeJobState job, double targetBudgetMs)
     {
         if (_referenceBufferJobId == job.JobId)
             return true;
@@ -1469,8 +1529,9 @@ public sealed class MandelbrotCompute : IDisposable
         if (LiveSurfaceBytes > ResourceLimits.MaxLiveSurfaceBytes - bytes)
             return false;
 
-        job.Reference ??= new PerturbationOrbit(job.ExactView!.Value, job.FractalType, job.JuliaX, job.JuliaY, job.MaxIterations);
-        if (!job.Reference.Advance())
+        job.Reference ??= new PerturbationOrbit(
+            job.ExactView!.Value, job.FractalType, job.JuliaX, job.JuliaY, job.MaxIterations, job.ExtendedRange);
+        if (!job.Reference.Advance(targetBudgetMs))
             return false;
 
         _referenceBuffer = _gl.GenBuffer();
@@ -1489,7 +1550,7 @@ public sealed class MandelbrotCompute : IDisposable
         DeepView view = job.ExactView!.Value;
         PerturbationOrbit reference = job.Reference!;
         _gl.BindBufferBase(BufferTargetARB.ShaderStorageBuffer, 6, _referenceBuffer);
-        _gl.Uniform1(binding.UViewScale, 2.0 / view.ZoomMantissa);
+        _gl.Uniform1(binding.UViewScale, Math.ScaleB(2.0 / view.ZoomMantissa, job.ExtendedRange ? 0 : -view.ZoomExponent));
         _gl.Uniform1(binding.UViewExponent, -view.ZoomExponent);
         _gl.Uniform1(binding.UPrimaryCount, reference.PrimaryCount);
         _gl.Uniform1(binding.USecondaryCount, reference.SecondaryCount);
@@ -1658,30 +1719,9 @@ public sealed class MandelbrotCompute : IDisposable
             _gl.DeleteSync(pass.Fence);
             job.InFlight.RemoveAt(0);
 
-            if (pass.IsMultiPassTile)
+            if (pass.IsMultiPass)
             {
-                if (pass.IsFinalPassOfTile)
-                {
-                    job.CompletedPasses += pass.PassCountSpan;
-                    AdvanceTileCursor(job);
-                }
-                else
-                {
-                    uint activePixels = ReadActiveCount();
-                    if (activePixels == 0)
-                    {
-                        int remainingInTile = job.Plan.PassesPerTile - job.CurrentPassIndex;
-                        job.CompletedPasses += remainingInTile;
-                        AdvanceTileCursor(job);
-                    }
-                    else
-                    {
-                        job.CompletedPasses += pass.PassCountSpan;
-                        job.CurrentPassIndex++;
-                        if (job.CurrentPassIndex >= job.Plan.PassesPerTile)
-                            AdvanceTileCursor(job);
-                    }
-                }
+                CompleteTilePasses(job);
             }
             else
             {
@@ -1690,16 +1730,124 @@ public sealed class MandelbrotCompute : IDisposable
         }
     }
 
-    private static (int TileWidth, int TileHeight) GetCurrentTileDimensions(ComputeJobState job) =>
-        (Math.Min(job.Plan.TileSize, job.Width - job.NextTileX),
-         Math.Min(job.Plan.TileSize, job.Height - job.NextTileY));
-
-    private void DispatchTileUniformsAndKernel(ComputeJobState job, int passStart, int passEnd)
+    /// <summary>
+    /// Submits the next pass of every open tile and opens new tiles while there is room. The passes are independent
+    /// of each other and run in parallel. Together they fill the GPU, which a single small tile cannot do.
+    /// </summary>
+    private bool SubmitTilePasses(ComputeJobState job, ComputeResourceLimits limits)
     {
-        (int tileW, int tileH) = GetCurrentTileDimensions(job);
+        int maxTiles = _retiredSurfaces.Count > 0 ? 2 : MaxOpenTiles;
+        int baseDispatches = GlobalOutstandingDispatches;
+        long baseWorkUnits = GlobalOutstandingWorkUnits;
+        int submitted = 0;
+        long submittedWorkUnits = 0;
+        bool queryStarted = false;
 
-        _gl.Uniform2(job.Binding.UTileOffset, job.NextTileX, job.NextTileY);
-        _gl.Uniform2(job.Binding.UTileMax, job.NextTileX + tileW, job.NextTileY + tileH);
+        // Makes the state from earlier passes visible and keeps the counters from being cleared too early.
+        _gl.MemoryBarrier(MemoryBarrierMask.ShaderStorageBarrierBit | MemoryBarrierMask.BufferUpdateBarrierBit);
+        ClearActiveCount();
+
+        for (int slot = 0; slot < MaxOpenTiles && submitted < maxTiles; slot++)
+        {
+            OpenTile? tile = job.OpenTiles[slot];
+            if (tile == null && job.AllTilesStarted)
+                continue;
+
+            tile ??= new OpenTile(job.NextTileX, job.NextTileY);
+            int passStart = tile.PassIndex * job.Plan.IterationsPerPass;
+            int passEnd = Math.Min(job.MaxIterations, passStart + job.Plan.IterationsPerPass);
+            (int tileW, int tileH) = GetTileDimensions(job, tile.X, tile.Y);
+            long workUnits = CalculateDispatchWorkUnits(tileW, tileH, passEnd - passStart, job.Plan.Precision);
+            if (!ComputeResourceLimiter.CanSubmitDispatch(baseDispatches + submitted, baseWorkUnits + submittedWorkUnits, workUnits, limits))
+                break;
+
+            if (job.OpenTiles[slot] == null)
+            {
+                job.OpenTiles[slot] = tile;
+                AdvanceTileCursor(job);
+            }
+
+            if (!queryStarted)
+                queryStarted = _timerQueries?.Begin(job.JobId, GpuTimingCategory.Compute) ?? false;
+
+            BindTileState(job, slot);
+            DispatchTile(job, tile.X, tile.Y, passStart, passEnd);
+            tile.InFlight = true;
+            submitted++;
+            submittedWorkUnits += workUnits;
+        }
+
+        if (queryStarted)
+            _timerQueries!.End();
+        if (submitted == 0)
+            return false;
+
+        _gl.MemoryBarrier(MemoryBarrierMask.ShaderStorageBarrierBit | MemoryBarrierMask.BufferUpdateBarrierBit);
+        nint fence = _gl.FenceSync(SyncCondition.SyncGpuCommandsComplete, (SyncBehaviorFlags)0);
+        _gl.Flush();
+        job.InFlight.Add(new InFlightPass(fence, IsMultiPass: true, submitted, submittedWorkUnits));
+        RecordResourcePeaks();
+        return true;
+    }
+
+    private unsafe void CompleteTilePasses(ComputeJobState job)
+    {
+        Span<uint> counters = stackalloc uint[ActiveCountBufferBytes / sizeof(uint)];
+        fixed (uint* ptr = counters)
+        {
+            _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, _ssboActiveCount);
+            _gl.GetBufferSubData(BufferTargetARB.ShaderStorageBuffer, 0, ActiveCountBufferBytes, ptr);
+            _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, 0);
+        }
+
+        for (int slot = 0; slot < MaxOpenTiles; slot++)
+        {
+            if (job.OpenTiles[slot] is not { InFlight: true } tile)
+                continue;
+
+            tile.InFlight = false;
+            uint activePixels = counters[slot * BufferRangeAlignment / sizeof(uint)];
+            if (activePixels == 0 || tile.PassIndex + 1 >= job.Plan.PassesPerTile)
+            {
+                job.CompletedPasses += job.Plan.PassesPerTile - tile.PassIndex;
+                job.OpenTiles[slot] = null;
+            }
+            else
+            {
+                job.CompletedPasses++;
+                tile.PassIndex++;
+            }
+        }
+    }
+
+    private static int GetStateRangeBytes(ComputeJobState job, int strideBytes)
+    {
+        int tilePixels = Math.Min(job.Plan.TileSize, job.Width) * Math.Min(job.Plan.TileSize, job.Height);
+        return (tilePixels * strideBytes + BufferRangeAlignment - 1) / BufferRangeAlignment * BufferRangeAlignment;
+    }
+
+    private void BindTileState(ComputeJobState job, int slot)
+    {
+        int orbitBytes = GetStateRangeBytes(job, OrbitStateStrideBytes);
+        _gl.BindBufferRange(BufferTargetARB.ShaderStorageBuffer, 2, _ssboOrbitState, slot * orbitBytes, (nuint)orbitBytes);
+        _gl.BindBufferRange(BufferTargetARB.ShaderStorageBuffer, 3, _ssboActiveCount, slot * BufferRangeAlignment, sizeof(uint));
+        if (job.EnableAux)
+        {
+            int auxBytes = GetStateRangeBytes(job, AuxOrbitStateStrideBytes);
+            _gl.BindBufferRange(BufferTargetARB.ShaderStorageBuffer, 5, _ssboAuxOrbitState, slot * auxBytes, (nuint)auxBytes);
+        }
+    }
+
+    private static (int TileWidth, int TileHeight) GetTileDimensions(ComputeJobState job, int tileX, int tileY) =>
+        (Math.Min(job.Plan.TileSize, job.Width - tileX),
+         Math.Min(job.Plan.TileSize, job.Height - tileY));
+
+    private void DispatchTile(ComputeJobState job, int tileX, int tileY, int passStart, int passEnd)
+    {
+        (int tileW, int tileH) = GetTileDimensions(job, tileX, tileY);
+
+        _gl.Uniform2(job.Binding.UTileOffset, tileX, tileY);
+        _gl.Uniform2(job.Binding.UTileMax, tileX + tileW, tileY + tileH);
         _gl.Uniform1(job.Binding.UTileWidth, tileW);
         _gl.Uniform1(job.Binding.UPassStartIteration, passStart);
         _gl.Uniform1(job.Binding.UPassEndIteration, passEnd);
@@ -1719,14 +1867,13 @@ public sealed class MandelbrotCompute : IDisposable
 
     private static void AdvanceTileCursor(ComputeJobState job)
     {
-        job.CurrentPassIndex = 0;
         job.NextTileX += job.Plan.TileSize;
         if (job.NextTileX >= job.Width)
         {
             job.NextTileX = 0;
             job.NextTileY += job.Plan.TileSize;
             if (job.NextTileY >= job.Height)
-                job.AllPassesSubmitted = true;
+                job.AllTilesStarted = true;
         }
     }
 
@@ -1956,35 +2103,33 @@ public sealed class MandelbrotCompute : IDisposable
         PeakGlobalOutstandingWorkUnits = Math.Max(PeakGlobalOutstandingWorkUnits, GlobalOutstandingWorkUnits);
     }
 
-    private unsafe void EnsureOrbitStateCapacity(int maxTilePixels)
+    private unsafe void EnsureOrbitStateCapacity(int requiredBytes)
     {
-        nuint requiredBytes = (nuint)Math.Max(1, maxTilePixels) * OrbitStateStrideBytes;
-        if (requiredBytes <= _orbitStateCapacityBytes)
+        if ((nuint)requiredBytes <= _orbitStateCapacityBytes)
             return;
 
         _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, _ssboOrbitState);
-        _gl.BufferData(BufferTargetARB.ShaderStorageBuffer, requiredBytes, null, BufferUsageARB.DynamicCopy);
+        _gl.BufferData(BufferTargetARB.ShaderStorageBuffer, (nuint)requiredBytes, null, BufferUsageARB.DynamicCopy);
         _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, 0);
-        _orbitStateCapacityBytes = requiredBytes;
+        _orbitStateCapacityBytes = (nuint)requiredBytes;
     }
 
-    private unsafe void EnsureAuxOrbitStateCapacity(int maxTilePixels)
+    private unsafe void EnsureAuxOrbitStateCapacity(int requiredBytes)
     {
-        nuint requiredBytes = (nuint)Math.Max(1, maxTilePixels) * AuxOrbitStateStrideBytes;
-        if (requiredBytes <= _auxOrbitStateCapacityBytes)
+        if ((nuint)requiredBytes <= _auxOrbitStateCapacityBytes)
             return;
 
         _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, _ssboAuxOrbitState);
-        _gl.BufferData(BufferTargetARB.ShaderStorageBuffer, requiredBytes, null, BufferUsageARB.DynamicCopy);
+        _gl.BufferData(BufferTargetARB.ShaderStorageBuffer, (nuint)requiredBytes, null, BufferUsageARB.DynamicCopy);
         _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, 0);
-        _auxOrbitStateCapacityBytes = requiredBytes;
+        _auxOrbitStateCapacityBytes = (nuint)requiredBytes;
     }
 
+    // Clears on the GPU. Writing from the CPU would wait for any dispatch that still uses the counters.
     private unsafe void ClearActiveCount()
     {
-        uint zero = 0u;
         _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, _ssboActiveCount);
-        _gl.BufferSubData(BufferTargetARB.ShaderStorageBuffer, 0, sizeof(uint), &zero);
+        _gl.ClearBufferSubData(BufferTargetARB.ShaderStorageBuffer, SizedInternalFormat.R32ui, 0, ActiveCountBufferBytes, PixelFormat.RedInteger, PixelType.UnsignedInt, null);
     }
 
     private unsafe uint ReadActiveCount()

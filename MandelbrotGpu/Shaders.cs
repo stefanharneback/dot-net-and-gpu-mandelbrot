@@ -858,10 +858,14 @@ void main()
     public static string BuildComputeShaderSource(FractalKind fractalKind, bool useF64) =>
         BuildComputeShaderSource(fractalKind, useF64 ? ComputePrecision.FP64 : ComputePrecision.FP32, enableAux: false);
 
-    public static string BuildComputeShaderSource(FractalKind fractalKind, ComputePrecision precision, bool enableAux = false)
+    /// <param name="extendedRange">Selects the perturbation kernel for zooms beyond the range of squared doubles.</param>
+    public static string BuildComputeShaderSource(FractalKind fractalKind, ComputePrecision precision, bool enableAux = false, bool extendedRange = false)
     {
         if (precision == ComputePrecision.Perturbation && PerturbationOrbit.Supports(fractalKind))
-            return $"#version 430 core\n#define ACTIVE_FRACTAL {(int)fractalKind}\n#define ENABLE_AUX 0\n{PerturbationShader.Source}\n";
+        {
+            return $"#version 430 core\n#define ACTIVE_FRACTAL {(int)fractalKind}\n#define ENABLE_AUX 0\n" +
+                   $"#define EXTENDED_RANGE {(extendedRange ? 1 : 0)}\n{PerturbationShader.Source}\n";
+        }
 
         string template = precision switch
         {

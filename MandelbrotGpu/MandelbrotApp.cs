@@ -1857,7 +1857,7 @@ public sealed class MandelbrotApp : IDisposable
         }
     }
 
-    private void StepRecomputeFractal(double frameBudgetMs = 12.0)
+    private void StepRecomputeFractal(double frameBudgetMs = MandelbrotCompute.DefaultFrameBudgetMs)
     {
         HeightFieldFrame? frame = _compute.StepCompute(frameBudgetMs);
         if (frame == null)
