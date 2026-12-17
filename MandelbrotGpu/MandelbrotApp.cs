@@ -427,7 +427,9 @@ public sealed class MandelbrotApp : IDisposable
         {
             bool alreadyComputingAux = _compute.HasPendingCompute && prevAux;
             _compute.EnableAuxiliaryFeatures = nextAux;
-            if (nextAux && _currentFrame is not { AuxTextureHandle: not 0 } && !alreadyComputingAux)
+            // Perturbation has no auxiliary data, so a new render would give the same image.
+            bool canProduceAux = _compute.ActivePrecision != ComputePrecision.Perturbation;
+            if (nextAux && canProduceAux && _currentFrame is not { AuxTextureHandle: not 0 } && !alreadyComputingAux)
                 MarkDirty(preservePreset: true);
         }
 
@@ -500,7 +502,12 @@ public sealed class MandelbrotApp : IDisposable
 
     public PrecisionMode CurrentPrecisionMode => _compute?.CurrentPrecisionMode ?? PrecisionMode.Auto;
 
-    public string CurrentPrecisionStatus => _currentFrame?.PrecisionMode ?? _compute?.PrecisionStatus ?? PrecisionMode.Auto.ToString();
+    // While a render is pending, the status belongs to the image on screen. A settled image uses the live status,
+    // because a visual setting can change it without a new render.
+    public string CurrentPrecisionStatus =>
+        _currentFrame is { } frame && (_needsRecompute || _compute.HasPendingCompute)
+            ? frame.PrecisionMode
+            : _compute?.PrecisionStatus ?? PrecisionMode.Auto.ToString();
 
     public PrecisionLimitStatus CurrentPrecisionLimit => _compute?.CurrentPrecisionLimit ??
         MandelbrotCompute.EvaluatePrecisionLimit(
@@ -1329,7 +1336,7 @@ public sealed class MandelbrotApp : IDisposable
         PerformanceMetrics metrics = _metricsTracker.Latest;
         _window.Title =
             $"{CurrentFractalName} 3D | {_fps:F0} FPS | {_performanceSettings.Profile} | Compute {_compute.Width} | Render {RenderMeshResolution} | " +
-            $"{(_currentFrame?.PrecisionMode ?? _compute.PrecisionStatus)} | First {metrics.FirstFrameLatencyMs:F1} ms | Done {metrics.CompletionLatencyMs:F1} ms | GPU {metrics.ComputeGpuMs:F2} ms{computeStatus}";
+            $"{CurrentPrecisionStatus} | First {metrics.FirstFrameLatencyMs:F1} ms | Done {metrics.CompletionLatencyMs:F1} ms | GPU {metrics.ComputeGpuMs:F2} ms{computeStatus}";
     }
 
     private void OnRender(double deltaTime)

@@ -211,6 +211,70 @@ public sealed class DeepZoomTests
         }
     }
 
+    [TestMethod]
+    [TestCategory("GPU")]
+    public void VisualSettingsDoNotRestartAFinishedPerturbationRender()
+    {
+        string path = Path.GetTempFileName();
+        string dispatchLog = $"{path}.dispatch.log";
+        try
+        {
+            BookmarkStore.Save(path, new ViewBookmark(1, "Deep edge", DateTime.UnixEpoch, FractalKind.Mandelbrot,
+                -2, 0, 1e45, 32, false, 1, 0, 0, 0,
+                PrecisionMode.Auto, 0, 0, 3, 0, 0, 0, true,
+                CenterXExact: "-2", CenterYExact: "0", ZoomExact: "1e45"));
+            GpuTestRunner.Run((gl, window, _) =>
+            {
+                using var app = new MandelbrotApp { BookmarkFilePathOverride = path, DispatchBreadcrumbPathOverride = dispatchLog };
+                app.InitializeHeadless(gl, window);
+                app.DispatchTestCommand(Key.F9);
+                ulong finished = PumpApp(app, 0).JobId;
+                Assert.AreEqual("AUTO: Perturbation", app.GetHudSnapshot().PrecisionStatus);
+
+                VisualSettings trap = VisualSettings.Default with { ColoringMode = ColoringMode.OrbitTrap };
+                foreach (VisualSettings settings in new[] { trap, trap with { LightAzimuthDegrees = 45f }, trap with { ToneMapping = ToneMappingMode.AcesFilmic } })
+                {
+                    app.SetVisualSettings(settings);
+                    app.StepHeadlessFrame(1.0 / 60);
+                    Assert.IsFalse(app.GetHudSnapshot().IsComputing);
+                    Assert.AreEqual(finished, app.CurrentDisplayedFrame!.JobId);
+                    StringAssert.Contains(app.GetHudSnapshot().PrecisionStatus, "basic coloring");
+                }
+
+                app.SetVisualSettings(VisualSettings.Default);
+                app.StepHeadlessFrame(1.0 / 60);
+                Assert.AreEqual("AUTO: Perturbation", app.GetHudSnapshot().PrecisionStatus);
+
+                // Other precisions can deliver the data and still need a new render.
+                app.DispatchTestCommand(Key.R);
+                PumpUntilSettled(app);
+                app.SetVisualSettings(trap);
+                PumpUntilSettled(app);
+                Assert.AreNotEqual(0u, app.CurrentDisplayedFrame!.AuxTextureHandle);
+                Assert.AreEqual(GLEnum.NoError, gl.GetError());
+            });
+        }
+        finally
+        {
+            File.Delete(path);
+            File.Delete(dispatchLog);
+        }
+    }
+
+    private static void PumpUntilSettled(MandelbrotApp app)
+    {
+        var timeout = Stopwatch.StartNew();
+        do
+        {
+            app.StepHeadlessFrame(1.0 / 60);
+            if (!app.GetHudSnapshot().IsComputing && app.CurrentDisplayedFrame is { IsComplete: true })
+                return;
+            Thread.Sleep(0);
+        } while (timeout.Elapsed < TimeSpan.FromSeconds(15));
+
+        throw new TimeoutException("App did not finish rendering.");
+    }
+
     private static HeightFieldFrame PumpApp(MandelbrotApp app, ulong previousId)
     {
         var timeout = Stopwatch.StartNew();
