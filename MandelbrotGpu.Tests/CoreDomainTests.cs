@@ -502,6 +502,10 @@ public sealed class CoreDomainTests
             File.WriteAllText(badPath, "{ not valid json !!!");
             Assert.AreEqual(0, BookmarkStore.LoadAll(badPath).Count);
 
+            // Saving must not replace a file that cannot be read
+            Assert.ThrowsException<InvalidDataException>(() => BookmarkStore.Save(badPath, sample));
+            Assert.AreEqual("{ not valid json !!!", File.ReadAllText(badPath));
+
             // Round-trip preserving non-default VisualSettings
             var customVisuals = new VisualSettings(
                 ColoringMode: ColoringMode.Combined,
@@ -527,6 +531,40 @@ public sealed class CoreDomainTests
         {
             if (Directory.Exists(tempDir))
                 Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public void BookmarkStore_UnreadableEntry_IsSkippedOnLoadAndKeptOnSave()
+    {
+        string path = Path.GetTempFileName();
+        try
+        {
+            ViewBookmark Create(string name) => new(
+                1, name, DateTime.UnixEpoch, FractalKind.Mandelbrot, -0.5, 0.0, 1.0, 256, false, 0.6f,
+                -0.8, 0.156, 0, PrecisionMode.Auto, 0f, 0f, 3f, 0f, 0f, 0f, true);
+
+            File.WriteAllText(path, $$"""
+                [
+                  {{BookmarkStore.Serialize(Create("First"))}},
+                  { "name": "From a newer version", "precisionMode": "SomethingNew", "addedLater": 12345678901234567890.5 },
+                  null,
+                  {{BookmarkStore.Serialize(Create("Second"))}}
+                ]
+                """);
+            CollectionAssert.AreEqual(new[] { "First", "Second" }, BookmarkStore.LoadAll(path).Select(b => b.Name).ToArray());
+
+            Assert.AreEqual(3, BookmarkStore.Save(path, Create("Third")));
+            CollectionAssert.AreEqual(new[] { "First", "Second", "Third" }, BookmarkStore.LoadAll(path).Select(b => b.Name).ToArray());
+
+            string saved = File.ReadAllText(path);
+            StringAssert.Contains(saved, "From a newer version");
+            StringAssert.Contains(saved, "SomethingNew");
+            StringAssert.Contains(saved, "12345678901234567890.5");
+        }
+        finally
+        {
+            File.Delete(path);
         }
     }
 

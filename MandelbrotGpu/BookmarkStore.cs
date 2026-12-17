@@ -1,5 +1,6 @@
 using System.IO;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 
 namespace MandelbrotGpu;
@@ -43,18 +44,14 @@ public static class BookmarkStore
         Converters = { new JsonStringEnumConverter() }
     };
 
+    /// <summary>
+    /// Returns the bookmarks that can be read. Unreadable entries are skipped here and kept by <see cref="Save"/>.
+    /// </summary>
     public static List<ViewBookmark> LoadAll(string filePath)
     {
-        if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
-            return [];
-
         try
         {
-            string json = File.ReadAllText(filePath);
-            if (string.IsNullOrWhiteSpace(json))
-                return [];
-
-            return JsonSerializer.Deserialize<List<ViewBookmark>>(json, SerializerOptions) ?? [];
+            return ReadBookmarks(ReadEntries(filePath));
         }
         catch
         {
@@ -62,6 +59,10 @@ public static class BookmarkStore
         }
     }
 
+    /// <summary>
+    /// Adds a bookmark without changing the entries that are already in the file.
+    /// Throws when the file is not a JSON array, so that its contents are never overwritten.
+    /// </summary>
     public static int Save(string filePath, ViewBookmark bookmark)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
@@ -71,14 +72,50 @@ public static class BookmarkStore
         if (!string.IsNullOrWhiteSpace(directory))
             Directory.CreateDirectory(directory);
 
-        List<ViewBookmark> existing = LoadAll(filePath);
-        existing.Add(bookmark);
+        JsonArray entries;
+        try
+        {
+            entries = ReadEntries(filePath);
+        }
+        catch (JsonException ex)
+        {
+            throw new InvalidDataException(
+                $"{Path.GetFileName(filePath)} is not valid and was left unchanged. Correct or move the file and save again.", ex);
+        }
 
-        string json = JsonSerializer.Serialize(existing, SerializerOptions);
+        entries.Add(JsonSerializer.SerializeToNode(bookmark, SerializerOptions));
         string tempPath = $"{filePath}.tmp";
-        File.WriteAllText(tempPath, json);
+        File.WriteAllText(tempPath, entries.ToJsonString(SerializerOptions));
         File.Move(tempPath, filePath, overwrite: true);
-        return existing.Count;
+        return ReadBookmarks(entries).Count;
+    }
+
+    private static JsonArray ReadEntries(string filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+            return [];
+
+        string json = File.ReadAllText(filePath);
+        if (string.IsNullOrWhiteSpace(json))
+            return [];
+
+        return JsonNode.Parse(json) switch
+        {
+            null => [],
+            JsonArray entries => entries,
+            _ => throw new JsonException("Expected an array of bookmarks.")
+        };
+    }
+
+    private static List<ViewBookmark> ReadBookmarks(JsonArray entries)
+    {
+        var bookmarks = new List<ViewBookmark>(entries.Count);
+        foreach (JsonNode? entry in entries)
+        {
+            if (entry != null && TryDeserialize(entry.ToJsonString(), out ViewBookmark? bookmark))
+                bookmarks.Add(bookmark!);
+        }
+        return bookmarks;
     }
 
     public static string Serialize(ViewBookmark bookmark)
