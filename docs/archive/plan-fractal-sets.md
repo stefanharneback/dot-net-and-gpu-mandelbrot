@@ -1,9 +1,11 @@
 # Plan
 
+> Archived plan from March 2026. See [testing](../TESTING.md) for the current suite.
+
 - Date: 2026-03-16
 - Work item (Feature/Story/Task): Selectable fractal families
 - Owner: Codex
-- Links: `docs/workflows/feature-requirements-fractal-sets.md`
+- [Original requirements](feature-requirements-fractal-sets.md)
 
 ## Goal
 - Generalize the Mandelbrot-only explorer into a multi-set explorer with minimal architectural churn and a clear runtime control surface.

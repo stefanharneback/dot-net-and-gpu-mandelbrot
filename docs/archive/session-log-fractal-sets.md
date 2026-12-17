@@ -1,5 +1,7 @@
 # Session Log
 
+> Archived session from March 2026. The follow-up ideas below have since been implemented. See [current status](../STATUS.md).
+
 - Date: 2026-03-16
 - Session duration: Single implementation session
 - Focus area: Multi-fractal runtime selection

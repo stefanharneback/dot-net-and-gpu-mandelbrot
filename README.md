@@ -1,162 +1,102 @@
 # GPU Fractal 3D Explorer
 
-A real-time, GPU-accelerated 3D fractal explorer built with **.NET 10**, **Silk.NET**, and **OpenGL 4.3 Compute Shaders**.
+Explore fractals as a 3D landscape or a flat 2D image. The Windows app uses .NET 10, Silk.NET and OpenGL 4.3 compute shaders.
 
 ![.NET 10](https://img.shields.io/badge/.NET-10.0-purple)
 ![OpenGL 4.3+](https://img.shields.io/badge/Compute-OpenGL%204.3%2B-green)
 ![Silk.NET](https://img.shields.io/badge/Windowing-Silk.NET%202.22.0-blue)
 
-## Features
+## Quick start
 
-- **5 Selectable Fractal Families** — Cycle live between Mandelbrot, Julia, Burning Ship, Tricorn, and Celtic views (`T`), each with 6 curated presets (`1..6`)
-- **Interactive Julia Constant (`c`)** — Jump directly from the active complex-plane center into the Julia set or cycle 6 curated seeds (`J`), edit `c` continuously (`Q`/`E`, `Z`/`X`, `Shift` = fine), or animate `c` along a smooth orbit (`Y`)
-- **Specialized OpenGL 4.3 Compute Shaders (FP32 / DF64 / FP64)** — Per-fractal compiled shaders with exact-equality Brent cycle detection (`zx == oldX && zy == oldY`) and Mandelbrot cardioid/period-2 rejection. Emulated **double-float (`DF64`)** speeds up deep zooms (~4x–8x faster than throttled consumer FP64) before automatically promoting to hardware FP64 near extreme zoom limits
-- **Isolated Two-Stage Coarse Preview & Bounded Scheduling** — Multi-pass heavy views render an isolated coarse preview (`<= 192 px`) first for instant visual feedback (`Preview -> Refining XX%`) while full-resolution `8`-aligned tiles and iteration passes run behind fences on separate surfaces
-- **Smooth Continuous Navigation, Click-to-Center & 2D Top-Down View** — Frame-time `WASD`/Arrow/`+-` navigation (`Shift` = fine), `Shift+LeftClick` to center, `Double-Click` to zoom in (`2.5x`), `Shift+RightClick` to zoom out (`0.5x`), and `Space` to toggle an aligned flat `2D Top-Down` orthographic view
-- **50M Iterations, Auto-Iterations & Precision Headroom Warnings** — Supports up to `50,000,000` iterations with `log2(1 + smoothIter)` scaling, unified Auto-Iterations (`U`), and live HUD warnings when approaching or reaching the IEEE-754 `double` limit (~`10¹³–10¹⁴x`)
-- **PNG Screenshots & Persistent Bookmarks** — Save full-framebuffer PNG captures paired with companion JSON state metadata (`F12`), plus save (`B`) and cycle (`F9` / `Shift+B`) persistent bookmarks (`bookmarks.json`)
-- **Asynchronous GPU Timer Metrics & Dual WPF HUD Windows** — Separates `Compute CPU submit`, `Compute CPU wait`, `Compute GPU exec`, `Draw CPU submit`, `Draw GPU exec`, `First-frame latency`, and `Completion latency` in lock-free `StatusHUD` and `SettingsHUD` windows
+**Using a release ZIP?** Extract the whole folder and run `MandelbrotGpu.exe`. See [distribution](DISTRIBUTION.md) for runtime and packaging details.
+
+**Building from source?** Run from the repository root in PowerShell.
+
+```powershell
+dotnet run --project MandelbrotGpu -c Release
+```
+
+Try `2` for Seahorse Valley, press `Space` to switch to 2D and double-click a detail to zoom in. Press `R` to return to the first preset of the active family. Use the left status panel to monitor rendering and the right settings panel to change the view.
 
 ## Requirements
 
-- Windows 10/11 (64-bit)
-- .NET 10 SDK
-- A GPU and driver supporting **OpenGL 4.3+** core profile with **`GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS >= 1`** (required by the terrain vertex shader for GPU min/max normalization)
+- Windows 10 or 11, 64-bit. Building requires the .NET 10 SDK.
+- A GPU and driver with OpenGL 4.3 Core or later and `GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS >= 1`. The terrain vertex shader uses GPU height bounds for normalization.
 
-> [!NOTE]
-> The `12 ms` per-frame compute loop budget is a **CPU scheduling target**, not a hard timeout guarantee—individual GPU pass execution time still depends on the GPU, driver, and [Windows GPU timeout detection and recovery (TDR)](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/timeout-detection-and-recovery).
+## Features
 
-## Quick Start
+- Explore Mandelbrot, Julia, Burning Ship, Tricorn and Celtic. Each family has six presets. Julia also has six seed constants, manual editing and animation.
+- Switch between an orbiting camera and a top-down view. A coarse preview can appear while the full-resolution tiles finish.
+- Choose from seven palettes, orbit-based coloring, tone mapping, soft shadows, metallic surfaces, water and a sky gradient. Try 2D supersampling, 3D anti-sparkle filtering or progressive anti-aliasing with up to 16 samples while idle.
+- Save views as bookmarks and export a PNG with a JSON description of the view. Watch first-frame and completion latency separately from GPU compute and draw time.
 
-Run the application:
+## Deep zoom and precision
 
-```powershell
-dotnet run --project MandelbrotGpu
-```
+Leave **Precision** on **Auto** for navigation. The renderer selects single precision (FP32), emulated double-float (DF64) or hardware double precision (FP64) based on pixel spacing. For Mandelbrot and Julia, Auto can switch to perturbation above `10¹²×` when FP64 loses headroom and always selects it from `10¹³×`.
 
-Run the build and all tests (includes hardware OpenGL 4.3 tests when a capable GPU is available; headless CI explicitly reports `[TestCategory("GPU")]` tests as skipped):
+| Mode | Behavior |
+| --- | --- |
+| FP32, DF64, FP64 | Up to 50,000,000 iterations. The status panel warns when pixel spacing approaches the precision limit. |
+| Perturbation | A high-precision CPU reference orbit lets the GPU resolve tiny differences between neighboring pixels. Rendering is capped at 262,144 iterations. Navigation supports a binary zoom exponent up to 65,536. |
+| Perturbation with orbit-based effects | The status panel reports basic coloring. Auxiliary coloring and distance-based height are unavailable on this path. |
+| Perturbation requested for Burning Ship, Tricorn or Celtic | The app reports an FP64 fallback. At extreme zoom these families can lose pixel detail. |
 
-```powershell
-dotnet test MandelbrotGpu.slnx -c Release
-```
-
-Run only the hardware-backed GPU tests locally (or set `MANDELBROTGPU_SKIP_GPU_TESTS=1` to skip them explicitly):
-
-```powershell
-dotnet test MandelbrotGpu.slnx -c Release --filter TestCategory=GPU --verbosity normal
-```
-
-### Release Build From Repo Root
-
-Publish a release build into the root `bin/` folder (gitignored):
-
-```bat
-build-release.cmd
-```
-
-Or directly via PowerShell (with Execution Policy bypass if scripts are restricted):
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\build-release.ps1
-```
-
-For sharing a self-contained folder with others, see [`DISTRIBUTION.md`](DISTRIBUTION.md).
+At high zoom, displayed center values can look unchanged after a small pan. Bookmarks and capture metadata retain extra precision in `centerXExact`, `centerYExact` and `zoomExact`. Older bookmarks still load. The [desktop check](docs/TESTING.md#desktop-check) includes an example at `10⁴⁵×`.
 
 ## Controls
 
 ### Mouse
-| Action | Control |
-|--------|---------|
-| Orbit / Rotate camera (3D mode) | Left mouse drag |
-| Pan camera | Middle mouse drag |
-| Zoom camera (or fractal zoom in 2D mode) | Scroll wheel |
-| Center on clicked point | `Shift + Left Click` |
-| Center & zoom in (`2.5x`) | Double Left Click |
-| Center & zoom out (`0.5x`) | `Shift + Right Click` |
 
-### Keyboard — Fractal Navigation & Iterations
-| Action | Key |
-|--------|-----|
-| Pan fractal continuously | `W`/`A`/`S`/`D` or Arrow keys (`Shift` = fine) |
-| Zoom fractal continuously | `+`/`-` or numpad `+`/`-` (`Shift` = fine) |
-| Toggle 2D Top-Down orthographic view | `Space` |
-| Increase / Decrease iterations | `I` / `K` |
-| Toggle Auto-Iterations | `U` |
-| Adjust height scale | `PageUp` / `PageDown` |
-| Cycle fractal set | `T` |
-| Jump to Julia `c` from center / cycle Julia seeds | `J` |
-| Edit Julia `c` real / imaginary (or animate `c`) | `Q`/`E`, `Z`/`X` (`Shift` = fine) / `Y` |
-| Curated presets (active fractal) | `1` .. `6` |
-| Reset to preset 1 | `R` |
+| Control | Action |
+| --- | --- |
+| Left drag / middle drag | Orbit in 3D / pan the camera |
+| Wheel | Zoom the 3D camera or change fractal zoom in 2D |
+| `Shift` + left click | Center on the clicked point |
+| Double left click | Center and zoom in 2.5× |
+| `Shift` + right click | Center and zoom out to 0.5× |
 
-### Display, Capture & Utility
-| Action | Key |
-|--------|-----|
-| Save PNG screenshot + JSON metadata | `F12` |
-| Save view bookmark / Cycle bookmarks | `B` / `F9` (or `Shift+B`) |
-| Cycle color palette | `C` |
-| Toggle wireframe | `F` |
-| Cycle manual resolution tier | `G` |
-| Cycle precision mode (`Auto` / `FP32` / `DF64` / `FP64`) | `M` |
-| Cycle performance profile | `N` |
-| Toggle shading mode | `L` |
-| Toggle adaptive resolution | `O` |
-| Toggle VSync | `V` |
-| Focus HUD windows | `H` |
-| Print runtime & GL state dump | `P` |
-| Exit | `Esc` |
+### Navigation and iterations
 
-## Architecture
+| Key | Action |
+| --- | --- |
+| `W` `A` `S` `D` or arrows | Pan the fractal. Hold `Shift` for fine control. |
+| `+` / `-`, including the numeric keypad | Zoom the fractal. Hold `Shift` for fine control. |
+| `Space` | Toggle 2D and 3D |
+| `T` | Cycle families and load the first preset |
+| `1` through `6` / `R` | Select a preset / reset to preset 1 |
+| `J` | Jump to Julia using the current center or cycle Julia seeds |
+| `Q` / `E`, `Z` / `X` | Adjust the real and imaginary parts of the Julia constant. Hold `Shift` for fine control. |
+| `Y` | Toggle Julia animation |
+| `I` / `K`, `U` | Increase / decrease iterations, toggle auto-iterations |
+| `PageUp` / `PageDown` | Adjust height scale |
 
-```
-dot-net-and-gpu-mandelbrot/
-├── .github/workflows/
-│   ├── ci.yml                 # Windows CI build, test, and publish pipeline
-│   └── release.yml            # Tag/dispatch self-contained win-x64 ZIP + GitHub Release
-├── MandelbrotGpu.slnx         # Solution file covering app + tests
-├── CONTRIBUTING.md            # Development, shader safety, and release workflow
-├── DISTRIBUTION.md            # Self-contained distribution guide
-├── MandelbrotGpu/
-│   ├── Program.cs             # Entry point + fatal error handling
-│   ├── MandelbrotApp.cs       # Main loop, continuous input, picking, capture & HUDs
-│   ├── MandelbrotCompute.cs   # FP32/DF64/FP64 dispatch, coarse preview, fences & pools
-│   ├── IterationPolicy.cs     # View, preset, Julia c, bookmark & Auto-Iterations state
-│   ├── TerrainRayPicker.cs    # Depth unprojection and complex-plane ray intersection
-│   ├── BookmarkStore.cs       # Persistent JSON view bookmark serializer
-│   ├── ScreenshotExporter.cs  # Top-down PNG capture + companion JSON metadata writer
-│   ├── GpuTimerQueryPool.cs   # Asynchronous GL_TIME_ELAPSED query pool
-│   ├── Shaders.cs             # GLSL 430 compute (FP32/DF64/FP64) + terrain/grid shaders
-│   ├── HeightFieldRenderer.cs # GPU-cached terrain mesh buffers + palette/frame rendering
-│   ├── HeightFieldFrame.cs    # Published frame handles, preview flag, metadata & progress
-│   ├── TerrainGridCache.cs    # Builds XY terrain grids and index buffers
-│   ├── FractalDefinition.cs   # Fractal definitions, Julia seed presets, and presets
-│   ├── HotkeyBindings.cs      # Shared hotkey constants, console legend, and WPF->Silk map
-│   ├── HudWindowBase.cs       # Shared WPF HUD styling, layout, and warning brushes
-│   ├── HudSnapshot.cs         # Immutable thread-safe snapshot for HUD windows
-│   ├── StatusHUD.cs           # Live status, precision warnings, notifications & metrics
-│   ├── SettingsHUD.cs         # Adjustable settings and controls legend HUD
-│   ├── PerformanceProfile.cs  # Profiles, shading modes, and resolution tiers
-│   ├── PerformanceMetrics.cs  # Separated CPU/GPU metrics + AsyncMetricsTracker
-│   ├── Camera.cs              # 3D orbital camera + aligned 2D Top-Down orthographic view
-│   ├── ColorPalette.cs        # Palette generators and cycle settings
-│   ├── AppCommand.cs          # Queued HUD/window input command
-│   ├── AppDiagnostics.cs      # Fatal error logs and GPU dispatch breadcrumbs
-│   └── ARCHITECTURE.md        # Detailed GPU/CPU pipeline overview
-└── MandelbrotGpu.Tests/       # Deterministic CPU reference, unit tests, and GPU hardware suite
+### Display, capture and utilities
+
+| Key | Action |
+| --- | --- |
+| `M` | Cycle Auto, ForceFP32, ForceDF64, ForceFP64 and Perturbation |
+| `N` | Cycle Latency, Balanced, Quality and Screenshot profiles |
+| `G` / `O` | Cycle manual resolution / toggle adaptive resolution |
+| `C` / `F` | Cycle palette / toggle wireframe |
+| `L` | Cycle Simplified, Full and SoftAO shading |
+| `V` / `H` | Toggle VSync / focus the status and settings windows |
+| `B` / `F9` or `Shift+B` | Save a bookmark / cycle saved views, newest first |
+| `F12` | Save a PNG and JSON metadata |
+| `Shift+F12` | Render at up to 2× and downsample to the original dimensions. Falls back to native capture when needed. |
+| `P` / `Esc` | Print runtime and OpenGL state / exit |
+
+The app writes `bookmarks.json` and `screenshots/` in its working directory. Allow the chosen view to finish rendering before exporting.
+
+## Development
+
+From the repository root, run the full suite or publish a local framework-dependent build to `bin/`.
+
+```powershell
+dotnet test MandelbrotGpu.slnx -c Release
+.\build-release.cmd
 ```
 
-## Technology Stack
+Check the skipped count on machines without a suitable OpenGL context. The [testing guide](docs/TESTING.md) covers GPU-only tests, CPU-only runs, desktop verification and benchmarks.
 
-| Component | Technology |
-|-----------|-----------|
-| Runtime | .NET 10 (`net10.0-windows` + WPF) |
-| Windowing & OpenGL | Silk.NET 2.22.0 (`Windowing`, `Input`, `OpenGL`, `Maths`) |
-| GPU Compute & Rendering | GLSL 430 Core (compute + terrain) & 330 Core (grid overlay) |
-| Testing | MSTest (`Microsoft.NET.Test.Sdk` + `MSTest`) + hidden-window OpenGL 4.3 GPU suite |
-| Math | `System.Numerics` |
-
-## Workflow Docs
-
-- Development workflow & shader checklist: [`CONTRIBUTING.md`](CONTRIBUTING.md)
-- Detailed architecture notes: [`MandelbrotGpu/ARCHITECTURE.md`](MandelbrotGpu/ARCHITECTURE.md)
-- Feature design & session logs: [`docs/workflows/`](docs/workflows)
+- [Documentation index and source map](docs/INDEX.md) · [Current handoff](docs/STATUS.md) · [Roadmap](docs/ROADMAP.md)
+- [Contributing](CONTRIBUTING.md) · [Shared agent instructions](AGENTS.md) · [Architecture](MandelbrotGpu/ARCHITECTURE.md)

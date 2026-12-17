@@ -1,57 +1,34 @@
-# Contributing & Development Workflow
+# Contributing to GPU Fractal 3D Explorer
 
-This repository targets **.NET 10 (`net10.0-windows`)** on Windows with **Silk.NET / OpenGL 4.3+** and **WPF** HUD windows.
+Use Windows, the .NET 10 SDK and the PowerShell commands in [Testing](docs/TESTING.md). The app uses Windows Presentation Foundation (WPF), Silk.NET and OpenGL 4.3. See [requirements](README.md#requirements) for hardware support.
 
-## Local Build, Test & Publish
+## Before editing
 
-From the repository root:
+- Check the [current handoff](docs/STATUS.md) when continuing a task. Find the relevant implementation and test classes in the [file map](docs/INDEX.md#file-map).
+- Define the expected behavior and verification before changing a public interface or saved format. Keep older bookmarks and existing controls working.
+- Keep shared agent instructions in [AGENTS.md](AGENTS.md). [CLAUDE.md](CLAUDE.md) imports them. Keep machine-specific paths, credentials and client preferences out of project instructions.
 
-```powershell
-# Restore, build, and run all tests (unit + hardware OpenGL 4.3 tests)
-dotnet restore MandelbrotGpu.slnx
-dotnet build MandelbrotGpu.slnx -c Release --no-restore
-dotnet test MandelbrotGpu.slnx -c Release --no-build --verbosity normal
+## Verification by change
 
-# Run only hardware-backed GPU tests locally
-dotnet test MandelbrotGpu.slnx -c Release --no-build --filter TestCategory=GPU --verbosity normal
+| Change | Checks |
+| --- | --- |
+| Documentation | [Check links, anchors, commands and whitespace](docs/TESTING.md#documentation-checks). |
+| Domain logic, navigation or bookmarks | Run matching [focused checks](docs/TESTING.md#focused-checks), including legacy and exact round trips where relevant. |
+| Controls or rendering | Verify both Windows panels and the [interactive app](docs/TESTING.md#desktop-check) in 2D and 3D. Update the [controls](README.md#controls) for shortcut changes. |
+| Compute or shader code | Follow the GPU checklist below. Compare [matched runs](docs/TESTING.md#performance-comparison) for performance changes. |
+| Publishing | Check [distribution](DISTRIBUTION.md) and the [release workflow](.github/workflows/release.yml). |
 
-# Run hardware-independent tests only (same skip behavior as headless CI)
-$env:MANDELBROTGPU_SKIP_GPU_TESTS='1'
-dotnet test MandelbrotGpu.slnx -c Release --no-build --verbosity normal
-Remove-Item Env:MANDELBROTGPU_SKIP_GPU_TESTS
+## GPU and shader checklist
 
-# Run the interactive app
-dotnet run --project MandelbrotGpu -c Release
+1. Build Release and run the [full suite](docs/TESTING.md#build-and-test) with a hardware context. Verify the GPU tests actually ran. Record any gaps.
+2. Check [shader invariants](MandelbrotGpu.Tests/ShaderInvariantTests.cs) and [hardware behavior](MandelbrotGpu.Tests/GpuHardwareTests.cs) for changed paths. Include partial tiles, split passes, previews, cancellation and memory accounting where applicable.
+3. For `DeepView`, `PerturbationOrbit`, `PerturbationShader` or precision selection, include [DeepZoomTests](MandelbrotGpu.Tests/DeepZoomTests.cs). Check unsupported families and auxiliary effects against the [documented fallback](MandelbrotGpu/ARCHITECTURE.md#perturbation-for-mandelbrot-and-julia).
+4. Perform the [desktop check](docs/TESTING.md#desktop-check) for shader, renderer and application changes. Record the device, driver and observed result.
 
-# Publish Release binaries into root ./bin/ (gitignored)
-build-release.cmd
-# or:
-powershell -NoProfile -ExecutionPolicy Bypass -File .\build-release.ps1
-```
+## Commits and handoffs
 
-## Commit & Branch Conventions
+Use focused commits with an English Conventional Commit prefix such as `feat`, `fix`, `perf`, `test`, `docs` or `chore`. Follow [.editorconfig](.editorconfig) and [.gitattributes](.gitattributes) for encoding and line endings.
 
-- Keep commits focused and use Conventional Commit prefixes:
-  - `feat:` new user-facing capability
-  - `fix:` bug fix or crash/stability fix
-  - `perf:` compute, shader, or rendering performance improvement
-  - `test:` unit tests or test infrastructure
-  - `docs:` README, architecture, workflow, or distribution docs
-  - `chore:` repository hygiene, build scripts, CI, or config
-- **Never commit** `.log` files (`error.log`, `last-dispatch.log`, etc.), captures (`screenshots/`, `bookmarks.json`), or build/staging outputs (`bin/`, `obj/`, `TestResults/`, `release-staging/`).
-- Keep line endings consistent via `.gitattributes` and `.editorconfig` (LF for `.cs`/`.md`/`.csproj`/`.slnx`/`.yml`, CRLF for `.ps1`/`.cmd`/`.bat`).
+Keep logs, raw benchmark data, captures, `bookmarks.json`, `bin/`, `obj/`, `TestResults/` and `release-staging/` out of Git. Check untracked files for new source and tests before sharing a revision.
 
-## GPU & Shader Change Checklist
-
-GitHub Actions (`windows-latest`) verifies compilation, hardware-independent unit tests, and Release publishing in `ci.yml` (and packages tagged `v*` self-contained `win-x64` ZIP archives in `release.yml`), **explicitly skipping `[TestCategory("GPU")]` tests when no OpenGL 4.3 hardware context is available**. Whenever you modify `Shaders.cs`, `MandelbrotCompute.cs`, `HeightFieldRenderer.cs`, or `MandelbrotApp.cs`:
-
-1. Verify `dotnet test MandelbrotGpu.slnx -c Release` passes locally with a hardware GPU (`ShaderInvariantTests` checks uniform `barrier()` control flow, `precise`/`fma` DF64 arithmetic, exact cycle equality, and terrain shader invariants; `GpuHardwareTests` validates all 5 fractal families in FP32/DF64/FP64, coarse preview isolation, non-aligned grids, split vs. unsplit passes, and surface isolation against `CpuFractalReference`).
-2. Perform a live interactive GPU smoke test on Windows covering:
-   - Default **Mandelbrot** overview (`Latency` profile)
-   - **Preset 6 (`Atomic Filigree`)** in FP64 (`M` / zoom deep)
-   - **Auto-Iterations (`U`)** and **Quality / Screenshot** profiles (`N`)
-   - Rapid pan/zoom cancellation, resolution tier changes (`G` / `O`), both WPF HUD windows, and clean exit (`Esc`) with no warnings in `error.log` or `last-dispatch.log`.
-
-## Feature Planning Artifacts
-
-For multi-step features or architectural changes, optionally record design notes and session outcomes under `docs/workflows/`.
+For a requested handoff, update [STATUS.md](docs/STATUS.md). Link detailed evidence separately. Put proposals in the [roadmap](docs/ROADMAP.md) and completed plans in the [archive](docs/archive/). Update the [index](docs/INDEX.md) when document paths change.

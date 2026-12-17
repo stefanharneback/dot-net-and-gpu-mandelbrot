@@ -1,5 +1,7 @@
 # Feature Requirements
 
+> Archived scope from March 2026. See the [current feature list](../../README.md#features) for subsequent additions.
+
 ## Metadata
 - Feature ID: FRACTAL-SETS-001
 - Title: Selectable fractal families in the 3D explorer

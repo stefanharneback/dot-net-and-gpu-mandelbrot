@@ -1,34 +1,31 @@
-# Distributing Fractal Explorer
+# Distributing GPU Fractal 3D Explorer
 
-The most reliable way to share this application is as a **Self-Contained Folder**. While a single `.exe` is convenient, it often fails with high-performance graphics libraries (Silk.NET/OpenGL) because the native drivers (`glfw3.dll`) cannot be extracted and loaded fast enough from inside the bundle.
+## Run a downloaded release
 
-## 1. Build the Stable Package
-Run this command in your terminal from the `MandelbrotGpu` folder:
+1. Use 64-bit Windows 10 or 11 and an OpenGL 4.3 Core driver with `GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS >= 1`.
+2. If a `.sha256` file accompanies the ZIP, compare its first field with the SHA-256 hash of the downloaded archive. In PowerShell, `Get-FileHash -LiteralPath $zipPath -Algorithm SHA256` reads the file at `$zipPath`.
+3. Extract the entire ZIP into a new writable folder. Keep the executable, libraries and runtime files together. Run `MandelbrotGpu.exe`. The self-contained package includes the .NET runtime.
+
+The app writes `bookmarks.json` and `screenshots/` in its working directory. Preserve those files when upgrading. See [controls](README.md#controls) for navigation and export.
+
+## Choose a build
+
+Run from the repository root with the .NET 10 SDK.
+
+| Purpose | Command or workflow | Output |
+| --- | --- | --- |
+| Local build for a machine with the .NET 10 Desktop Runtime | `.\build-release.cmd` | Framework-dependent app in `bin/` |
+| Share a complete Windows x64 folder | PowerShell command below | Self-contained app in `MandelbrotGpu/bin/publish/` |
+| Publish a versioned archive | [Release workflow](.github/workflows/release.yml) | ZIP and SHA-256 checksum |
 
 ```powershell
-dotnet publish -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false --output ./bin/publish
+dotnet publish MandelbrotGpu/MandelbrotGpu.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false -o .\MandelbrotGpu\bin\publish
 ```
 
-### What this command does:
-- `-c Release`: Optimizes the code for maximum speed.
-- `-r win-x64`: Targets 64-bit Windows.
-- `--self-contained true`: Includes the .NET 10 runtime.
-- `-p:PublishSingleFile=false`: **This is key.** Keeping the files separate ensures the GPU drivers and native libraries load instantly and correctly.
-- `--output ./bin/publish`: Puts the release in the gitignored `bin` folder.
+Use a fresh output folder to avoid mixing builds. If that path is already in use, choose a new output directory with `-o`. For a manual ZIP, include the contents of the publish folder, `README.md` and `DISTRIBUTION.md`. Exclude personal bookmarks, screenshots and logs. Verify the extracted copy launches.
 
-## 2. How to Share (The "Zip" Method)
-1. Go to the `MandelbrotGpu/bin/publish` folder.
-2. Select all files, right-click, and **Compress to ZIP file**.
-3. Send this ZIP to your friends.
-4. They just need to **Extract All** and run the `MandelbrotGpu.exe` inside the folder.
+## Automated packaging
 
-## 3. Automated GitHub Releases
-Tagging a commit (e.g., `git tag v1.0.0 && git push origin v1.0.0`) or manually triggering the **Release** GitHub Actions workflow (`workflow_dispatch`) builds, tests, packages a self-contained `MandelbrotGpu-<version>-win-x64.zip` folder archive with a `.sha256` checksum, uploads it as a workflow artifact, and publishes a GitHub Release for `v*` tags.
+The Release workflow restores, builds and tests the solution, publishes a self-contained folder, adds the two guides and uploads `MandelbrotGpu-<version>-win-x64.zip` with its `.sha256` file. A manual run on a branch uses `ci-<run number>`. The GitHub Release step runs only for a `v*` tag ref.
 
-## 4. Requirements for your Friends
-- **OS**: Windows 10/11 (64-bit).
-- **GPU**: Must support **OpenGL 4.3** Core Profile with **`GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS >= 1`** (Standard on most desktop/laptop GPUs from the last 10 years).
-- **Drivers**: They should have up-to-date GPU drivers installed.
-
-## Why avoid the single `.exe`?
-Standalone single-file executables in .NET have to "unzip" themselves to a temporary folder on the user's hard drive every time they run. Many Antivirus programs block this behavior, and it often fails to find the Silk.NET windowing drivers. The "Folder + Zip" approach is the industry standard for distributing PC games and high-performance graphics apps.
+The [CI workflow](.github/workflows/ci.yml) publishes a framework-dependent build. See [testing](docs/TESTING.md) to check local GPU coverage before distribution.
