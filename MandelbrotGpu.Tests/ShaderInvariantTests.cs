@@ -16,6 +16,8 @@ public sealed class ShaderInvariantTests
                 foreach (bool enableAux in new[] { false, true })
                 {
                     string source = Shaders.BuildComputeShaderSource(kind, precision, enableAux);
+                    bool perturbation = precision == ComputePrecision.Perturbation && PerturbationOrbit.Supports(kind);
+                    bool shaderHasAux = enableAux && !perturbation;
 
                     Assert.IsTrue(
                         source.StartsWith("#version 430 core", StringComparison.Ordinal),
@@ -26,7 +28,7 @@ public sealed class ShaderInvariantTests
                         $"Shader for {kind} ({precision}, aux={enableAux}) must define ACTIVE_FRACTAL.");
 
                     Assert.IsTrue(
-                        source.Contains($"#define ENABLE_AUX {(enableAux ? 1 : 0)}", StringComparison.Ordinal));
+                        source.Contains($"#define ENABLE_AUX {(shaderHasAux ? 1 : 0)}", StringComparison.Ordinal));
 
                     int mainIndex = source.IndexOf("void main()", StringComparison.Ordinal);
                     Assert.IsTrue(mainIndex >= 0, $"Shader for {kind} ({precision}) must contain void main().");
@@ -50,7 +52,7 @@ public sealed class ShaderInvariantTests
                     Assert.IsTrue(source.Contains("ActiveCountBuffer", StringComparison.Ordinal));
                     Assert.IsTrue(source.Contains("log2(1.0 + smoothIter)", StringComparison.Ordinal));
 
-                    if (enableAux)
+                    if (shaderHasAux)
                     {
                         Assert.IsTrue(source.Contains("uAuxImage", StringComparison.Ordinal));
                         Assert.IsTrue(source.Contains("AuxOrbitStateBuffer", StringComparison.Ordinal));
@@ -59,7 +61,14 @@ public sealed class ShaderInvariantTests
                         Assert.IsTrue(source.Contains("storeAuxInterior(", StringComparison.Ordinal));
                     }
 
-                    if (precision == ComputePrecision.DF64)
+                    if (perturbation)
+                    {
+                        Assert.IsTrue(source.Contains("ReferenceOrbitBuffer", StringComparison.Ordinal));
+                        Assert.IsTrue(source.Contains("MinMaxBuffer", StringComparison.Ordinal));
+                        Assert.IsTrue(source.Contains("uViewExponent", StringComparison.Ordinal));
+                        Assert.IsTrue(source.Contains("smallerNorm(actual, glitchThreshold)", StringComparison.Ordinal));
+                    }
+                    else if (precision == ComputePrecision.DF64)
                     {
                         Assert.IsTrue(source.Contains("precise", StringComparison.Ordinal));
                         Assert.IsTrue(source.Contains("fma(", StringComparison.Ordinal));

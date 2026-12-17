@@ -32,6 +32,8 @@ public sealed class HeightFieldFrame
 
     public double Zoom { get; init; }
 
+    internal DeepView? ExactView { get; init; }
+
     public int MaxIterations { get; init; }
 
     public float[]? Data { get; }

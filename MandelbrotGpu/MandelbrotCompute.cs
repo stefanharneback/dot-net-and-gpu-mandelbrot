@@ -8,14 +8,16 @@ public enum PrecisionMode
     Auto,
     ForceFP32,
     ForceDF64,
-    ForceFP64
+    ForceFP64,
+    ForcePerturbation
 }
 
 public enum ComputePrecision
 {
     FP32,
     DF64,
-    FP64
+    FP64,
+    Perturbation
 }
 
 public enum PrecisionWarningLevel
@@ -84,7 +86,12 @@ public sealed class MandelbrotCompute : IDisposable
         int UJuliaC,
         int UJuliaCX,
         int UJuliaCY,
-        int ULog2PixelStep);
+        int ULog2PixelStep,
+        int UViewScale,
+        int UViewExponent,
+        int UPrimaryCount,
+        int USecondaryCount,
+        int UReferenceStride);
 
     private readonly record struct InFlightPass(
         nint Fence,
@@ -118,7 +125,8 @@ public sealed class MandelbrotCompute : IDisposable
         double YMax,
         DispatchPlan Plan,
         CoarsePreviewPlan? PreviewPlan,
-        long AllocatedBefore);
+        long AllocatedBefore,
+        DeepView? ExactView);
 
     private sealed unsafe class HeightFieldSurface : IDisposable
     {
@@ -229,6 +237,8 @@ public sealed class MandelbrotCompute : IDisposable
         public required double YMax { get; init; }
         public required double JuliaX { get; init; }
         public required double JuliaY { get; init; }
+        public DeepView? ExactView { get; init; }
+        public PerturbationOrbit? Reference { get; set; }
         public CoarsePreviewPlan? PreviewPlan { get; init; }
         public HeightFieldSurface? PreviewSurface { get; set; }
         public bool PreviewSubmitted { get; set; }
@@ -257,14 +267,33 @@ public sealed class MandelbrotCompute : IDisposable
     public int LastPassesPerTile { get; private set; }
     public ComputePrecision LastDispatchPrecision { get; private set; }
     public bool LastDispatchUsedF64 => LastDispatchPrecision == ComputePrecision.FP64;
-    public ComputePrecision ActivePrecision => ResolvePrecision(Width, Height, CenterX, CenterY, Zoom, CurrentPrecisionMode);
-    public PrecisionLimitStatus CurrentPrecisionLimit => EvaluatePrecisionLimit(Width, Height, CenterX, CenterY, Zoom, ActivePrecision);
+    private ComputePrecision RequestedPrecision => ResolvePrecision(Width, Height, CenterX, CenterY, Zoom, CurrentPrecisionMode);
+    public ComputePrecision ActivePrecision => ResolveSupportedPrecision(RequestedPrecision);
+    public PrecisionLimitStatus CurrentPrecisionLimit
+    {
+        get
+        {
+            ComputePrecision requested = RequestedPrecision;
+            ComputePrecision active = ResolveSupportedPrecision(requested);
+            if (requested != active)
+                return new(PrecisionWarningLevel.Reached, "Perturbation unavailable for this fractal. Using FP64.", 0);
+            if (active == ComputePrecision.Perturbation && ExactView is { ZoomExponent: DeepView.MaxZoomExponent })
+                return new(PrecisionWarningLevel.Reached, "Maximum supported zoom reached.", 0);
+            return EvaluatePrecisionLimit(Width, Height, CenterX, CenterY, Zoom, active);
+        }
+    }
+
+    private ComputePrecision ResolveSupportedPrecision(ComputePrecision requested) =>
+        requested == ComputePrecision.Perturbation && !PerturbationOrbit.Supports(FractalType)
+            ? ComputePrecision.FP64
+            : requested;
     public HeightFieldFrame? PublishedFrame { get; private set; }
 
     public FractalKind FractalType { get; set; } = FractalKind.Mandelbrot;
     public double CenterX { get; set; } = -0.5;
     public double CenterY { get; set; } = 0.0;
     public double Zoom { get; set; } = 1.0;
+    internal DeepView? ExactView { get; set; }
     public int MaxIterations { get; set; } = 256;
     public double JuliaConstantX { get; set; } = -0.8;
     public double JuliaConstantY { get; set; } = 0.156;
@@ -272,7 +301,9 @@ public sealed class MandelbrotCompute : IDisposable
     public int Height { get; private set; }
     internal long MaxPassWorkUnits { get; set; } = DefaultMaxPassWorkUnits;
 
-    public string PrecisionStatus => CurrentPrecisionMode switch
+    public string PrecisionStatus => RequestedPrecision == ComputePrecision.Perturbation
+        ? DescribePerturbation()
+        : CurrentPrecisionMode switch
     {
         PrecisionMode.ForceFP32 => "FORCED FP32 (Fast)",
         PrecisionMode.ForceDF64 => "FORCED DF64 (Fast Deep)",
@@ -284,6 +315,17 @@ public sealed class MandelbrotCompute : IDisposable
             _ => "AUTO: FP64 (Precise)"
         }
     };
+
+    private string DescribePerturbation()
+    {
+        if (ActivePrecision != ComputePrecision.Perturbation)
+            return "FP64 fallback: perturbation unavailable for this fractal";
+
+        string prefix = CurrentPrecisionMode == PrecisionMode.Auto ? "AUTO" : "FORCED";
+        string auxiliary = EnableAuxiliaryFeatures ? " (basic coloring)" : "";
+        string iterations = MaxIterations > PerturbationOrbit.MaxIterations ? $" (max {PerturbationOrbit.MaxIterations:N0} iterations)" : "";
+        return $"{prefix}: Perturbation{auxiliary}{iterations}";
+    }
 
     internal static (float Hi, float Lo) SplitDouble(double value)
     {
@@ -308,12 +350,18 @@ public sealed class MandelbrotCompute : IDisposable
                 return ComputePrecision.DF64;
             case PrecisionMode.ForceFP64:
                 return ComputePrecision.FP64;
+            case PrecisionMode.ForcePerturbation:
+                return ComputePrecision.Perturbation;
         }
 
         if (!double.IsFinite(zoom) || zoom <= 0.0 || !double.IsFinite(centerX) || !double.IsFinite(centerY))
             return ComputePrecision.FP64;
 
         ComputeAxisBounds(width, height, centerX, centerY, zoom, out double xMin, out double xMax, out double yMin, out double yMax, out double stepX, out double stepY);
+
+        if (zoom >= 1e13 || (zoom > 1e12 &&
+            Math.Min(GetAxisRatioF64(xMin, xMax, stepX), GetAxisRatioF64(yMin, yMax, stepY)) <= 4.0))
+            return ComputePrecision.Perturbation;
 
         if (CanAxisStepUseF32(xMin, xMax, stepX) && CanAxisStepUseF32(yMin, yMax, stepY))
             return ComputePrecision.FP32;
@@ -341,6 +389,9 @@ public sealed class MandelbrotCompute : IDisposable
         double zoom,
         ComputePrecision activePrecision)
     {
+        if (activePrecision == ComputePrecision.Perturbation)
+            return new PrecisionLimitStatus(PrecisionWarningLevel.None, "Extended-exponent perturbation", double.MaxValue);
+
         if (!double.IsFinite(zoom) || zoom <= 0.0 || !double.IsFinite(centerX) || !double.IsFinite(centerY))
             return new PrecisionLimitStatus(PrecisionWarningLevel.Reached, "FP64 limit reached — pixel stepping expected", 0.0);
 
@@ -478,7 +529,7 @@ public sealed class MandelbrotCompute : IDisposable
     {
         get
         {
-            long total = 0;
+            long total = _referenceBufferBytes;
             if (_publishedSurface is { Disposed: false })
                 total += CalculateSurfaceBytes(_publishedSurface);
             if (_activeJob?.Surface is { Disposed: false } workSurface)
@@ -565,6 +616,9 @@ public sealed class MandelbrotCompute : IDisposable
     private readonly uint _ssboActiveCount;
     private nuint _orbitStateCapacityBytes;
     private nuint _auxOrbitStateCapacityBytes;
+    private uint _referenceBuffer;
+    private long _referenceBufferBytes;
+    private ulong _referenceBufferJobId;
 
     internal uint LastDispatchedProgramHandle { get; private set; }
     internal ulong ActiveJobId => _activeJob?.JobId ?? _pendingRequest?.JobId ?? 0;
@@ -659,7 +713,12 @@ public sealed class MandelbrotCompute : IDisposable
             _gl.GetUniformLocation(handle, "uJuliaC"),
             _gl.GetUniformLocation(handle, "uJuliaCX"),
             _gl.GetUniformLocation(handle, "uJuliaCY"),
-            _gl.GetUniformLocation(handle, "uLog2PixelStep"));
+            _gl.GetUniformLocation(handle, "uLog2PixelStep"),
+            _gl.GetUniformLocation(handle, "uViewScale"),
+            _gl.GetUniformLocation(handle, "uViewExponent"),
+            _gl.GetUniformLocation(handle, "uPrimaryCount"),
+            _gl.GetUniformLocation(handle, "uSecondaryCount"),
+            _gl.GetUniformLocation(handle, "uReferenceStride"));
 
         _programs[key] = binding;
         return binding;
@@ -696,8 +755,15 @@ public sealed class MandelbrotCompute : IDisposable
     /// <summary>
     /// Computes a TDR-safe dispatch plan, bounding work per pass in both space (tiles) and iterations (passes).
     /// </summary>
-    public DispatchPlan PlanDispatch() =>
-        CalculateDispatchPlan(Width, Height, MaxIterations, CenterX, CenterY, Zoom, CurrentPrecisionMode, MaxPassWorkUnits);
+    public DispatchPlan PlanDispatch()
+    {
+        ComputePrecision precision = ActivePrecision;
+        return CalculateDispatchPlan(Width, Height, GetDispatchIterations(precision), precision, MaxPassWorkUnits);
+    }
+
+    private int GetDispatchIterations(ComputePrecision precision) => precision == ComputePrecision.Perturbation
+        ? Math.Clamp(MaxIterations, 1, PerturbationOrbit.MaxIterations)
+        : Math.Max(MaxIterations, 1);
 
     internal static DispatchPlan CalculateDispatchPlan(
         int width,
@@ -712,6 +778,7 @@ public sealed class MandelbrotCompute : IDisposable
     {
         ComputePrecision.FP32 => 1L,
         ComputePrecision.DF64 => 8L,
+        ComputePrecision.Perturbation => 1024L,
         _ => 64L
     };
 
@@ -726,10 +793,11 @@ public sealed class MandelbrotCompute : IDisposable
         double centerY,
         double zoom,
         PrecisionMode precisionMode,
-        long maxPassWorkUnits = DefaultMaxPassWorkUnits)
-    {
-        ComputePrecision precision = ResolvePrecision(width, height, centerX, centerY, zoom, precisionMode);
+        long maxPassWorkUnits = DefaultMaxPassWorkUnits) =>
+        CalculateDispatchPlan(width, height, maxIterations, ResolvePrecision(width, height, centerX, centerY, zoom, precisionMode), maxPassWorkUnits);
 
+    private static DispatchPlan CalculateDispatchPlan(int width, int height, int maxIterations, ComputePrecision precision, long maxPassWorkUnits)
+    {
         long precisionWeight = GetPrecisionWeight(precision);
         int iterations = Math.Max(maxIterations, 1);
         int maxDimension = Math.Max(Math.Max(width, height), 1);
@@ -796,7 +864,8 @@ public sealed class MandelbrotCompute : IDisposable
             return null;
 
         int maxDim = Math.Max(width, height);
-        double scale = Math.Min(1.0, 192.0 / maxDim);
+        int previewLimit = fullPlan.Precision == ComputePrecision.Perturbation ? 128 : 192;
+        double scale = Math.Min(1.0, (double)previewLimit / maxDim);
         int prevW = Math.Clamp(((int)Math.Round(width * scale) / WorkgroupSize) * WorkgroupSize, 64, 192);
         int prevH = Math.Clamp(((int)Math.Round(height * scale) / WorkgroupSize) * WorkgroupSize, 64, 192);
 
@@ -828,11 +897,24 @@ public sealed class MandelbrotCompute : IDisposable
     /// </summary>
     public ulong BeginCompute()
     {
-        bool enableAux = EnableAuxiliaryFeatures;
+        ComputePrecision requested = RequestedPrecision;
+        ComputePrecision precision = ResolveSupportedPrecision(requested);
+        bool perturbation = precision == ComputePrecision.Perturbation;
+        if (perturbation && ExactView == null &&
+            (!double.IsFinite(CenterX) || !double.IsFinite(CenterY) || !double.IsFinite(Zoom) || Zoom <= 0))
+            throw new InvalidOperationException("Perturbation requires a finite center and positive zoom.");
+
+        bool enableAux = EnableAuxiliaryFeatures && !perturbation;
+        int iterations = GetDispatchIterations(precision);
         ComputeResourceLimits limits = ResourceLimits;
-        DispatchPlan plan = PlanDispatch();
+        if (perturbation)
+            limits = limits with { MaxLiveSurfaceBytes = limits.MaxLiveSurfaceBytes - PerturbationOrbit.CalculateBufferBytes(iterations, FractalType) };
+        DispatchPlan plan = CalculateDispatchPlan(Width, Height, iterations, precision, MaxPassWorkUnits);
+        PrecisionMode previewMode = requested == ComputePrecision.Perturbation
+            ? (perturbation ? PrecisionMode.ForcePerturbation : PrecisionMode.ForceFP64)
+            : CurrentPrecisionMode;
         CoarsePreviewPlan? previewPlan = EnableCoarsePreview
-            ? PlanCoarsePreview(Width, Height, MaxIterations, CenterX, CenterY, Zoom, CurrentPrecisionMode, plan, MaxPassWorkUnits)
+            ? PlanCoarsePreview(Width, Height, iterations, CenterX, CenterY, Zoom, previewMode, plan, MaxPassWorkUnits)
             : null;
 
         long fullBytes = ComputeResourceLimiter.CalculateSurfaceBytes(Width, Height, enableAux);
@@ -870,7 +952,7 @@ public sealed class MandelbrotCompute : IDisposable
             jobId,
             Width,
             Height,
-            Math.Max(MaxIterations, 1),
+            iterations,
             CenterX,
             CenterY,
             Zoom,
@@ -885,7 +967,8 @@ public sealed class MandelbrotCompute : IDisposable
             CenterY + rangeY,
             plan,
             previewPlan,
-            GC.GetTotalAllocatedBytes(false));
+            GC.GetTotalAllocatedBytes(false),
+            ExactView ?? (perturbation ? DeepView.FromDouble(CenterX, CenterY, Zoom) : null));
 
         LastTileSize = plan.TileSize;
         LastTileCount = plan.TileCount;
@@ -955,7 +1038,8 @@ public sealed class MandelbrotCompute : IDisposable
             JuliaX = request.JuliaX,
             JuliaY = request.JuliaY,
             PreviewPlan = request.PreviewPlan,
-            AllocatedBefore = request.AllocatedBefore
+            AllocatedBefore = request.AllocatedBefore,
+            ExactView = request.ExactView
         };
 
         LastTileSize = request.Plan.TileSize;
@@ -976,6 +1060,8 @@ public sealed class MandelbrotCompute : IDisposable
     public HeightFieldFrame? StepCompute(double targetBudgetMs = 12.0)
     {
         ReclaimRetiredSurfaces();
+        if (_referenceBuffer != 0 && _referenceBufferJobId != _activeJob?.JobId && GlobalOutstandingDispatches == 0)
+            ReleaseReferenceBuffer();
 
         if (_activeJob == null && _pendingRequest.HasValue)
             TryActivatePendingRequest();
@@ -989,6 +1075,12 @@ public sealed class MandelbrotCompute : IDisposable
         }
 
         long stepStart = Stopwatch.GetTimestamp();
+
+        if (job.Plan.Precision == ComputePrecision.Perturbation && !PrepareReference(job))
+        {
+            RecordResourcePeaks();
+            return null;
+        }
 
         if (job.PreviewPlan is { } previewPlan && !job.PreviewPublished)
         {
@@ -1067,6 +1159,8 @@ public sealed class MandelbrotCompute : IDisposable
                 job.YMax,
                 job.JuliaX,
                 job.JuliaY);
+            if (job.Reference != null)
+                BindReference(job);
 
             if (isSinglePassMultiTile)
             {
@@ -1171,6 +1265,8 @@ public sealed class MandelbrotCompute : IDisposable
         if (jobCompleted)
         {
             HeightFieldSurface completedSurface = job.Surface!;
+            if (_referenceBufferJobId == job.JobId)
+                ReleaseReferenceBuffer();
             long barrierStart = Stopwatch.GetTimestamp();
             _gl.MemoryBarrier(
                 MemoryBarrierMask.ShaderImageAccessBarrierBit |
@@ -1207,6 +1303,7 @@ public sealed class MandelbrotCompute : IDisposable
                 CenterX = job.CenterX,
                 CenterY = job.CenterY,
                 Zoom = job.Zoom,
+                ExactView = job.ExactView,
                 MaxIterations = job.MaxIterations,
                 TextureHandle = completedSurface.HeightTexture,
                 AuxTextureHandle = completedSurface.AuxTexture,
@@ -1272,6 +1369,9 @@ public sealed class MandelbrotCompute : IDisposable
                 job.YMax,
                 job.JuliaX,
                 job.JuliaY);
+
+            if (job.Reference != null)
+                BindReference(job, previewBinding);
 
             _gl.Uniform2(previewBinding.UTileOffset, 0, 0);
             _gl.Uniform2(previewBinding.UTileMax, previewPlan.Width, previewPlan.Height);
@@ -1341,6 +1441,7 @@ public sealed class MandelbrotCompute : IDisposable
             CenterX = job.CenterX,
             CenterY = job.CenterY,
             Zoom = job.Zoom,
+            ExactView = job.ExactView,
             MaxIterations = previewPlan.MaxIterations,
             TextureHandle = surface.HeightTexture,
             AuxTextureHandle = surface.AuxTexture,
@@ -1352,6 +1453,56 @@ public sealed class MandelbrotCompute : IDisposable
 
         PublishedFrame = previewFrame;
         return previewFrame;
+    }
+
+    private unsafe bool PrepareReference(ComputeJobState job)
+    {
+        if (_referenceBufferJobId == job.JobId)
+            return true;
+
+        // A superseded dispatch may still read the shared buffer until its fence signals.
+        if (_referenceBuffer != 0)
+            return false;
+
+        long bytes = PerturbationOrbit.CalculateBufferBytes(job.MaxIterations, job.FractalType);
+        TrimIdleSurfaces(bytes);
+        if (LiveSurfaceBytes > ResourceLimits.MaxLiveSurfaceBytes - bytes)
+            return false;
+
+        job.Reference ??= new PerturbationOrbit(job.ExactView!.Value, job.FractalType, job.JuliaX, job.JuliaY, job.MaxIterations);
+        if (!job.Reference.Advance())
+            return false;
+
+        _referenceBuffer = _gl.GenBuffer();
+        _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, _referenceBuffer);
+        fixed (ReferenceSample* samples = job.Reference.Samples)
+            _gl.BufferData(BufferTargetARB.ShaderStorageBuffer, (nuint)bytes, samples, BufferUsageARB.StaticDraw);
+        _referenceBufferBytes = bytes;
+        _referenceBufferJobId = job.JobId;
+        job.Reference.ReleaseSamples();
+        return true;
+    }
+
+    private void BindReference(ComputeJobState job, ComputeProgramBinding? previewBinding = null)
+    {
+        ComputeProgramBinding binding = previewBinding ?? job.Binding;
+        DeepView view = job.ExactView!.Value;
+        PerturbationOrbit reference = job.Reference!;
+        _gl.BindBufferBase(BufferTargetARB.ShaderStorageBuffer, 6, _referenceBuffer);
+        _gl.Uniform1(binding.UViewScale, 2.0 / view.ZoomMantissa);
+        _gl.Uniform1(binding.UViewExponent, -view.ZoomExponent);
+        _gl.Uniform1(binding.UPrimaryCount, reference.PrimaryCount);
+        _gl.Uniform1(binding.USecondaryCount, reference.SecondaryCount);
+        _gl.Uniform1(binding.UReferenceStride, reference.Stride);
+    }
+
+    private void ReleaseReferenceBuffer()
+    {
+        if (_referenceBuffer != 0)
+            _gl.DeleteBuffer(_referenceBuffer);
+        _referenceBuffer = 0;
+        _referenceBufferBytes = 0;
+        _referenceBufferJobId = 0;
     }
 
     private void BindComputeResources(
@@ -1420,6 +1571,9 @@ public sealed class MandelbrotCompute : IDisposable
     {
         switch (precision)
         {
+            case ComputePrecision.Perturbation:
+                break;
+
             case ComputePrecision.FP32:
                 _gl.Uniform1(binding.UXMin, (float)xMin);
                 _gl.Uniform1(binding.UYMin, (float)yMin);
@@ -1848,6 +2002,7 @@ public sealed class MandelbrotCompute : IDisposable
             return;
 
         _disposed = true;
+        ReleaseReferenceBuffer();
 
         if (_activeJob != null)
         {

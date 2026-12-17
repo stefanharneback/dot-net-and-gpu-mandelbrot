@@ -33,11 +33,18 @@ internal sealed class IterationController
 
     public FractalDefinition CurrentFractal => _definitions[FractalIndex];
 
-    public double CenterX { get; set; }
+    private double _centerX;
+    private double _centerY;
+    private double _zoom;
+    public DeepView? ExactView { get; private set; }
 
-    public double CenterY { get; set; }
-
-    public double Zoom { get; set; }
+    public double CenterX { get => _centerX; set { _centerX = value; ExactView = null; } }
+    public double CenterY { get => _centerY; set { _centerY = value; ExactView = null; } }
+    public double Zoom { get => _zoom; set { _zoom = value; ExactView = null; } }
+    public string? ExactZoomLabel => ExactView?.ZoomLabel;
+    public string? ExactCenterLabel => ExactView is { } view
+        ? $"({view.ApproximateX:G17}, {view.ApproximateY:G17}) [binary precision {view.FractionBits} bits]"
+        : null;
 
     public int MaxIterations { get; private set; }
 
@@ -57,11 +64,27 @@ internal sealed class IterationController
 
     public static int CalculateAutoIterations(double zoom, int baseIterations)
     {
+        return CalculateAutoIterationsFromLog(Math.Log10(Math.Max(1.0, zoom)), baseIterations);
+    }
+
+    private static int CalculateAutoIterationsFromLog(double logZoom, int baseIterations)
+    {
         int minIterations = Math.Clamp(baseIterations, 64, MaxIterationLimit);
-        double logZoom = Math.Max(0.0, Math.Log10(Math.Max(1.0, zoom)));
-        int scaled = baseIterations + (int)Math.Round(180.0 * Math.Pow(logZoom, 1.85));
+        int scaled = (int)Math.Min(MaxIterationLimit, baseIterations + Math.Round(180.0 * Math.Pow(Math.Max(0, logZoom), 1.85)));
         int rounded = ((scaled + 31) / 32) * 32;
         return Math.Clamp(rounded, minIterations, MaxIterationLimit);
+    }
+
+    private int AutoIterationsForView() => ExactView is { } view
+        ? CalculateAutoIterationsFromLog(view.Log10Zoom, CurrentFractal.DefaultIterations)
+        : CalculateAutoIterations(Zoom, CurrentFractal.DefaultIterations);
+
+    private void SetExactView(DeepView view)
+    {
+        ExactView = view;
+        _centerX = view.ApproximateX;
+        _centerY = view.ApproximateY;
+        _zoom = view.ApproximateZoom;
     }
 
     public bool ApplyPreset(int presetIndex)
@@ -182,24 +205,35 @@ internal sealed class IterationController
 
     public void Pan(double deltaX, double deltaY)
     {
-        CenterX += deltaX / Zoom;
-        CenterY += deltaY / Zoom;
+        if (ExactView.HasValue || Zoom >= DeepView.NavigationThreshold)
+            SetExactView((ExactView ?? DeepView.FromDouble(CenterX, CenterY, Zoom)).Pan(deltaX, deltaY));
+        else
+        {
+            CenterX += deltaX / Zoom;
+            CenterY += deltaY / Zoom;
+        }
         PresetIndex = null;
     }
 
     public void ZoomBy(double factor)
     {
-        Zoom *= factor;
+        if (!double.IsFinite(factor) || factor <= 0.0)
+            return;
+
+        if (ExactView.HasValue || Zoom * factor >= DeepView.NavigationThreshold)
+            SetExactView((ExactView ?? DeepView.FromDouble(CenterX, CenterY, Zoom)).ZoomBy(factor));
+        else if (Zoom * factor > 0.0)
+            Zoom *= factor;
         PresetIndex = null;
         if (AutoIterationsEnabled)
-            MaxIterations = CalculateAutoIterations(Zoom, CurrentFractal.DefaultIterations);
+            MaxIterations = AutoIterationsForView();
     }
 
     public void ToggleAutoIterations()
     {
         AutoIterationsEnabled = !AutoIterationsEnabled;
         if (AutoIterationsEnabled)
-            MaxIterations = CalculateAutoIterations(Zoom, CurrentFractal.DefaultIterations);
+            MaxIterations = AutoIterationsForView();
     }
 
     public bool SetAutoIterationsEnabled(bool enabled)
@@ -209,7 +243,7 @@ internal sealed class IterationController
 
         AutoIterationsEnabled = enabled;
         if (enabled)
-            MaxIterations = CalculateAutoIterations(Zoom, CurrentFractal.DefaultIterations);
+            MaxIterations = AutoIterationsForView();
         return true;
     }
 
@@ -289,13 +323,15 @@ internal sealed class IterationController
         Zoom = double.IsFinite(bookmark.Zoom) && bookmark.Zoom > 0.0
             ? bookmark.Zoom
             : CurrentFractal.DefaultZoom;
+        if (DeepView.TryParse(bookmark.CenterXExact, bookmark.CenterYExact, bookmark.ZoomExact, out DeepView exact))
+            SetExactView(exact);
         HeightScale = float.IsFinite(bookmark.HeightScale)
             ? Math.Clamp(bookmark.HeightScale, 0.05f, 3.0f)
             : CurrentFractal.DefaultHeightScale;
 
         AutoIterationsEnabled = bookmark.AutoIterationsEnabled;
         MaxIterations = AutoIterationsEnabled
-            ? CalculateAutoIterations(Zoom, CurrentFractal.DefaultIterations)
+            ? AutoIterationsForView()
             : Math.Clamp(bookmark.MaxIterations, MinIterationLimit, MaxIterationLimit);
 
         JuliaConstantX = double.IsFinite(bookmark.JuliaConstantX)
@@ -317,11 +353,17 @@ internal sealed class IterationController
         CenterX = fractalX;
         CenterY = fractalY;
         if (double.IsFinite(zoomFactor) && zoomFactor > 0.0 && Math.Abs(zoomFactor - 1.0) > 1e-12)
-            Zoom *= zoomFactor;
+            ZoomBy(zoomFactor);
 
         PresetIndex = null;
         if (AutoIterationsEnabled)
-            MaxIterations = CalculateAutoIterations(Zoom, CurrentFractal.DefaultIterations);
+            MaxIterations = AutoIterationsForView();
+    }
+
+    internal void CenterOn(DeepView view, double zoomFactor)
+    {
+        SetExactView(view);
+        ZoomBy(zoomFactor);
     }
 
     /// <summary>

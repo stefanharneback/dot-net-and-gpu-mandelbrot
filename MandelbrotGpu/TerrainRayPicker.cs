@@ -7,6 +7,16 @@ namespace MandelbrotGpu;
 /// </summary>
 public static class TerrainRayPicker
 {
+    internal static bool TryMapWorldXZToFractal(Vector3 worldPos, int width, int height, DeepView view, out DeepView point)
+    {
+        point = view;
+        if (!TryMapWorldXZToFractal(worldPos, width, height, 0, 0, 1, out double offsetX, out double offsetY))
+            return false;
+
+        point = view.Pan(offsetX, offsetY);
+        return true;
+    }
+
     public static bool TryUnprojectNdc(
         float ndcX,
         float ndcY,

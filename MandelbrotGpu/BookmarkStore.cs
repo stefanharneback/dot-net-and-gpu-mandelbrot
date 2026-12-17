@@ -29,7 +29,10 @@ public sealed record ViewBookmark(
     float? OrbitTargetX = null,
     float? OrbitTargetY = null,
     float? OrbitTargetZ = null,
-    VisualSettings? VisualSettings = null);
+    VisualSettings? VisualSettings = null,
+    string? CenterXExact = null,
+    string? CenterYExact = null,
+    string? ZoomExact = null);
 
 public static class BookmarkStore
 {

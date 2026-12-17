@@ -130,7 +130,9 @@ public sealed class StatusHUD : HudWindowBase
 
         _centerXValue.Text = snapshot.CenterX.ToString("G14");
         _centerYValue.Text = snapshot.CenterY.ToString("G14");
-        _zoomValue.Text = $"{snapshot.Zoom:0.###e+0}x";
+        _centerXValue.ToolTip = snapshot.ExactCenterLabel;
+        _centerYValue.ToolTip = snapshot.ExactCenterLabel;
+        _zoomValue.Text = snapshot.ExactZoomLabel ?? $"{snapshot.Zoom:0.###e+0}x";
         _fractalValue.Text = snapshot.FractalName;
         _presetValue.Text = snapshot.PresetName;
         _parameterValue.Text = snapshot.FractalParameterSummary;

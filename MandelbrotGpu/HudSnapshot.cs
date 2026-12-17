@@ -38,4 +38,6 @@ public sealed record HudSnapshot(
     VisualSettings VisualSettings,
     bool AuxChannelActive,
     int ProgressiveSampleCount,
-    int ProgressiveMaxSamples);
+    int ProgressiveMaxSamples,
+    string? ExactZoomLabel = null,
+    string? ExactCenterLabel = null);

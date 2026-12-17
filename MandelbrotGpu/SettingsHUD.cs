@@ -477,7 +477,7 @@ public sealed class SettingsHUD : HudWindowBase
             App.EnqueueUiAction(a => a.ApplyPerformanceProfile(profile));
         };
 
-        _precisionCombo = AddLabeledComboBox(perfGrid, 0, 1, "Precision (M)", ["Auto", "ForceFP32", "ForceDF64", "ForceFP64"]);
+        _precisionCombo = AddLabeledComboBox(perfGrid, 0, 1, "Precision (M)", ["Auto", "ForceFP32", "ForceDF64", "ForceFP64", "Perturbation"]);
         _precisionCombo.SelectionChanged += (_, _) =>
         {
             if (_isSyncingFromSnapshot || _precisionCombo.SelectedIndex < 0) return;

@@ -630,7 +630,9 @@ public sealed class MandelbrotApp : IDisposable
             _visualSettings,
             _currentFrame is { AuxTextureHandle: not 0 },
             ProgressiveSampleCount,
-            ProgressiveAccumulationTarget.MaxSamples);
+            ProgressiveAccumulationTarget.MaxSamples,
+            _iterationController.ExactZoomLabel,
+            _iterationController.ExactCenterLabel);
     }
 
     private void MarkInteractionActivity()
@@ -1143,6 +1145,7 @@ public sealed class MandelbrotApp : IDisposable
         _compute.CenterX = _iterationController.CenterX;
         _compute.CenterY = _iterationController.CenterY;
         _compute.Zoom = _iterationController.Zoom;
+        _compute.ExactView = _iterationController.ExactView;
         _compute.MaxIterations = _iterationController.MaxIterations;
     }
 
@@ -1544,7 +1547,16 @@ public sealed class MandelbrotApp : IDisposable
         if (!hasHit)
             hasHit = TerrainRayPicker.TryIntersectBasePlane(mouseX, mouseY, winW, winH, viewProjection, out hitWorld);
 
-        if (!hasHit || !TerrainRayPicker.TryMapWorldXZToFractal(
+        if (!hasHit)
+            return;
+
+        if (_currentFrame.ExactView is { } view)
+        {
+            if (!TerrainRayPicker.TryMapWorldXZToFractal(hitWorld, _currentFrame.Width, _currentFrame.Height, view, out DeepView point))
+                return;
+            _iterationController.CenterOn(point, pick.ZoomFactor);
+        }
+        else if (TerrainRayPicker.TryMapWorldXZToFractal(
                 hitWorld,
                 _currentFrame.Width,
                 _currentFrame.Height,
@@ -1554,15 +1566,20 @@ public sealed class MandelbrotApp : IDisposable
                 out double fractalX,
                 out double fractalY))
         {
+            _iterationController.CenterOn(fractalX, fractalY, pick.ZoomFactor);
+        }
+        else
+        {
             return;
         }
 
-        _iterationController.CenterOn(fractalX, fractalY, pick.ZoomFactor);
         SyncComputeFromController();
         MarkDirty(preservePreset: false);
         PublishHudSnapshot();
-        Console.WriteLine($"Centered on ({fractalX:G17}, {fractalY:G17}) | Zoom: {_compute.Zoom:0.###e+0}x");
+        Console.WriteLine($"Centered on ({_compute.CenterX:G17}, {_compute.CenterY:G17}) | Zoom: {CurrentZoomLabel}");
     }
+
+    private string CurrentZoomLabel => _iterationController.ExactZoomLabel ?? $"{_iterationController.Zoom:0.###e+0}x";
 
     private ViewBookmark BuildCurrentBookmark(string name)
     {
@@ -1593,7 +1610,10 @@ public sealed class MandelbrotApp : IDisposable
             OrbitTargetX: orbitTarget.X,
             OrbitTargetY: orbitTarget.Y,
             OrbitTargetZ: orbitTarget.Z,
-            VisualSettings: _visualSettings);
+            VisualSettings: _visualSettings,
+            CenterXExact: _iterationController.ExactView?.ExactX,
+            CenterYExact: _iterationController.ExactView?.ExactY,
+            ZoomExact: _iterationController.ExactView?.ExactZoom);
     }
 
     private string GetBookmarkFilePath() =>
@@ -1604,7 +1624,7 @@ public sealed class MandelbrotApp : IDisposable
         try
         {
             string bookmarkPath = GetBookmarkFilePath();
-            string name = $"{CurrentFractalName} @ {_iterationController.Zoom:0.###e+0}x";
+            string name = $"{CurrentFractalName} @ {CurrentZoomLabel}";
             int count = BookmarkStore.Save(bookmarkPath, BuildCurrentBookmark(name));
             _bookmarkCycleIndex = -1;
             _lastNotification = $"Bookmark #{count} saved ({CurrentFractalName})";
@@ -1927,6 +1947,7 @@ public sealed class MandelbrotApp : IDisposable
             PrecisionMode.Auto => PrecisionMode.ForceFP32,
             PrecisionMode.ForceFP32 => PrecisionMode.ForceDF64,
             PrecisionMode.ForceDF64 => PrecisionMode.ForceFP64,
+            PrecisionMode.ForceFP64 => PrecisionMode.ForcePerturbation,
             _ => PrecisionMode.Auto
         };
 

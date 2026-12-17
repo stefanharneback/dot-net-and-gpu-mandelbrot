@@ -860,6 +860,9 @@ void main()
 
     public static string BuildComputeShaderSource(FractalKind fractalKind, ComputePrecision precision, bool enableAux = false)
     {
+        if (precision == ComputePrecision.Perturbation && PerturbationOrbit.Supports(fractalKind))
+            return $"#version 430 core\n#define ACTIVE_FRACTAL {(int)fractalKind}\n#define ENABLE_AUX 0\n{PerturbationShader.Source}\n";
+
         string template = precision switch
         {
             ComputePrecision.FP32 => ComputeShaderTemplateF32,
