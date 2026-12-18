@@ -71,7 +71,7 @@ public sealed class MandelbrotCompute : IDisposable
     private const int MaxPooledFreeSurfaces = 2;
     private const long ExtendedRangeCost = 16L; // Measured time per iteration relative to the ordinary perturbation kernel.
     private const long MinPreviewPassIterations = 64L;
-    private const double PreviewIterationMargin = 1.5; // Most pixels of a detailed view escape soon after the first one.
+    private const double PreviewIterationMargin = 1.5; // The earliest a preview can stop, relative to the first escape.
 
     private readonly record struct ComputeProgramBinding(
         uint Handle,
@@ -266,6 +266,8 @@ public sealed class MandelbrotCompute : IDisposable
         public long PreviewStarted { get; set; }
         public int PreviewIteration { get; set; }
         public int PreviewLimit { get; set; }
+        public long PreviewActive { get; set; }
+        public long PreviewPeakDecided { get; set; }
         public int NextTileX { get; set; }
         public int NextTileY { get; set; }
         public bool AllTilesStarted { get; set; }
@@ -1356,10 +1358,18 @@ public sealed class MandelbrotCompute : IDisposable
             complete = activePixels == 0;
             if (!complete)
             {
+                long pixels = (long)previewPlan.Width * previewPlan.Height;
+                long decided = job.PreviewActive - activePixels;
+                job.PreviewActive = activePixels;
+                job.PreviewPeakDecided = Math.Max(job.PreviewPeakDecided, decided);
                 double firstEscape = ReadFirstEscapeIteration(job.PreviewSurface!);
-                bool nearlyDone = activePixels * 10L <= (long)previewPlan.Width * previewPlan.Height;
+                bool nearlyDone = activePixels * 10L <= pixels;
+                // Most pixels that escape soon have done so once a large wave of escapes has faded to a tenth.
+                bool wavePassed = job.PreviewPeakDecided * 20L >= pixels &&
+                                  decided * 10L <= job.PreviewPeakDecided &&
+                                  job.PreviewIteration >= PreviewIterationMargin * firstEscape;
                 bool timedOut = Stopwatch.GetElapsedTime(job.PreviewStarted).TotalMilliseconds >= PreviewTimeoutMs;
-                if (nearlyDone || job.PreviewIteration >= PreviewIterationMargin * firstEscape || (timedOut && double.IsFinite(firstEscape)))
+                if (nearlyDone || wavePassed || (timedOut && double.IsFinite(firstEscape)))
                 {
                     // One more pass without iterations stores the unfinished pixels as interior.
                     job.PreviewLimit = job.PreviewIteration;
@@ -1448,6 +1458,7 @@ public sealed class MandelbrotCompute : IDisposable
                 EnsureAuxOrbitStateCapacity(previewPixels * AuxOrbitStateStrideBytes);
             job.PreviewSurface = acquired;
             job.PreviewStarted = Stopwatch.GetTimestamp();
+            job.PreviewActive = previewPixels;
         }
 
         long submitStart = Stopwatch.GetTimestamp();

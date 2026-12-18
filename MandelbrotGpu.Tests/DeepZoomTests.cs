@@ -385,9 +385,15 @@ public sealed class DeepZoomTests
     {
         GpuTestRunner.Run((gl, _, _) =>
         {
-            foreach ((string zoom, ComputePrecision precision) in new[] { ("1e12", ComputePrecision.FP64), ("1e13", ComputePrecision.Perturbation) })
+            // At 1.515e11 the escape iterations spread widely, so stopping soon after the first escape would show a dark preview.
+            foreach ((string zoom, PrecisionMode mode, ComputePrecision precision) in new[]
             {
-                Assert.IsTrue(DeepView.TryParse("-0.743643887037158704752191506114774", "0.131825904205311970493132056385139", zoom, out DeepView view));
+                ("1.515e11", PrecisionMode.ForceFP64, ComputePrecision.FP64),
+                ("1e12", PrecisionMode.Auto, ComputePrecision.FP64),
+                ("1e13", PrecisionMode.Auto, ComputePrecision.Perturbation)
+            })
+            {
+                Assert.IsTrue(DeepView.TryParse("-0.743643887037151", "0.13182590420533", zoom, out DeepView view));
                 using var compute = new MandelbrotCompute(gl, 384, 384)
                 {
                     CenterX = view.ApproximateX,
@@ -395,7 +401,8 @@ public sealed class DeepZoomTests
                     Zoom = view.ApproximateZoom,
                     ExactView = view,
                     MaxIterations = MandelbrotApp.CalculateAutoIterations(view.ApproximateZoom, 256),
-                    EnableCoarsePreview = true
+                    EnableCoarsePreview = true,
+                    CurrentPrecisionMode = mode
                 };
 
                 compute.BeginCompute();
@@ -403,7 +410,7 @@ public sealed class DeepZoomTests
                 Assert.AreEqual(precision, compute.LastDispatchPrecision);
                 Assert.IsTrue(preview.IsPreview);
                 float[] heights = GpuTestRunner.ReadHeightTexture(gl, preview.TextureHandle, preview.Width, preview.Height);
-                Assert.IsTrue(heights.Count(value => value > 0f) > heights.Length / 2, $"The preview at {zoom} should show the view.");
+                Assert.IsTrue(heights.Count(value => value > 0f) > heights.Length * 0.8, $"The preview at {zoom} should show the view.");
                 Assert.IsTrue(preview.MaxIterations > Math.Pow(2, heights.Where(value => value > 0f).Min()) - 1);
 
                 Assert.IsTrue(NextFrame(compute).IsComplete);
