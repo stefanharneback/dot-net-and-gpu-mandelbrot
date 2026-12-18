@@ -86,7 +86,7 @@ finally {
 | Start in Mandelbrot. Try preset `6`, FP64 via `M`, profiles via `N` and auto-iterations via `U`. | Both side panels are usable. The settings and status agree after each render. |
 | Pan and zoom rapidly. Change tiers with `G`, toggle adaptive resolution with `O` and switch views with `Space`. | The latest request finishes. No stale tiles or mismatched height range remain. |
 | Press `F9` to load the example. | The top-down view shows `1e+45x`, Auto selects perturbation and the image has detail at the boundary. Center labels are rounded. |
-| Press `3`, then hold `+` on the numeric keypad until the zoom passes `1e13×`. | The image never turns black. Each step shows a preview before the full image. |
+| Press `3` and turn on auto-iterations with `U`. Hold `+` on the numeric keypad until the zoom passes `1e13×`. | The window never turns black. Each step shows a preview before the full image. Areas that are dark in a preview are also dark in the finished image. |
 | Pan briefly, then double-click off center. Press `B`, reset with `R` and reload with `F9`. | The latest bookmark restores the selected point and zoom. Repeat in 3D with `Space` to check both picking paths. |
 | Capture with `F12` and `Shift+F12` without moving. | Both PNG files open. Each JSON file matches the latest saved `centerXExact`, `centerYExact` and `zoomExact`. Supersampling can fall back to native size. |
 | Select an orbit-based coloring mode in perturbation. Switch to Burning Ship and force perturbation. | Status reports basic coloring for the first case and FP64 fallback for the second. |
