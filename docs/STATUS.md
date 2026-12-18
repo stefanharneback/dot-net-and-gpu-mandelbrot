@@ -1,10 +1,10 @@
 # Project status
 
-**2026-12-18 · Mandelbrot and Julia deep zoom is on the branch `feature/deep-zoom-perturbation`, which is also on GitHub. It has not been merged.** The problems from the [review](#review-findings) are fixed, and deep views no longer turn black and render 20 to 30 times faster. The branch passed its repeated [desktop check](#desktop-check). Merging into `main` needs the owner's approval.
+**2026-12-18 · Mandelbrot and Julia deep zoom is in `main`.** The problems from the [review](#review-findings) are fixed, deep views no longer turn black and render 20 to 30 times faster, and the [desktop check](#desktop-check) passed.
 
 ## Which version is here?
 
-The branch starts from `b7bb39e`, which added the original brief. Its latest commit contains the work. `main` lacks the implementation until the branch is merged. To check what you have, run these read-only commands at the repository root.
+The work came into `main` on 2026-12-18 as a fast-forward of the branch `feature/deep-zoom-perturbation`, which started from `b7bb39e`. That commit added the original brief. To check what you have, run these read-only commands at the repository root.
 
 ```powershell
 git status --short --branch --untracked-files=all
@@ -12,7 +12,7 @@ git log --oneline b7bb39e..HEAD
 git ls-files -- MandelbrotGpu/DeepView.cs MandelbrotGpu/PerturbationOrbit.cs MandelbrotGpu/PerturbationShader.cs MandelbrotGpu.Tests/DeepZoomTests.cs
 ```
 
-Expect **four paths** from the last command. If any are missing, switch to the branch before resuming.
+Expect **four paths** from the last command. If any are missing, update your copy of `main` before resuming.
 
 ## Verified baseline
 
@@ -88,6 +88,6 @@ The review evidence is in `V:\runs\dot-net-and-gpu-mandelbrot\deep-zoom-review--
 
 ## Next action
 
-Merge the branch into `main` once the owner approves it.
+Stop writing `last-dispatch.log` for every frame while navigating, see [Found during the fixes](#found-during-the-fixes). Those writes cause the longest frames.
 
 AMD and Intel drivers, a live tagged release, other window sizes and display scaling, and hands-on use remain unverified. [Further work](ROADMAP.md) is optional.
