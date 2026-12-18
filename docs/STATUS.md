@@ -1,6 +1,6 @@
 # Project status
 
-**2026-12-18 · Mandelbrot and Julia deep zoom is on the branch `feature/deep-zoom-perturbation`, which is also on GitHub. It has not been merged.** The problems from the [review](#review-findings) are fixed, and deep views no longer turn black and render 20 to 30 times faster. The branch passed its repeated [desktop check](#desktop-check), apart from one row that could not be repeated. Merging into `main` needs the owner's approval.
+**2026-12-18 · Mandelbrot and Julia deep zoom is on the branch `feature/deep-zoom-perturbation`, which is also on GitHub. It has not been merged.** The problems from the [review](#review-findings) are fixed, and deep views no longer turn black and render 20 to 30 times faster. The branch passed its repeated [desktop check](#desktop-check). Merging into `main` needs the owner's approval.
 
 ## Which version is here?
 
@@ -43,22 +43,20 @@ The evidence is in `V:\runs\dot-net-and-gpu-mandelbrot\deep-zoom-fixes--m6tz` on
 
 ## Desktop check
 
-On 2026-12-18 the [desktop check](TESTING.md#desktop-check) passed on the published build of `00fe57f`, apart from the picking row. It ran on the same RTX 4060 with OpenGL 4.3 and Windows 11, on a 3440 × 1440 display at 100% scaling with a second display connected. The main window's client area was 1281 × 1281. A script operated the app's real windows, so nobody has judged how the controls feel.
+On 2026-12-18 every row of the [desktop check](TESTING.md#desktop-check) passed on the published build of `49c6874`, 131 of 131 sub-checks. Its code equals `00fe57f`. It ran on the same RTX 4060 with OpenGL 4.3 and Windows 11, on a 3440 × 1440 display at 100% scaling with a second display connected. The main window's client area was 1281 × 1281. A script operated the app's real windows, so nobody has judged how the controls feel.
 
-| Area | Result on `00fe57f` |
+| Area | Result |
 | --- | --- |
-| Side panels, preset `6`, `M`, `N` and `U` | Status and settings agreed after each render, 43 of 43 sub-checks. A mouse click on `Auto Iter` turned it on and the next one turned it off. |
+| Side panels, preset `6`, `M`, `N` and `U` | Status and settings agreed after each render. A mouse click on `Auto Iter` turned it on and the next one turned it off. |
 | Rapid pan and zoom with `G`, `O` and `Space` | Settled images equaled a forced recompute in 2D and 3D, near `5e6×` and `1e46×`. |
 | `F9` example | `1e+45x`, `AUTO: Perturbation`, detail at the boundary and rounded center labels. |
-| Zooming past `1e13×`, a new row | The window never turned black, and beyond `1e12×` at least 85% of it was lit. Every capture while the key was held showed a preview. The three darkest previews, 24% to 32% lit, show a small copy of the set. The finished images of those views are just as dark. |
-| Picking and bookmarks | The double-clicks were not repeated, see below. A saved view and a restart of the app restored the exact view with an identical image. |
+| Zooming past `1e13×`, a new row | The window never turned black, and beyond `1e12×` at least 85% of it was lit. Every capture while the key was held showed a preview. The three darkest previews, 24% to 30% lit, show a small copy of the set. The finished images of those views are just as dark. |
+| Picking and bookmarks | Double-clicks in 2D, in 3D and on the 3D terrain selected the expected points. The terrain picks landed 0.0001 to 0.0018 world units from an independent calculation. `B`, `R` and `F9` restored the exact center, zoom and camera with an identical image. A bookmark also survived a restart of the app. |
 | `F12` and `Shift+F12` | The PNG files opened and the JSON files matched the latest bookmark. |
 | Fallback labels | Basic coloring with Orbit Trap. FP64 fallback with Burning Ship. |
 | `Esc` during a heavy render | Exit code 0 with FP64 and with perturbation, logged as `CleanExit (Cancelled)`. |
 
-**Not repeated** — The double-clicks need the mouse pointer, and a virtual machine held it during most of the run. They passed earlier that night on `40ec0e9`, 17 of 17. That commit differs from `00fe57f` only in when a preview is shown. The double-clicks on the 3D terrain surface last ran on `a1bfa6b`, 10 of 10.
-
-The run on `40ec0e9` found a preview at `1.5e11×` that was 26% lit while the finished image was 91% lit. `00fe57f` fixes it. The evidence is in `V:\runs\dot-net-and-gpu-mandelbrot\desktop-check--q2wn` on the original machine. Start with `summary.md`, which also lists the failed attempts. The earlier check of `a1bfa6b` is in `V:\runs\dot-net-and-gpu-mandelbrot\desktop-check--eihp`.
+An earlier run that night, on `40ec0e9`, found a preview at `1.5e11×` that was 26% lit while the finished image was 91% lit. `00fe57f` fixes it. The evidence is in `V:\runs\dot-net-and-gpu-mandelbrot\desktop-check--k8vt` on the original machine. The earlier runs and failed attempts are in `desktop-check--q2wn` and `desktop-check--eihp` beside it. Start with `summary.md` in each.
 
 ## Found during the check
 
@@ -92,4 +90,4 @@ The review evidence is in `V:\runs\dot-net-and-gpu-mandelbrot\deep-zoom-review--
 
 Merge the branch into `main` once the owner approves it.
 
-The double-clicks of the desktop check, AMD and Intel drivers, a live tagged release, other window sizes and display scaling, and hands-on use remain unverified on the current commit. [Further work](ROADMAP.md) is optional.
+AMD and Intel drivers, a live tagged release, other window sizes and display scaling, and hands-on use remain unverified. [Further work](ROADMAP.md) is optional.
