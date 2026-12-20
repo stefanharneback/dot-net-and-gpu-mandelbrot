@@ -1,10 +1,10 @@
 # Project status
 
-**2026-12-20 · The branch `feature/smoother-navigation` makes deep navigation smoother and fixes the mirrored view, the Swedish `+` and `-` keys and a navigation speed that depended on the frame rate.** It is pushed. The desktop check must be repeated on the last fix before the branch is merged into `main`, which needs approval. Mandelbrot and Julia deep zoom has been in `main` since 2026-12-18.
+**2026-12-20 · The branch `feature/smoother-navigation` makes deep navigation smoother and fixes the mirrored view, the Swedish `+` and `-` keys and a navigation speed that depended on the frame rate.** It is pushed, every test and the [desktop check](#desktop-check) passed on the last fix, and it waits for approval to be merged into `main`. Mandelbrot and Julia deep zoom has been in `main` since 2026-12-18.
 
 ## Which version is here?
 
-Deep zoom came into `main` on 2026-12-18 as a fast-forward of the branch `feature/deep-zoom-perturbation`, which started from `b7bb39e`. That commit added the original brief. The branch `feature/smoother-navigation` adds eight commits on top of `main` at `4b44b36`. To check what you have, run these read-only commands at the repository root.
+Deep zoom came into `main` on 2026-12-18 as a fast-forward of the branch `feature/deep-zoom-perturbation`, which started from `b7bb39e`. That commit added the original brief. The branch `feature/smoother-navigation` adds nine commits on top of `main` at `4b44b36`. To check what you have, run these read-only commands at the repository root.
 
 ```powershell
 git status --short --branch --untracked-files=all
@@ -57,7 +57,9 @@ At `1e20×` the slowest tenth of the frames fell from 12 to 16 ms to 10.4 ms. Th
 
 ## Desktop check
 
-On 2026-12-20 the [desktop check](TESTING.md#desktop-check) ran on published builds with the code of `809fcda`. 183 of 184 sub-checks passed across the runs. The failure was a real problem, fixed in `e278372`, which has not been through the desktop check yet. The script was updated for the corrected orientation.
+On 2026-12-20 every row of the [desktop check](TESTING.md#desktop-check) passed on the published build of `2e2d786`, whose code equals `e278372`: 93 of 93 sub-checks in rows 1 to 7, 21 of 21 after a restart, 10 of 10 for the terrain picks and 12 of 12 for zooming past `1e13×`. Holding `D` for 250 ms moved the 2D view 0.169 view units, close to the 0.18 of the runs before the branch. The script was updated for the corrected orientation and for the slower, correct navigation speed: each terrain pick now starts from the same base view.
+
+Earlier that day the same rows ran on the code of `809fcda`, and 183 of 184 sub-checks passed. The table describes those runs. The failure was the navigation speed, fixed in `e278372`.
 
 | Area | Result |
 | --- | --- |
@@ -115,6 +117,6 @@ The review evidence is in `V:\runs\dot-net-and-gpu-mandelbrot\deep-zoom-review--
 
 ## Next action
 
-Repeat the desktop check on `e278372` or later with `main`, `relaunch`, `pick3d` and `zoomdeep`, when the mouse pointer can be borrowed for about ten minutes. Then the branch can be merged into `main` after approval.
+Merge `feature/smoother-navigation` into `main` once the owner approves. After that, the [settings panel](#found-during-the-check) findings are the next open problem.
 
 AMD and Intel drivers, a live tagged release, other window sizes and display scaling, and hands-on use remain unverified. [Further work](ROADMAP.md) is optional.
