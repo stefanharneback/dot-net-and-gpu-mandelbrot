@@ -1283,12 +1283,13 @@ public sealed class MandelbrotApp : IDisposable
             if (IsNavKeyActive(Key.X)) juliaIm += 1.0;
         }
 
+        bool newPress = _pendingNavTaps.Count > 0;
         _pendingNavTaps.Clear();
 
         if (moveX == 0.0 && moveY == 0.0 && zoomDir == 0 && juliaRe == 0.0 && juliaIm == 0.0)
             return false;
 
-        double dt = Math.Clamp(deltaTime, 0.008, 0.05);
+        double dt = NavigationTimeStep(deltaTime, newPress);
         bool shift = IsShiftPressed();
         double panSpeed = shift ? 0.12 : 0.65;
         double zoomRate = shift ? 1.45 : 3.2;
@@ -1310,6 +1311,11 @@ public sealed class MandelbrotApp : IDisposable
         _needsRecompute = true;
         return true;
     }
+
+    // A key pressed since the last frame moves at least 8 ms worth, so a quick tap is visible. Held keys then
+    // follow the elapsed time. Raising every short frame to 8 ms made navigation faster at higher frame rates.
+    internal static double NavigationTimeStep(double deltaTime, bool newPress) =>
+        Math.Clamp(deltaTime, newPress ? 0.008 : 0.0, 0.05);
 
     // Synthetic keys keep their logical meaning. Physical keys zoom by what the layout prints on them.
     internal int ResolveZoomDirection()

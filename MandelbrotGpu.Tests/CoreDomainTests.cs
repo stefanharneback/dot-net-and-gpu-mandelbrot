@@ -578,6 +578,16 @@ public sealed class CoreDomainTests
     }
 
     [TestMethod]
+    public void NavigationTimeStep_FollowsElapsedTimeAndGivesANewPressAMinimumStep()
+    {
+        Assert.AreEqual(0.002, MandelbrotApp.NavigationTimeStep(0.002, newPress: false), 1e-12);
+        Assert.AreEqual(0.008, MandelbrotApp.NavigationTimeStep(0.002, newPress: true), 1e-12);
+        Assert.AreEqual(0.016, MandelbrotApp.NavigationTimeStep(0.016, newPress: false), 1e-12);
+        Assert.AreEqual(0.016, MandelbrotApp.NavigationTimeStep(0.016, newPress: true), 1e-12);
+        Assert.AreEqual(0.05, MandelbrotApp.NavigationTimeStep(0.4, newPress: false), 1e-12);
+    }
+
+    [TestMethod]
     public void MainWindowKeys_ZoomByWhatTheLayoutPrints()
     {
         using (var app = new MandelbrotApp { VirtualKeyFromScanCodeOverride = SwedishVirtualKey })

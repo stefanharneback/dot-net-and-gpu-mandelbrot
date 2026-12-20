@@ -3405,6 +3405,40 @@ public sealed class GpuHardwareTests
     }
 
     [TestMethod]
+    public void HeldNavigationKey_MovesWithElapsedTimeAtAnyFrameRate()
+    {
+        GpuTestRunner.Run((gl, window, _) =>
+        {
+            double Move(double frameSeconds, int frames, bool releaseBeforeFirstFrame)
+            {
+                using var app = new MandelbrotApp();
+                app.InitializeHeadless(gl, window);
+                app.StepHeadlessFrame(1.0 / 60.0, render: false);
+                double before = app.GetHudSnapshot().CenterX;
+                app.HandleMainWindowKeyDown(SilkKey.D, 0x20, shift: false);
+                if (releaseBeforeFirstFrame)
+                    app.HandleMainWindowKeyUp(SilkKey.D);
+                for (int i = 0; i < frames; i++)
+                    app.StepHeadlessFrame(frameSeconds, render: false);
+                app.HandleMainWindowKeyUp(SilkKey.D);
+                app.StepHeadlessFrame(frameSeconds, render: false);
+                return app.GetHudSnapshot().CenterX - before;
+            }
+
+            // A quarter of a second at 500 and at 80 frames per second.
+            double fast = Move(0.002, 125, releaseBeforeFirstFrame: false);
+            double slow = Move(0.0125, 20, releaseBeforeFirstFrame: false);
+            Assert.IsTrue(slow > 0);
+            Assert.AreEqual(slow, fast, slow * 0.1, "Holding a key must move as far at a high frame rate as at a low one.");
+
+            // A tap released before the next frame still moves one 8 ms step.
+            double tap = Move(0.002, 1, releaseBeforeFirstFrame: true);
+            Assert.AreEqual(slow * 0.008 / 0.25, tap, slow * 0.008 / 0.25 * 0.05);
+            Assert.AreEqual(GLEnum.NoError, gl.GetError());
+        });
+    }
+
+    [TestMethod]
     public void R5_DispatchBreadcrumb_IsWrittenOncePerNavigationAndRefreshedForLongRenders()
     {
         string tempDir = Path.Combine(Path.GetTempPath(), $"MandelbrotGpuR5b-{Guid.NewGuid():N}");
