@@ -444,6 +444,73 @@ public sealed class CoreDomainTests
         Assert.IsFalse(HotkeyBindings.TryMapHudKey(WpfKey.F10, out _));
     }
 
+    // Scan codes mapped to virtual keys as Windows does for each layout. 0xDB is the Swedish acute accent.
+    private static int SwedishVirtualKey(int scanCode) => scanCode switch { 0x0C => 0xBB, 0x0D => 0xDB, 0x35 => 0xBD, _ => 0x41 };
+    private static int UsVirtualKey(int scanCode) => scanCode switch { 0x0C => 0xBD, 0x0D => 0xBB, 0x35 => 0xBF, _ => 0x41 };
+
+    [TestMethod]
+    public void KeyboardLayout_FindsZoomKeysByWhatTheLayoutPrints()
+    {
+        Assert.AreEqual(1, KeyboardLayout.ZoomDirection(SilkKey.Minus, 0x0C, SwedishVirtualKey));
+        Assert.AreEqual(-1, KeyboardLayout.ZoomDirection(SilkKey.Slash, 0x35, SwedishVirtualKey));
+        Assert.AreEqual(0, KeyboardLayout.ZoomDirection(SilkKey.Equal, 0x0D, SwedishVirtualKey));
+        Assert.AreEqual(1, KeyboardLayout.ZoomDirection(SilkKey.Equal, 0x0D, UsVirtualKey));
+        Assert.AreEqual(-1, KeyboardLayout.ZoomDirection(SilkKey.Minus, 0x0C, UsVirtualKey));
+        Assert.AreEqual(0, KeyboardLayout.ZoomDirection(SilkKey.Slash, 0x35, UsVirtualKey));
+
+        // The keypad always zooms. Its divide key is extended and must not be read as the Swedish '-' key at 0x35.
+        Assert.AreEqual(1, KeyboardLayout.ZoomDirection(SilkKey.KeypadAdd, 0x4E, SwedishVirtualKey));
+        Assert.AreEqual(-1, KeyboardLayout.ZoomDirection(SilkKey.KeypadSubtract, 0x4A, SwedishVirtualKey));
+        Assert.AreEqual(0, KeyboardLayout.ZoomDirection(SilkKey.KeypadDivide, 0x135, SwedishVirtualKey));
+
+        // Without an answer from the layout, the US key names decide.
+        Assert.AreEqual(1, KeyboardLayout.ZoomDirection(SilkKey.Equal, 0x0D, static _ => 0));
+        Assert.AreEqual(-1, KeyboardLayout.ZoomDirection(SilkKey.Minus, 0, SwedishVirtualKey));
+        Assert.AreEqual(0, KeyboardLayout.ZoomDirection(SilkKey.D, 0x20, static _ => 0));
+    }
+
+    [TestMethod]
+    public void MainWindowKeys_ZoomByWhatTheLayoutPrints()
+    {
+        using (var app = new MandelbrotApp { VirtualKeyFromScanCodeOverride = SwedishVirtualKey })
+        {
+            app.HandleMainWindowKeyDown(SilkKey.Minus, 0x0C, shift: false);
+            Assert.AreEqual(1, app.ResolveZoomDirection(), "The Swedish '+' key must zoom in.");
+            app.HandleMainWindowKeyUp(SilkKey.Minus);
+        }
+
+        using (var app = new MandelbrotApp { VirtualKeyFromScanCodeOverride = SwedishVirtualKey })
+        {
+            app.HandleMainWindowKeyDown(SilkKey.Slash, 0x35, shift: false);
+            Assert.AreEqual(-1, app.ResolveZoomDirection(), "The Swedish '-' key must zoom out.");
+        }
+
+        using (var app = new MandelbrotApp { VirtualKeyFromScanCodeOverride = SwedishVirtualKey })
+        {
+            double zoom = app.GetHudSnapshot().Zoom;
+            app.HandleMainWindowKeyDown(SilkKey.Equal, 0x0D, shift: false);
+            Assert.AreEqual(0, app.ResolveZoomDirection(), "The Swedish acute accent key must not zoom.");
+            Assert.AreEqual(zoom, app.GetHudSnapshot().Zoom, "The acute accent key must not run the zoom command.");
+
+            // The side panels send logical keys, and those still zoom one step.
+            app.DispatchTestCommand(SilkKey.Equal);
+            Assert.IsTrue(app.GetHudSnapshot().Zoom > zoom);
+        }
+
+        using (var app = new MandelbrotApp { VirtualKeyFromScanCodeOverride = UsVirtualKey })
+        {
+            app.HandleMainWindowKeyDown(SilkKey.Equal, 0x0D, shift: false);
+            app.HandleMainWindowKeyDown(SilkKey.KeypadSubtract, 0x4A, shift: false);
+            Assert.AreEqual(0, app.ResolveZoomDirection(), "Zoom in and zoom out held together must cancel.");
+        }
+
+        using (var app = new MandelbrotApp())
+        {
+            app.SetSyntheticHeldKey(SilkKey.Minus, true);
+            Assert.AreEqual(-1, app.ResolveZoomDirection(), "Synthetic keys keep their logical meaning.");
+        }
+    }
+
     [TestMethod]
     public void BookmarkStore_AndApplyBookmark_RoundTripAndHandleCorruptFiles()
     {

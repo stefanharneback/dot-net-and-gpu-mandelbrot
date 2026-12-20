@@ -112,6 +112,8 @@ public sealed class MandelbrotApp : IDisposable
     private Vector2 _lastQuickClickPos;
     private PendingTerrainPick? _pendingTerrainPick;
     private readonly HashSet<Key> _heldNavKeys = new();
+    // Physical keys that zoom with the active keyboard layout, learned when they are pressed.
+    private readonly Dictionary<Key, int> _zoomKeys = new();
     private readonly HashSet<Key> _pendingNavTaps = new();
     private Vector2 _lastMousePos;
 
@@ -160,6 +162,9 @@ public sealed class MandelbrotApp : IDisposable
     internal string? DispatchBreadcrumbPathOverride { get; set; }
 
     internal int DispatchBreadcrumbWriteCount { get; private set; }
+
+    // Tests set this to emulate a keyboard layout.
+    internal Func<int, int>? VirtualKeyFromScanCodeOverride { get; init; }
 
     internal bool DetectedInterruptedPreviousRun { get; private set; }
 
@@ -927,24 +932,38 @@ public sealed class MandelbrotApp : IDisposable
         _camera.Zoom(scroll.Y);
     }
 
-    private void OnKeyDown(IKeyboard keyboard, Key key, int scancode)
+    private void OnKeyDown(IKeyboard keyboard, Key key, int scancode) =>
+        HandleMainWindowKeyDown(key, scancode, keyboard.IsKeyPressed(Key.ShiftLeft) || keyboard.IsKeyPressed(Key.ShiftRight));
+
+    private void OnKeyUp(IKeyboard keyboard, Key key, int scancode) => HandleMainWindowKeyUp(key);
+
+    internal void HandleMainWindowKeyDown(Key key, int scancode, bool shift)
     {
-        if (IsContinuousNavKey(key))
+        // GLFW names keys by their US position, so the zoom keys are found by what the active layout prints on them.
+        int zoom = KeyboardLayout.ZoomDirection(key, scancode, VirtualKeyFromScanCodeOverride);
+        if (zoom != 0)
+            _zoomKeys[key] = zoom;
+        else
+            _zoomKeys.Remove(key);
+
+        bool isUsZoomKey = key is Key.Equal or Key.KeypadAdd or Key.Minus or Key.KeypadSubtract;
+        if (zoom != 0 || (!isUsZoomKey && IsContinuousNavKey(key)))
         {
             if (_heldNavKeys.Add(key))
                 _pendingNavTaps.Add(key);
             return;
         }
 
-        bool shift = keyboard.IsKeyPressed(Key.ShiftLeft) || keyboard.IsKeyPressed(Key.ShiftRight);
+        // Another layout prints something else here, such as the Swedish acute accent where US keyboards have '='.
+        if (isUsZoomKey)
+            return;
+
         HandleCommand(new AppCommand(key, shift, InputSource.MainWindow));
     }
 
-    private void OnKeyUp(IKeyboard keyboard, Key key, int scancode)
-    {
-        _heldNavKeys.Remove(key);
-    }
+    internal void HandleMainWindowKeyUp(Key key) => _heldNavKeys.Remove(key);
 
+    // Uses the logical key, as the side panels and tests send it.
     private bool IsContinuousNavKey(Key key) => key is
         Key.W or Key.A or Key.S or Key.D or
         Key.Up or Key.Down or Key.Left or Key.Right or
@@ -966,13 +985,15 @@ public sealed class MandelbrotApp : IDisposable
         return false;
     }
 
-    private bool IsNavKeyActive(Key key)
+    private bool IsNavKeyActive(Key key) => _syntheticHeldNavKeys.Contains(key) || IsPhysicalKeyActive(key);
+
+    private bool IsPhysicalKeyActive(Key key)
     {
-        if (_syntheticHeldNavKeys.Contains(key) || _pendingNavTaps.Contains(key))
+        if (_pendingNavTaps.Contains(key))
             return true;
 
         if (_input == null)
-            return false;
+            return _heldNavKeys.Contains(key);
 
         foreach (var keyboard in _input.Keyboards)
         {
@@ -1241,7 +1262,7 @@ public sealed class MandelbrotApp : IDisposable
 
         double moveX = 0.0;
         double moveY = 0.0;
-        int zoomDir = 0;
+        int zoomDir = ResolveZoomDirection();
         double juliaRe = 0.0;
         double juliaIm = 0.0;
 
@@ -1253,11 +1274,6 @@ public sealed class MandelbrotApp : IDisposable
             moveY += 1.0;
         if (IsNavKeyActive(Key.S) || IsNavKeyActive(Key.Down))
             moveY -= 1.0;
-
-        if (IsNavKeyActive(Key.Equal) || IsNavKeyActive(Key.KeypadAdd))
-            zoomDir += 1;
-        if (IsNavKeyActive(Key.Minus) || IsNavKeyActive(Key.KeypadSubtract))
-            zoomDir -= 1;
 
         if (_iterationController.CurrentFractal.UsesJuliaConstant)
         {
@@ -1293,6 +1309,23 @@ public sealed class MandelbrotApp : IDisposable
         _metricsTracker.RecordPendingInput(Stopwatch.GetTimestamp());
         _needsRecompute = true;
         return true;
+    }
+
+    // Synthetic keys keep their logical meaning. Physical keys zoom by what the layout prints on them.
+    internal int ResolveZoomDirection()
+    {
+        bool zoomIn = _syntheticHeldNavKeys.Contains(Key.Equal) || _syntheticHeldNavKeys.Contains(Key.KeypadAdd);
+        bool zoomOut = _syntheticHeldNavKeys.Contains(Key.Minus) || _syntheticHeldNavKeys.Contains(Key.KeypadSubtract);
+        foreach ((Key key, int direction) in _zoomKeys)
+        {
+            if (IsPhysicalKeyActive(key))
+            {
+                zoomIn |= direction > 0;
+                zoomOut |= direction < 0;
+            }
+        }
+
+        return (zoomIn ? 1 : 0) - (zoomOut ? 1 : 0);
     }
 
     private bool StepJuliaAnimationUpdate(double deltaTime)
