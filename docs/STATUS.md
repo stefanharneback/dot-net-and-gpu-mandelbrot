@@ -1,10 +1,10 @@
 # Project status
 
-**2026-12-20 · The branch `feature/smoother-navigation` makes deep navigation smoother and fixes the mirrored view and the Swedish `+` and `-` keys.** It is pushed and waits for approval to be merged into `main`. Mandelbrot and Julia deep zoom has been in `main` since 2026-12-18.
+**2026-12-20 · The branch `feature/smoother-navigation` makes deep navigation smoother and fixes the mirrored view, the Swedish `+` and `-` keys and a navigation speed that depended on the frame rate.** It is pushed. The desktop check must be repeated on the last fix before the branch is merged into `main`, which needs approval. Mandelbrot and Julia deep zoom has been in `main` since 2026-12-18.
 
 ## Which version is here?
 
-Deep zoom came into `main` on 2026-12-18 as a fast-forward of the branch `feature/deep-zoom-perturbation`, which started from `b7bb39e`. That commit added the original brief. The branch `feature/smoother-navigation` adds six commits on top of `main` at `4b44b36`. To check what you have, run these read-only commands at the repository root.
+Deep zoom came into `main` on 2026-12-18 as a fast-forward of the branch `feature/deep-zoom-perturbation`, which started from `b7bb39e`. That commit added the original brief. The branch `feature/smoother-navigation` adds eight commits on top of `main` at `4b44b36`. To check what you have, run these read-only commands at the repository root.
 
 ```powershell
 git status --short --branch --untracked-files=all
@@ -16,7 +16,7 @@ On the branch, expect **four paths** from the last command. On `main` before the
 
 ## Verified baseline
 
-- On 2026-12-20 a clean clone of `809fcda` built in Release without warnings, and every test passed with none skipped: 51 core and 40 GPU tests on an RTX 4060 with driver 621.47.
+- On 2026-12-20 a clean clone of `e278372` built in Release without warnings, and every test passed with none skipped: 52 core and 41 GPU tests on an RTX 4060 with driver 621.47.
 - On 2026-12-17 and 2026-12-18 a clean clone built every code commit of the deep zoom branch in Release without warnings, and every test passed with none skipped. For `00fe57f` that was 46 core and 37 GPU tests.
 - The implementation commit `a1bfa6b` passed 44 core and 32 GPU tests. Its framework-dependent publish had the [recorded hash](workflows/handoff-codex-perturbation.md#local-evidence). An earlier CPU-only run passed 44 and skipped 32. It was not repeated.
 - [Precision limits](../MandelbrotGpu/ARCHITECTURE.md#perturbation-for-mandelbrot-and-julia) include basic coloring in perturbation mode and an FP64 fallback for Burning Ship, Tricorn and Celtic.
@@ -57,7 +57,17 @@ At `1e20×` the slowest tenth of the frames fell from 12 to 16 ms to 10.4 ms. Th
 
 ## Desktop check
 
-On 2026-12-20 the parts of the [desktop check](TESTING.md#desktop-check) that need no mouse pointer passed on the published build of `809fcda`: 24 of 24 sub-checks for every row without double-clicks, 21 of 21 after a restart, including the new keyboard checks, and 12 of 12 for zooming past `1e13×`. Swedish `+` zoomed in, `-` zoomed out and the acute accent key did nothing. The image analysis matched a panned 2D view to CPU values at the corrected positions, and it failed with the old, mirrored mapping. The script was updated for the corrected orientation. The double-clicks in 2D, in 3D and on the terrain did not run, because a virtual machine held the pointer and nobody was there to release it. Automated tests check the click direction in 2D and 3D. One run blocked the render thread for 20 s during the heavy render before `Esc`, while the virtual machine was busy. Four repeated runs, two of them on `main`, did not show it. The evidence is in `V:\runs\dot-net-and-gpu-mandelbrot\desktop-check--w5ny`.
+On 2026-12-20 the [desktop check](TESTING.md#desktop-check) ran on published builds with the code of `809fcda`. 183 of 184 sub-checks passed across the runs. The failure was a real problem, fixed in `e278372`, which has not been through the desktop check yet. The script was updated for the corrected orientation.
+
+| Area | Result |
+| --- | --- |
+| Rows without double-clicks, after a restart, and zooming past `1e13×` | 24 of 24, 21 of 21 and 12 of 12. |
+| Keyboard | Swedish `+` zoomed in, `-` zoomed out and the acute accent key did nothing. The numeric keypad worked as before. |
+| Orientation | The image analysis matched a panned 2D view to CPU values at the corrected positions. It failed with the old, mirrored mapping. |
+| Double-clicks and terrain picks | The 2D pick selected (-0.421312, 0.296721) view units against (-0.421311, 0.296721) expected from the pointer. The 3D pick lay on the pointer ray. The three terrain picks landed 0.0002 to 0.0003 world units from an independent calculation. Bookmark round trips restored identical images. |
+| Held `D` in 2D, the failure | 250 ms moved the view 1.0244 view units, against 0.18 to 0.40 in earlier runs. See [navigation speed](#found-during-the-check). |
+
+One run blocked the render thread for 20 s during the heavy render before `Esc`, while the virtual machine was busy. Four repeated runs, two of them on `main`, did not show it. The evidence is in `V:\runs\dot-net-and-gpu-mandelbrot\desktop-check--w5ny` and `desktop-check--j6rb` on the original machine.
 
 On 2026-12-18 every row of the [desktop check](TESTING.md#desktop-check) passed on the published build of `49c6874`, 131 of 131 sub-checks. Its code equals `00fe57f`. It ran on the same RTX 4060 with OpenGL 4.3 and Windows 11, on a 3440 × 1440 display at 100% scaling with a second display connected. The main window's client area was 1281 × 1281. A script operated the app's real windows, so nobody has judged how the controls feel.
 
@@ -76,13 +86,14 @@ An earlier run that night, on `40ec0e9`, found a preview at `1.5e11×` that was 
 
 ## Found during the check
 
-The first two are fixed in `852fb51`. The others were already in `b7bb39e`. The branch fixes the mirrored view and the keyboard. The settings panel findings remain open.
+The first two are fixed in `852fb51`. The next three were already in `b7bb39e`. The branch fixes the mirrored view and the keyboard, and the settings panel findings remain open. The last one came with the branch and is fixed on it.
 
 - **Freeze on first use** — The first perturbation shader took about a second to compile while the window stopped responding. The new kernel compiles in about 20 ms. Beyond `3e150×` the slower kernel still takes about 0.7 seconds the first time.
 - **Slow at high iteration counts** — See the [timings](#deep-zoom-timings).
 - **Mirrored view** — Fixed in `0789883`. The positive real axis pointed left in 2D and in the default 3D view. Bookmarks are now version 2, and older ones load mirrored so they show the same scene the right way round.
 - **Swedish keyboard** — Fixed in `ce60529`. In the main window, `+` zoomed out and `-` did nothing. The zoom keys now follow the active keyboard layout.
 - **Settings panel** — `Auto Iter` ignored the Windows automation interface that screen readers use. The other check boxes are connected the same way. The labels `Adaptive Res (O)` and `Switch 2D (Space)` are cut off.
+- **Navigation speed** — Fixed in `e278372`. Every frame counted as at least 8 ms of key movement. With VSync off, the cheaper navigation frames on the branch took about 1.5 ms, so a held key moved the view over five times too far. Only the first frame of a key press keeps the minimum now, so a quick tap is still visible.
 
 ## Review findings
 
@@ -104,6 +115,6 @@ The review evidence is in `V:\runs\dot-net-and-gpu-mandelbrot\deep-zoom-review--
 
 ## Next action
 
-Run the double-click parts of the desktop check, `main` and `pick3d`, on `feature/smoother-navigation` when the mouse pointer can be borrowed. Then the branch can be merged into `main` after approval.
+Repeat the desktop check on `e278372` or later with `main`, `relaunch`, `pick3d` and `zoomdeep`, when the mouse pointer can be borrowed for about ten minutes. Then the branch can be merged into `main` after approval.
 
 AMD and Intel drivers, a live tagged release, other window sizes and display scaling, and hands-on use remain unverified. [Further work](ROADMAP.md) is optional.
