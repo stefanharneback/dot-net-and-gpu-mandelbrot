@@ -1513,7 +1513,7 @@ public sealed class MandelbrotApp : IDisposable
             projection = ProgressiveAccumulationTarget.ApplySubpixelJitter(projection, progressiveSampleIndex, fbW, fbH);
         }
 
-        Matrix4x4 model = Matrix4x4.Identity;
+        Matrix4x4 model = HeightFieldRenderer.WorldFromModel;
         float effectiveHeightScale = _camera.IsTopDownMode ? 0f : HeightScale;
         Vector3 lightDir = _camera.IsTopDownMode
             ? Vector3.UnitY
@@ -1540,7 +1540,7 @@ public sealed class MandelbrotApp : IDisposable
         if (!linearOutput && _pendingTerrainPick is { } pick)
         {
             _pendingTerrainPick = null;
-            ResolveTerrainPick(pick, view * projection);
+            ResolveTerrainPick(pick, model * view * projection);
         }
 
         if (_performanceSettings.ShowGrid && !_camera.IsTopDownMode)
@@ -1556,7 +1556,8 @@ public sealed class MandelbrotApp : IDisposable
         }
     }
 
-    private unsafe void ResolveTerrainPick(PendingTerrainPick pick, Matrix4x4 viewProjection)
+    // Unprojecting with the model matrix included gives model coordinates, which map directly to the fractal.
+    private unsafe void ResolveTerrainPick(PendingTerrainPick pick, Matrix4x4 modelViewProjection)
     {
         if (_currentFrame == null || _window.Size.X <= 0 || _window.Size.Y <= 0)
             return;
@@ -1566,7 +1567,7 @@ public sealed class MandelbrotApp : IDisposable
         float mouseX = pick.MousePos.X;
         float mouseY = pick.MousePos.Y;
 
-        Vector3 hitWorld = default;
+        Vector3 hitModel = default;
         bool hasHit = false;
 
         int fbW = _window.FramebufferSize.X;
@@ -1584,24 +1585,24 @@ public sealed class MandelbrotApp : IDisposable
                 float ndcX = (2f * mouseX / winW) - 1f;
                 float ndcY = 1f - (2f * mouseY / winH);
                 float ndcZ = (depth * 2f) - 1f;
-                hasHit = TerrainRayPicker.TryUnprojectNdc(ndcX, ndcY, ndcZ, viewProjection, out hitWorld);
+                hasHit = TerrainRayPicker.TryUnprojectNdc(ndcX, ndcY, ndcZ, modelViewProjection, out hitModel);
             }
         }
 
         if (!hasHit)
-            hasHit = TerrainRayPicker.TryIntersectBasePlane(mouseX, mouseY, winW, winH, viewProjection, out hitWorld);
+            hasHit = TerrainRayPicker.TryIntersectBasePlane(mouseX, mouseY, winW, winH, modelViewProjection, out hitModel);
 
         if (!hasHit)
             return;
 
         if (_currentFrame.ExactView is { } view)
         {
-            if (!TerrainRayPicker.TryMapWorldXZToFractal(hitWorld, _currentFrame.Width, _currentFrame.Height, view, out DeepView point))
+            if (!TerrainRayPicker.TryMapWorldXZToFractal(hitModel, _currentFrame.Width, _currentFrame.Height, view, out DeepView point))
                 return;
             _iterationController.CenterOn(point, pick.ZoomFactor);
         }
         else if (TerrainRayPicker.TryMapWorldXZToFractal(
-                hitWorld,
+                hitModel,
                 _currentFrame.Width,
                 _currentFrame.Height,
                 _currentFrame.CenterX,
@@ -1630,7 +1631,7 @@ public sealed class MandelbrotApp : IDisposable
         Vector3 target = _camera.Target;
         Vector3 orbitTarget = _camera.OrbitTarget;
         return new ViewBookmark(
-            Version: 1,
+            Version: ViewBookmark.CurrentVersion,
             Name: name,
             SavedUtc: DateTime.UtcNow,
             FractalKind: _iterationController.CurrentFractal.Kind,

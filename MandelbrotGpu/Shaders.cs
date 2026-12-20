@@ -122,6 +122,7 @@ uniform sampler2D uAuxField;
 uniform int uHasAux;
 uniform vec2 uTexelSize;
 uniform float uHeightScale;
+uniform mat4 uModel;
 uniform vec3 uLightDir;
 uniform vec3 uViewPos;
 uniform float uPaletteCycles;
@@ -423,9 +424,10 @@ void main()
     if (uShadingMode >= 2 && uHeightScale > 0.0001)
         ao = computeHeightFieldAO(vUv, vHeight);
 
+    // The shadow march walks the height texture, which lies in model space. uModel only mirrors, so its transpose inverts it.
     float shadow = 1.0;
     if (uHeightShadows != 0 && uHeightScale > 0.0001)
-        shadow = computeHeightFieldShadow(vUv, vHeight, lightDir);
+        shadow = computeHeightFieldShadow(vUv, vHeight, transpose(mat3(uModel)) * lightDir);
 
     vec3 result;
     if (uMaterialMode == 1 && uShadingMode >= 1)

@@ -7,6 +7,13 @@ namespace MandelbrotGpu;
 public sealed unsafe class HeightFieldRenderer : IDisposable
 {
     public const int CoarsePreviewMeshResolution = 384;
+
+    /// <summary>
+    /// Places the terrain in the world. Model X grows with the real part and model Z with the imaginary part,
+    /// but both default cameras show world +X on the left. Mirroring X makes the real axis point right on
+    /// screen while the imaginary axis points up in 2D and away from the 3D camera.
+    /// </summary>
+    public static Matrix4x4 WorldFromModel { get; } = Matrix4x4.CreateScale(-1f, 1f, 1f);
     private const int MaxCachedMeshes = 4;
 
     private readonly record struct MeshBuffers(

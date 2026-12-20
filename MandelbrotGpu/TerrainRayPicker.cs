@@ -4,6 +4,8 @@ namespace MandelbrotGpu;
 
 /// <summary>
 /// Converts viewport coordinates and optional depth buffer samples into complex-plane fractal coordinates.
+/// Positions are in the terrain's model space, where X and Z run from -1 to 1 across the frame. Include
+/// <see cref="HeightFieldRenderer.WorldFromModel"/> in the matrix to unproject into that space.
 /// </summary>
 public static class TerrainRayPicker
 {

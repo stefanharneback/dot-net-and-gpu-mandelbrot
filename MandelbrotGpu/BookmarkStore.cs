@@ -33,7 +33,13 @@ public sealed record ViewBookmark(
     VisualSettings? VisualSettings = null,
     string? CenterXExact = null,
     string? CenterYExact = null,
-    string? ZoomExact = null);
+    string? ZoomExact = null)
+{
+    /// <summary>
+    /// Version 2 stores camera and light in the corrected world, where the real axis points right on screen.
+    /// </summary>
+    public const int CurrentVersion = 2;
+}
 
 public static class BookmarkStore
 {
@@ -118,6 +124,37 @@ public static class BookmarkStore
         return bookmarks;
     }
 
+    // Earlier versions were saved while the terrain was drawn mirrored, with the real axis pointing left.
+    // Mirroring their camera and light shows the same scene, the right way round.
+    private static ViewBookmark UpgradeMirroredView(ViewBookmark bookmark)
+    {
+        if (bookmark.Version >= ViewBookmark.CurrentVersion)
+            return bookmark;
+
+        VisualSettings visual = bookmark.VisualSettings ?? VisualSettings.Default;
+        return bookmark with
+        {
+            Version = ViewBookmark.CurrentVersion,
+            CameraAzimuth = MirrorAzimuth(bookmark.CameraAzimuth),
+            CameraTargetX = -bookmark.CameraTargetX,
+            OrbitTargetX = -bookmark.OrbitTargetX,
+            VisualSettings = visual with { LightAzimuthDegrees = MirrorAzimuth(visual.LightAzimuthDegrees) }
+        };
+    }
+
+    private static float MirrorAzimuth(float degrees)
+    {
+        if (!float.IsFinite(degrees))
+            return degrees;
+
+        float mirrored = (180f - degrees) % 360f;
+        if (mirrored > 180f)
+            mirrored -= 360f;
+        else if (mirrored <= -180f)
+            mirrored += 360f;
+        return mirrored;
+    }
+
     public static string Serialize(ViewBookmark bookmark)
     {
         ArgumentNullException.ThrowIfNull(bookmark);
@@ -133,6 +170,8 @@ public static class BookmarkStore
         try
         {
             bookmark = JsonSerializer.Deserialize<ViewBookmark>(json, SerializerOptions);
+            if (bookmark != null)
+                bookmark = UpgradeMirroredView(bookmark);
             return bookmark != null;
         }
         catch

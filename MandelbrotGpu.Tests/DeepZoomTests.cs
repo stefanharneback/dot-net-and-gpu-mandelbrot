@@ -182,7 +182,11 @@ public sealed class DeepZoomTests
                 app.QueueTestTerrainPick(new Vector2(window.Size.X * 0.6f, window.Size.Y * 0.45f), zoomFactor: 2);
                 HeightFieldFrame picked = PumpApp(app, moved.JobId);
                 Assert.AreEqual(moved.ExactView.Value.Log10Zoom + Math.Log10(2), picked.ExactView!.Value.Log10Zoom, 1e-12);
-                Assert.AreNotEqual(moved.ExactView.Value.X, picked.ExactView.Value.X);
+                // Zooming adds fraction bits, so the integers are compared at a common scale.
+                DeepView beforePick = moved.ExactView.Value;
+                DeepView afterPick = picked.ExactView.Value;
+                Assert.IsTrue((afterPick.X << beforePick.FractionBits) > (beforePick.X << afterPick.FractionBits), "A click right of center must find a larger real part.");
+                Assert.IsTrue((afterPick.Y << beforePick.FractionBits) > (beforePick.Y << afterPick.FractionBits), "A click above center must find a larger imaginary part.");
 
                 // Two double-clicks before a new image is ready must both count.
                 var point = new Vector2(window.Size.X * 0.45f, window.Size.Y * 0.55f);

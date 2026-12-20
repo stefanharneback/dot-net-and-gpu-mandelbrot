@@ -1046,6 +1046,86 @@ public sealed class GpuHardwareTests
     }
 
     [TestMethod]
+    public void MirroredTerrain_IsTheMirrorImageIncludingShadows()
+    {
+        GpuTestRunner.Run((gl, window, _) =>
+        {
+            gl.Enable(EnableCap.DepthTest);
+            gl.ClearColor(0.02f, 0.02f, 0.05f, 1.0f);
+
+            using var compute = new MandelbrotCompute(gl, 256, 256);
+            FractalPreset seahorse = FractalCatalog.Definitions[0].Presets[1];
+            compute.FractalType = FractalKind.Mandelbrot;
+            compute.CenterX = seahorse.CenterX;
+            compute.CenterY = seahorse.CenterY;
+            compute.Zoom = seahorse.Zoom;
+            compute.MaxIterations = seahorse.Iterations;
+            compute.CurrentPrecisionMode = PrecisionMode.Auto;
+            HeightFieldFrame frame = compute.Compute();
+
+            uint terrainProgram = CreateTerrainProgram(gl);
+            try
+            {
+                using var renderer = new HeightFieldRenderer(gl, terrainProgram);
+                renderer.SetRenderMeshResolution(256);
+                renderer.UploadPalette(ColorPalette.GeneratePalette(0));
+                int fbW = window.FramebufferSize.X > 0 ? window.FramebufferSize.X : window.Size.X;
+                int fbH = window.FramebufferSize.Y > 0 ? window.FramebufferSize.Y : window.Size.Y;
+                gl.Viewport(0, 0, (uint)fbW, (uint)fbH);
+
+                // The default camera sits on the imaginary axis, so mirroring the scene in X leaves the camera in place.
+                var camera = new Camera();
+                Matrix4x4 view = camera.GetViewMatrix();
+                Matrix4x4 projection = camera.GetActiveProjectionMatrix((float)fbW / fbH);
+                // A low light along the real axis casts long shadows that change side when the scene is mirrored.
+                VisualSettings shadowed = VisualSettings.Default with { HeightShadowsEnabled = true, LightAzimuthDegrees = -20f, LightElevationDegrees = 10f };
+                Vector3 light = shadowed.GetLightDirection();
+
+                byte[] Render(Matrix4x4 model, Vector3 lightDir, VisualSettings visual)
+                {
+                    gl.Clear(ClearBufferMask.ColorBufferBit | ClearBufferMask.DepthBufferBit);
+                    renderer.Render(model, view, projection, lightDir, camera.Position, frame, 1.0f,
+                        ColorPalette.GetPaletteCycles(0), ShadingMode.Full, wireframeMode: false, visualSettings: visual);
+                    gl.Finish();
+                    return ReadBackBufferBgra(gl, fbW, fbH);
+                }
+
+                byte[] mirrored = Render(HeightFieldRenderer.WorldFromModel, light, shadowed);
+                byte[] unshadowed = Render(HeightFieldRenderer.WorldFromModel, light, shadowed with { HeightShadowsEnabled = false });
+                byte[] plain = Render(Matrix4x4.Identity, new Vector3(-light.X, light.Y, light.Z), shadowed);
+                Assert.AreEqual(GLEnum.NoError, gl.GetError());
+
+                double MeanDifference(byte[] a, byte[] b, bool mirrorB)
+                {
+                    long sum = 0;
+                    for (int y = 0; y < fbH; y++)
+                    {
+                        for (int x = 0; x < fbW; x++)
+                        {
+                            int ia = (y * fbW + x) * 4;
+                            int ib = (y * fbW + (mirrorB ? fbW - 1 - x : x)) * 4;
+                            sum += Math.Abs(a[ia] - b[ib]) + Math.Abs(a[ia + 1] - b[ib + 1]) + Math.Abs(a[ia + 2] - b[ib + 2]);
+                        }
+                    }
+                    return sum / (3.0 * fbW * fbH);
+                }
+
+                double shadowEffect = MeanDifference(mirrored, unshadowed, mirrorB: false);
+                double mirrorError = MeanDifference(mirrored, plain, mirrorB: true);
+                Console.WriteLine($"[Mirror] shadow effect {shadowEffect:F3}, mirror error {mirrorError:F3}");
+                Assert.IsTrue(shadowEffect > 0.5, $"The low light must cast visible shadows (mean change {shadowEffect:F3}).");
+                // The reference GPU rendered an exact mirror image. Shadows marched in the wrong direction gave about a quarter of the shadow effect.
+                Assert.IsTrue(mirrorError < shadowEffect * 0.08,
+                    $"The mirrored terrain must be the mirror image, shadows included (error {mirrorError:F3}, shadow effect {shadowEffect:F3}).");
+            }
+            finally
+            {
+                gl.DeleteProgram(terrainProgram);
+            }
+        }, width: 256, height: 192);
+    }
+
+    [TestMethod]
     public void F1_ActiveShaderStorageBlocks_BoundWithSufficientStorage_AcrossAllPrecisionsAndPaths()
     {
         GpuTestRunner.Run((gl, _, _) =>
@@ -1997,7 +2077,7 @@ public sealed class GpuHardwareTests
                 float[] activePalette = ColorPalette.GeneratePalette(app.CurrentPaletteIndex);
                 float activePaletteCycles = ColorPalette.GetPaletteCycles(app.CurrentPaletteIndex);
                 float aspect = (float)window.Size.X / Math.Max(window.Size.Y, 1);
-                Matrix4x4 topDownViewProj = app.ActiveCamera.GetViewMatrix() * app.ActiveCamera.GetActiveProjectionMatrix(aspect);
+                Matrix4x4 topDownViewProj = HeightFieldRenderer.WorldFromModel * app.ActiveCamera.GetViewMatrix() * app.ActiveCamera.GetActiveProjectionMatrix(aspect);
 
                 Assert.IsTrue(
                     Validate2DTopDownPixels(
@@ -2138,7 +2218,7 @@ public sealed class GpuHardwareTests
                 app.QueueTestTerrainPick(new Vector2(window.Size.X * 0.68f, window.Size.Y * 0.42f), 2.0);
                 app.StepHeadlessFrame(1.0 / 60.0);
                 PumpUntilPreviewOrDone(app, window, waitForComplete: true);
-                Assert.AreNotEqual(prePickCenterX, app.CurrentDisplayedFrame.CenterX);
+                Assert.IsTrue(app.CurrentDisplayedFrame.CenterX > prePickCenterX, "The click lies right of the fractal center, toward larger real parts.");
                 Assert.AreEqual(prePickZoom * 2.0, app.CurrentDisplayedFrame.Zoom, prePickZoom * 0.01);
 
                 app.TriggerTestResize(640, 480);

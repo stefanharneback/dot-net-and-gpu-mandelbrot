@@ -358,16 +358,124 @@ public sealed class CoreDomainTests
             v1.IsTopDownMode,
             null);
 
+        // Version 1 targets are mirrored in X when they load, because the terrain used to be drawn mirrored.
         Assert.IsTrue(camera.IsTopDownMode);
-        Assert.AreEqual(0.875f, camera.Target.X, 1e-6f);
+        Assert.AreEqual(-0.875f, camera.Target.X, 1e-6f);
         Assert.AreEqual(0f, camera.Target.Y, 1e-6f);
         Assert.AreEqual(-0.7f, camera.Target.Z, 1e-6f);
+        Assert.AreEqual(-90f, camera.Azimuth, 1e-4f);
         AssertFiniteMatrix(camera.GetViewMatrix());
 
         // Switching out of v1 top-down bookmark uses clean Zero fallback for separate 3D orbit target
         camera.ToggleTopDownMode();
         Assert.IsFalse(camera.IsTopDownMode);
         Assert.AreEqual(Vector3.Zero, camera.Target);
+    }
+
+    [TestMethod]
+    public void TerrainOrientation_ShowsRealAxisRightAndImaginaryAxisUpOrAway()
+    {
+        var camera = new Camera();
+        const float viewportW = 800f;
+        const float viewportH = 600f;
+        Matrix4x4 ModelViewProjection() =>
+            HeightFieldRenderer.WorldFromModel * camera.GetViewMatrix() * camera.GetActiveProjectionMatrix(viewportW / viewportH);
+        Vector2 Project(float modelX, float modelZ)
+        {
+            Vector4 clip = Vector4.Transform(new Vector4(modelX, 0f, modelZ, 1f), ModelViewProjection());
+            return new Vector2(clip.X / clip.W, clip.Y / clip.W);
+        }
+
+        // The default 3D camera looks along the imaginary axis, so larger imaginary parts lie farther away and higher.
+        Assert.IsTrue(Project(0.5f, 0f).X > 0.1f, "Larger real parts must be on the right in 3D.");
+        Assert.IsTrue(Project(-0.5f, 0f).X < -0.1f);
+        Assert.IsTrue(Project(0f, 0.5f).Y > Project(0f, -0.5f).Y, "Larger imaginary parts must be farther away in 3D.");
+
+        camera.SetTopDownMode(true);
+        Assert.IsTrue(Project(0.5f, 0f).X > 0.1f, "Larger real parts must be on the right in 2D.");
+        Assert.AreEqual(0f, Project(0.5f, 0f).Y, 1e-5f);
+        Assert.IsTrue(Project(0f, 0.5f).Y > 0.1f, "Larger imaginary parts must be up in 2D.");
+        Assert.AreEqual(0f, Project(0f, 0.5f).X, 1e-5f);
+
+        // Picking through the same matrix gives model coordinates, so a click right of center finds a larger real part.
+        Assert.IsTrue(TerrainRayPicker.TryIntersectBasePlane(viewportW * 0.6f, viewportH * 0.4f, viewportW, viewportH, ModelViewProjection(), out Vector3 hit));
+        Assert.IsTrue(TerrainRayPicker.TryMapWorldXZToFractal(hit, 1024, 1024, -0.5, 0.0, 1.0, out double fractalX, out double fractalY));
+        Assert.IsTrue(fractalX > -0.5);
+        Assert.IsTrue(fractalY > 0.0);
+    }
+
+    [TestMethod]
+    public void BookmarkStore_MirrorsVersion1CameraAndLightIntoTheCorrectedView()
+    {
+        var legacy = new ViewBookmark(
+            Version: 1,
+            Name: "Mirrored 3D",
+            SavedUtc: new DateTime(2026, 12, 1, 12, 0, 0, DateTimeKind.Utc),
+            FractalKind: FractalKind.Mandelbrot,
+            CenterX: -0.743,
+            CenterY: 0.131,
+            Zoom: 40.0,
+            MaxIterations: 1024,
+            AutoIterationsEnabled: true,
+            HeightScale: 0.6f,
+            JuliaConstantX: -0.8,
+            JuliaConstantY: 0.156,
+            PaletteIndex: 2,
+            PrecisionMode: PrecisionMode.Auto,
+            CameraAzimuth: -60f,
+            CameraElevation: 30f,
+            CameraDistance: 2.5f,
+            CameraTargetX: 0.3f,
+            CameraTargetY: 0.05f,
+            CameraTargetZ: -0.2f,
+            IsTopDownMode: false,
+            OrbitTargetX: 0.3f,
+            OrbitTargetY: 0.05f,
+            OrbitTargetZ: -0.2f,
+            VisualSettings: VisualSettings.Default with { LightAzimuthDegrees = -150f, LightElevationDegrees = 35f });
+
+        Assert.IsTrue(BookmarkStore.TryDeserialize(BookmarkStore.Serialize(legacy), out ViewBookmark? loaded));
+        Assert.IsNotNull(loaded);
+        Assert.AreEqual(ViewBookmark.CurrentVersion, loaded.Version);
+        Assert.AreEqual(legacy.CenterX, loaded.CenterX);
+        Assert.AreEqual(legacy.CenterY, loaded.CenterY);
+        Assert.AreEqual(legacy.CameraElevation, loaded.CameraElevation);
+        Assert.AreEqual(legacy.CameraDistance, loaded.CameraDistance);
+        Assert.AreEqual(-120f, loaded.CameraAzimuth, 1e-4f);
+        Assert.AreEqual(-30f, loaded.VisualSettings!.LightAzimuthDegrees, 1e-4f);
+        Assert.AreEqual(35f, loaded.VisualSettings.LightElevationDegrees);
+
+        // The camera and the light become their mirror images, so the old scene is shown the right way round.
+        var before = new Camera();
+        before.RestoreState(legacy.CameraAzimuth, legacy.CameraElevation, legacy.CameraDistance,
+            new Vector3(legacy.CameraTargetX, legacy.CameraTargetY, legacy.CameraTargetZ), legacy.IsTopDownMode,
+            new Vector3(legacy.OrbitTargetX!.Value, legacy.OrbitTargetY!.Value, legacy.OrbitTargetZ!.Value));
+        var after = new Camera();
+        after.RestoreState(loaded.CameraAzimuth, loaded.CameraElevation, loaded.CameraDistance,
+            new Vector3(loaded.CameraTargetX, loaded.CameraTargetY, loaded.CameraTargetZ), loaded.IsTopDownMode,
+            new Vector3(loaded.OrbitTargetX!.Value, loaded.OrbitTargetY!.Value, loaded.OrbitTargetZ!.Value));
+        AssertMirroredInX(before.Position, after.Position);
+        AssertMirroredInX(before.Target, after.Target);
+        AssertMirroredInX(legacy.VisualSettings!.GetLightDirection(), loaded.VisualSettings.GetLightDirection());
+
+        // A version 1 bookmark without visual settings gets the mirrored default light.
+        Assert.IsTrue(BookmarkStore.TryDeserialize(BookmarkStore.Serialize(legacy with { VisualSettings = null }), out ViewBookmark? noVisuals));
+        AssertMirroredInX(VisualSettings.Default.GetLightDirection(), noVisuals!.VisualSettings!.GetLightDirection());
+
+        // Current bookmarks load unchanged.
+        ViewBookmark current = loaded with { Name = "Current" };
+        Assert.IsTrue(BookmarkStore.TryDeserialize(BookmarkStore.Serialize(current), out ViewBookmark? reloaded));
+        Assert.AreEqual(current.CameraAzimuth, reloaded!.CameraAzimuth);
+        Assert.AreEqual(current.CameraTargetX, reloaded.CameraTargetX);
+        Assert.AreEqual(current.OrbitTargetX, reloaded.OrbitTargetX);
+        Assert.AreEqual(current.VisualSettings, reloaded.VisualSettings);
+
+        static void AssertMirroredInX(Vector3 expectedMirror, Vector3 actual)
+        {
+            Assert.AreEqual(-expectedMirror.X, actual.X, 1e-5f);
+            Assert.AreEqual(expectedMirror.Y, actual.Y, 1e-5f);
+            Assert.AreEqual(expectedMirror.Z, actual.Z, 1e-5f);
+        }
     }
 
     [TestMethod]
@@ -522,7 +630,7 @@ public sealed class CoreDomainTests
             CollectionAssert.AreEqual(Array.Empty<ViewBookmark>(), BookmarkStore.LoadAll(bookmarkPath));
 
             var sample = new ViewBookmark(
-                Version: 1,
+                Version: ViewBookmark.CurrentVersion,
                 Name: "Spiral Test",
                 SavedUtc: DateTime.UtcNow,
                 FractalKind: FractalKind.Julia,
