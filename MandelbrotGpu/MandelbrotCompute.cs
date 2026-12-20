@@ -98,7 +98,8 @@ public sealed class MandelbrotCompute : IDisposable
         int UViewExponent,
         int UPrimaryCount,
         int USecondaryCount,
-        int UReferenceStride);
+        int UReferenceStride,
+        int UReferenceOffset);
 
     private readonly record struct InFlightPass(
         nint Fence,
@@ -258,6 +259,9 @@ public sealed class MandelbrotCompute : IDisposable
         public required double JuliaY { get; init; }
         public DeepView? ExactView { get; init; }
         public PerturbationOrbit? Reference { get; set; }
+        public bool ReferenceReady { get; set; }
+        public double ReferenceOffsetX { get; set; }
+        public double ReferenceOffsetY { get; set; }
         public CoarsePreviewPlan? PreviewPlan { get; init; }
         public HeightFieldSurface? PreviewSurface { get; set; }
         public bool PreviewFinished { get; set; }
@@ -325,6 +329,8 @@ public sealed class MandelbrotCompute : IDisposable
     internal long MaxPassWorkUnits { get; set; } = DefaultMaxPassWorkUnits;
     internal double PreviewTimeoutMs { get; set; } = 2000.0;
     internal bool ForceExtendedRange { get; set; } // Lets a test run both perturbation kernels on the same view.
+    internal bool ReuseReferenceOrbits { get; set; } = true; // Lets a test compare a reused orbit with a new one.
+    internal int ReferenceOrbitsCreated { get; private set; }
 
     public string PrecisionStatus => RequestedPrecision == ComputePrecision.Perturbation
         ? DescribePerturbation()
@@ -643,7 +649,9 @@ public sealed class MandelbrotCompute : IDisposable
     private nuint _auxOrbitStateCapacityBytes;
     private uint _referenceBuffer;
     private long _referenceBufferBytes;
-    private ulong _referenceBufferJobId;
+    private PerturbationOrbit? _referenceOrbit;
+    private int _uploadedPrimaryCount;
+    private int _uploadedSecondaryCount;
 
     internal uint LastDispatchedProgramHandle { get; private set; }
     internal ulong ActiveJobId => _activeJob?.JobId ?? _pendingRequest?.JobId ?? 0;
@@ -743,7 +751,8 @@ public sealed class MandelbrotCompute : IDisposable
             _gl.GetUniformLocation(handle, "uViewExponent"),
             _gl.GetUniformLocation(handle, "uPrimaryCount"),
             _gl.GetUniformLocation(handle, "uSecondaryCount"),
-            _gl.GetUniformLocation(handle, "uReferenceStride"));
+            _gl.GetUniformLocation(handle, "uReferenceStride"),
+            _gl.GetUniformLocation(handle, "uReferenceOffset"));
 
         _programs[key] = binding;
         return binding;
@@ -1099,7 +1108,9 @@ public sealed class MandelbrotCompute : IDisposable
     public HeightFieldFrame? StepCompute(double targetBudgetMs = DefaultFrameBudgetMs)
     {
         ReclaimRetiredSurfaces();
-        if (_referenceBuffer != 0 && _referenceBufferJobId != _activeJob?.JobId && GlobalOutstandingDispatches == 0)
+        // The orbit stays while perturbation jobs follow each other, so that navigation can reuse it.
+        if (_referenceBuffer != 0 && _activeJob is { } current && current.Plan.Precision != ComputePrecision.Perturbation &&
+            GlobalOutstandingDispatches == 0)
             ReleaseReferenceBuffer();
 
         if (_activeJob == null && _pendingRequest.HasValue)
@@ -1273,8 +1284,6 @@ public sealed class MandelbrotCompute : IDisposable
         if (jobCompleted)
         {
             HeightFieldSurface completedSurface = job.Surface!;
-            if (_referenceBufferJobId == job.JobId)
-                ReleaseReferenceBuffer();
             long barrierStart = Stopwatch.GetTimestamp();
             _gl.MemoryBarrier(
                 MemoryBarrierMask.ShaderImageAccessBarrierBit |
@@ -1528,21 +1537,53 @@ public sealed class MandelbrotCompute : IDisposable
 
     private unsafe bool PrepareReference(ComputeJobState job, double targetBudgetMs)
     {
-        if (_referenceBufferJobId == job.JobId)
+        if (job.ReferenceReady)
             return true;
+
+        DeepView view = job.ExactView!.Value;
+        if (job.Reference == null && ReuseReferenceOrbits && _referenceOrbit != null &&
+            _referenceOrbit.TryMeasureOffset(view, job.FractalType, job.JuliaX, job.JuliaY, job.ExtendedRange, job.MaxIterations,
+                out double offsetX, out double offsetY))
+        {
+            job.Reference = _referenceOrbit;
+            job.ReferenceOffsetX = offsetX;
+            job.ReferenceOffsetY = offsetY;
+        }
+
+        if (job.Reference != null && job.Reference == _referenceOrbit)
+        {
+            // Earlier dispatches read only the samples below their own counts, so new samples can follow them.
+            if (!_referenceOrbit.Advance(targetBudgetMs, job.MaxIterations))
+                return false;
+            UploadNewReferenceSamples();
+            job.ReferenceReady = true;
+            return true;
+        }
 
         // A superseded dispatch may still read the shared buffer until its fence signals.
         if (_referenceBuffer != 0)
-            return false;
+        {
+            if (GlobalOutstandingDispatches > 0)
+                return false;
+            ReleaseReferenceBuffer();
+        }
 
-        long bytes = PerturbationOrbit.CalculateBufferBytes(job.MaxIterations, job.FractalType);
+        if (job.Reference == null)
+        {
+            int capacity = PerturbationOrbit.ChooseCapacity(job.MaxIterations);
+            long wanted = PerturbationOrbit.CalculateBufferBytes(capacity, job.FractalType);
+            TrimIdleSurfaces(wanted);
+            if (LiveSurfaceBytes > ResourceLimits.MaxLiveSurfaceBytes - wanted)
+                capacity = job.MaxIterations; // Without room to grow, the orbit covers the current limit only.
+            job.Reference = new PerturbationOrbit(view, job.FractalType, job.JuliaX, job.JuliaY, capacity, job.ExtendedRange);
+        }
+
+        long bytes = PerturbationOrbit.CalculateBufferBytes(job.Reference.Capacity, job.FractalType);
         TrimIdleSurfaces(bytes);
         if (LiveSurfaceBytes > ResourceLimits.MaxLiveSurfaceBytes - bytes)
             return false;
 
-        job.Reference ??= new PerturbationOrbit(
-            job.ExactView!.Value, job.FractalType, job.JuliaX, job.JuliaY, job.MaxIterations, job.ExtendedRange);
-        if (!job.Reference.Advance(targetBudgetMs))
+        if (!job.Reference.Advance(targetBudgetMs, job.MaxIterations))
             return false;
 
         _referenceBuffer = _gl.GenBuffer();
@@ -1550,9 +1591,37 @@ public sealed class MandelbrotCompute : IDisposable
         fixed (ReferenceSample* samples = job.Reference.Samples)
             _gl.BufferData(BufferTargetARB.ShaderStorageBuffer, (nuint)bytes, samples, BufferUsageARB.StaticDraw);
         _referenceBufferBytes = bytes;
-        _referenceBufferJobId = job.JobId;
-        job.Reference.ReleaseSamples();
+        _referenceOrbit = job.Reference;
+        _uploadedPrimaryCount = job.Reference.PrimaryCount;
+        _uploadedSecondaryCount = job.Reference.SecondaryCount;
+        ReferenceOrbitsCreated++;
+        job.ReferenceReady = true;
         return true;
+    }
+
+    private unsafe void UploadNewReferenceSamples()
+    {
+        PerturbationOrbit orbit = _referenceOrbit!;
+        if (orbit.PrimaryCount == _uploadedPrimaryCount && orbit.SecondaryCount == _uploadedSecondaryCount)
+            return;
+
+        _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, _referenceBuffer);
+        fixed (ReferenceSample* samples = orbit.Samples)
+        {
+            UploadRange(samples, 0, _uploadedPrimaryCount, orbit.PrimaryCount);
+            UploadRange(samples, orbit.Stride, _uploadedSecondaryCount, orbit.SecondaryCount);
+        }
+        _uploadedPrimaryCount = orbit.PrimaryCount;
+        _uploadedSecondaryCount = orbit.SecondaryCount;
+
+        void UploadRange(ReferenceSample* samples, int origin, int from, int to)
+        {
+            if (to > from)
+            {
+                _gl.BufferSubData(BufferTargetARB.ShaderStorageBuffer, (nint)((long)(origin + from) * PerturbationOrbit.SampleBytes),
+                    (nuint)((long)(to - from) * PerturbationOrbit.SampleBytes), samples + origin + from);
+            }
+        }
     }
 
     private void BindReference(ComputeJobState job, ComputeProgramBinding? previewBinding = null)
@@ -1563,9 +1632,24 @@ public sealed class MandelbrotCompute : IDisposable
         _gl.BindBufferBase(BufferTargetARB.ShaderStorageBuffer, 6, _referenceBuffer);
         _gl.Uniform1(binding.UViewScale, Math.ScaleB(2.0 / view.ZoomMantissa, job.ExtendedRange ? 0 : -view.ZoomExponent));
         _gl.Uniform1(binding.UViewExponent, -view.ZoomExponent);
-        _gl.Uniform1(binding.UPrimaryCount, reference.PrimaryCount);
-        _gl.Uniform1(binding.USecondaryCount, reference.SecondaryCount);
+        _gl.Uniform1(binding.UPrimaryCount, _uploadedPrimaryCount);
+        _gl.Uniform1(binding.USecondaryCount, _uploadedSecondaryCount);
         _gl.Uniform1(binding.UReferenceStride, reference.Stride);
+        _gl.Uniform2(binding.UReferenceOffset, job.ReferenceOffsetX, job.ReferenceOffsetY);
+    }
+
+    // Lets a test compare what the shader reads with a new orbit.
+    internal unsafe (ReferenceSample[] Samples, int PrimaryCount, int SecondaryCount, int Stride) ReadReferenceBuffer()
+    {
+        if (_referenceBuffer == 0 || _referenceOrbit == null)
+            return ([], 0, 0, 0);
+
+        var samples = new ReferenceSample[_referenceBufferBytes / PerturbationOrbit.SampleBytes];
+        _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, _referenceBuffer);
+        fixed (ReferenceSample* destination = samples)
+            _gl.GetBufferSubData(BufferTargetARB.ShaderStorageBuffer, 0, (nuint)_referenceBufferBytes, destination);
+        _gl.BindBuffer(BufferTargetARB.ShaderStorageBuffer, 0);
+        return (samples, _uploadedPrimaryCount, _uploadedSecondaryCount, _referenceOrbit.Stride);
     }
 
     private void ReleaseReferenceBuffer()
@@ -1574,7 +1658,9 @@ public sealed class MandelbrotCompute : IDisposable
             _gl.DeleteBuffer(_referenceBuffer);
         _referenceBuffer = 0;
         _referenceBufferBytes = 0;
-        _referenceBufferJobId = 0;
+        _referenceOrbit = null;
+        _uploadedPrimaryCount = 0;
+        _uploadedSecondaryCount = 0;
     }
 
     private void BindComputeResources(

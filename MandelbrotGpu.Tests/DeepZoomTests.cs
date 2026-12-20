@@ -384,6 +384,173 @@ public sealed class DeepZoomTests
     }
 
     [TestMethod]
+    public void ReferenceOrbitExtendsLikeOneComputedAtOnceAndKnowsWhichViewsItServes()
+    {
+        Assert.IsTrue(DeepView.TryParse("0", "1", "1e20", out DeepView view));
+        foreach (FractalKind kind in new[] { FractalKind.Mandelbrot, FractalKind.Julia })
+        {
+            foreach (bool extendedRange in new[] { false, true })
+            {
+                // i never escapes, so the orbit stops at the limit and has to continue from there.
+                var stepped = new PerturbationOrbit(view, kind, 0, 1, 6000, extendedRange);
+                Assert.IsTrue(stepped.Advance(double.PositiveInfinity, 2048));
+                Assert.AreEqual(2049, stepped.PrimaryCount);
+                Assert.IsTrue(stepped.CanServe(6000));
+                Assert.IsFalse(stepped.CanServe(6001));
+                Assert.IsTrue(stepped.Advance(double.PositiveInfinity, 3000));
+                var direct = new PerturbationOrbit(view, kind, 0, 1, 6000, extendedRange);
+                Assert.IsTrue(direct.Advance(double.PositiveInfinity, 3000));
+                Assert.AreEqual(direct.PrimaryCount, stepped.PrimaryCount);
+                Assert.AreEqual(direct.SecondaryCount, stepped.SecondaryCount);
+                Assert.AreEqual(kind == FractalKind.Julia ? 3001 : 0, stepped.SecondaryCount);
+                CollectionAssert.AreEqual(direct.Samples, stepped.Samples, $"{kind}, extended range {extendedRange}");
+
+                // The offset is in the units of the view scale: plain for the ordinary kernel, relative to 2^-ZoomExponent otherwise.
+                DeepView moved = view.Pan(6, -4);
+                Assert.IsTrue(stepped.TryMeasureOffset(moved, kind, 0, 1, extendedRange, 3000, out double offsetX, out double offsetY));
+                double unit = extendedRange ? 1.0 : Math.ScaleB(1.0, -moved.ZoomExponent);
+                Assert.AreEqual(6 / moved.ZoomMantissa * unit, offsetX, 1e-12 * unit);
+                Assert.AreEqual(-4 / moved.ZoomMantissa * unit, offsetY, 1e-12 * unit);
+
+                Assert.IsFalse(stepped.TryMeasureOffset(moved, FractalKind.BurningShip, 0, 1, extendedRange, 3000, out _, out _));
+                Assert.IsFalse(stepped.TryMeasureOffset(moved, kind, 0, 1, !extendedRange, 3000, out _, out _));
+                Assert.IsFalse(stepped.TryMeasureOffset(moved, kind, 0, 1, extendedRange, 6001, out _, out _));
+                Assert.IsFalse(stepped.TryMeasureOffset(view.Pan(34, 0), kind, 0, 1, extendedRange, 3000, out _, out _));
+                Assert.IsTrue(stepped.TryMeasureOffset(view.Pan(30, 0), kind, 0, 1, extendedRange, 3000, out _, out _));
+                DeepView deeper = view.ZoomBy(Math.ScaleB(1.0, DeepView.GuardBits - PerturbationOrbit.MinReuseGuardBits + 1));
+                Assert.IsFalse(stepped.TryMeasureOffset(deeper, kind, 0, 1, extendedRange, 3000, out _, out _));
+                Assert.AreEqual(kind == FractalKind.Mandelbrot,
+                    stepped.TryMeasureOffset(moved, kind, 1e-30, 1, extendedRange, 3000, out _, out _));
+            }
+        }
+
+        // An orbit that escaped is complete for any limit.
+        Assert.IsTrue(DeepView.TryParse("0.5", "0", "1e20", out DeepView outside));
+        var escaped = new PerturbationOrbit(outside, FractalKind.Mandelbrot, 0, 0, 100, false);
+        Assert.IsTrue(escaped.Advance(double.PositiveInfinity, 100));
+        Assert.IsTrue(escaped.PrimaryCount < 100);
+        Assert.IsTrue(escaped.CanServe(PerturbationOrbit.MaxIterations));
+    }
+
+    [TestMethod]
+    [TestCategory("GPU")]
+    public void NavigationReusesTheReferenceOrbitAndMatchesANewOne()
+    {
+        GpuTestRunner.Run((gl, _, _) =>
+        {
+            const int size = 128;
+            foreach (FractalKind kind in new[] { FractalKind.Mandelbrot, FractalKind.Julia })
+            {
+                // 1e170 needs the scaled kernel. i is a branch point of both sets, so views around it show detail
+                // at every zoom, and its orbits never escape.
+                foreach (string zoom in new[] { "1e20", "1e170" })
+                {
+                    Assert.IsTrue(DeepView.TryParse("0", "1", zoom, out DeepView branchPoint));
+                    using var compute = new MandelbrotCompute(gl, size, size)
+                    {
+                        FractalType = kind,
+                        JuliaConstantX = 0,
+                        JuliaConstantY = 1,
+                        MaxIterations = 2048,
+                        CurrentPrecisionMode = PrecisionMode.ForcePerturbation
+                    };
+
+                    // The orbit starts at i. Panning half a view height keeps i in view, and a higher limit extends the orbit.
+                    SetView(compute, branchPoint);
+                    Complete(compute);
+                    Assert.AreEqual(ComputePrecision.Perturbation, compute.LastDispatchPrecision);
+                    SetView(compute, branchPoint.Pan(1, 0));
+                    float[] panned = Read(compute);
+                    compute.MaxIterations = 3000;
+                    float[] extended = Read(compute);
+                    Assert.AreEqual(1, compute.ReferenceOrbitsCreated, $"{kind} at {zoom} must keep its orbit while navigating.");
+                    AssertBufferMatchesNewOrbit(compute, branchPoint, kind, NeedsScaledKernel(zoom), 3000);
+
+                    // From an orbit half a view height away, a double-click on i zooms in 16 times. The orbit then
+                    // lies 8 half view heights from the new center.
+                    DeepView beside = branchPoint.Pan(1, 0);
+                    compute.ReuseReferenceOrbits = false;
+                    compute.MaxIterations = 2048;
+                    float[] freshPanned = Read(compute);
+                    compute.MaxIterations = 3000;
+                    float[] freshExtended = Read(compute);
+                    compute.ReuseReferenceOrbits = true;
+                    compute.MaxIterations = 2048;
+                    SetView(compute, beside.ZoomBy(16).CenteredOn(branchPoint));
+                    int created = compute.ReferenceOrbitsCreated;
+                    float[] zoomed = Read(compute);
+                    Assert.AreEqual(created, compute.ReferenceOrbitsCreated, $"{kind} at {zoom} must reuse the orbit after the zoom.");
+                    compute.ReuseReferenceOrbits = false;
+                    float[] freshZoomed = Read(compute);
+
+                    AssertSameImage(freshPanned, panned, $"{kind} at {zoom} after panning");
+                    AssertSameImage(freshExtended, extended, $"{kind} at {zoom} with more iterations");
+                    AssertSameImage(freshZoomed, zoomed, $"{kind} at {zoom} after zooming");
+
+                    // Too far away or too deep for the orbit's precision: a new orbit is made.
+                    compute.ReuseReferenceOrbits = true;
+                    created = compute.ReferenceOrbitsCreated;
+                    SetView(compute, compute.ExactView!.Value.Pan(40, 0));
+                    Complete(compute);
+                    Assert.AreEqual(created + 1, compute.ReferenceOrbitsCreated, $"{kind} at {zoom} far away");
+                    SetView(compute, compute.ExactView!.Value.ZoomBy(Math.ScaleB(1.0, PerturbationOrbit.MinReuseGuardBits + 8)));
+                    Complete(compute);
+                    Assert.AreEqual(created + 2, compute.ReferenceOrbitsCreated, $"{kind} at {zoom} deeper");
+                    if (kind == FractalKind.Julia)
+                    {
+                        compute.JuliaConstantX = 1e-30;
+                        Complete(compute);
+                        Assert.AreEqual(created + 3, compute.ReferenceOrbitsCreated, "Another Julia constant needs its own orbit.");
+                    }
+                    Assert.AreEqual(GLEnum.NoError, gl.GetError());
+                }
+            }
+
+            float[] Read(MandelbrotCompute compute) =>
+                GpuTestRunner.ReadHeightTexture(gl, Complete(compute).TextureHandle, size, size);
+        });
+
+        static bool NeedsScaledKernel(string zoom) => zoom == "1e170";
+
+        static void SetView(MandelbrotCompute compute, DeepView view)
+        {
+            compute.ExactView = view;
+            compute.CenterX = view.ApproximateX;
+            compute.CenterY = view.ApproximateY;
+            compute.Zoom = view.ApproximateZoom;
+        }
+
+        static void AssertBufferMatchesNewOrbit(MandelbrotCompute compute, DeepView center, FractalKind kind, bool extendedRange, int iterations)
+        {
+            (ReferenceSample[] samples, int primary, int secondary, int stride) = compute.ReadReferenceBuffer();
+            var expected = new PerturbationOrbit(center, kind, 0, 1, stride - 1, extendedRange);
+            Assert.IsTrue(expected.Advance(double.PositiveInfinity, iterations));
+            Assert.AreEqual(iterations + 1, primary);
+            Assert.AreEqual(expected.SecondaryCount, secondary);
+            for (int i = 0; i < primary; i++)
+                Assert.AreEqual(expected.Samples[i], samples[i], $"{kind} primary sample {i}");
+            for (int i = stride; i < stride + secondary; i++)
+                Assert.AreEqual(expected.Samples[i], samples[i], $"{kind} secondary sample {i - stride}");
+        }
+
+        static void AssertSameImage(float[] expected, float[] actual, string label)
+        {
+            Assert.IsTrue(expected.Max() - expected.Min() > 0.01f, $"{label} should have detail.");
+            int differing = 0;
+            double largest = 0;
+            for (int i = 0; i < expected.Length; i++)
+            {
+                double difference = Math.Abs(expected[i] - actual[i]);
+                largest = Math.Max(largest, difference);
+                if (difference > 1e-4)
+                    differing++;
+            }
+            Console.WriteLine($"[Reuse] {label}: range {expected.Min():G5}..{expected.Max():G5}, largest difference {largest:G3}, {differing} of {expected.Length} pixels above 1e-4");
+            Assert.IsTrue(differing <= expected.Length / 1000, $"{label}: {differing} pixels differ by more than 1e-4 (largest {largest:G3}).");
+        }
+    }
+
+    [TestMethod]
     [TestCategory("GPU")]
     public void PreviewWaitsUntilADetailedViewHasSomethingToShow()
     {

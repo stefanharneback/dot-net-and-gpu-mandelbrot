@@ -43,6 +43,8 @@ internal static class PerturbationShader
         uniform int uPrimaryCount;
         uniform int uSecondaryCount;
         uniform int uReferenceStride;
+        // Where the view center lies relative to the reference, in the same units as uViewScale.
+        uniform dvec2 uReferenceOffset;
 
         shared uint localMin;
         shared uint localMax;
@@ -200,7 +202,7 @@ internal static class PerturbationShader
                 ivec2 tilePixel = pixel - uTileOffset;
                 int stateIndex = tilePixel.y * uTileWidth + tilePixel.x;
                 dvec2 uv = dvec2(pixel) / dvec2(max(ivec2(uWidth, uHeight) - 1, ivec2(1)));
-                dvec2 offset = (2.0LF * uv - 1.0LF) * dvec2(double(uWidth) / double(uHeight), 1.0LF) * uViewScale;
+                dvec2 offset = (2.0LF * uv - 1.0LF) * dvec2(double(uWidth) / double(uHeight), 1.0LF) * uViewScale + uReferenceOffset;
         #if ACTIVE_FRACTAL == 1
                 OrbitState state = OrbitState(offset, uViewExponent, 0, 0, 0, 0u);
                 dvec2 parameterOffset = dvec2(0.0LF);
