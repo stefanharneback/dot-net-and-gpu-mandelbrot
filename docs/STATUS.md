@@ -1,22 +1,23 @@
 # Project status
 
-**2026-12-18 · Mandelbrot and Julia deep zoom is in `main`.** The problems from the [review](#review-findings) are fixed, deep views no longer turn black and render 20 to 30 times faster, and the [desktop check](#desktop-check) passed.
+**2026-12-20 · The branch `feature/smoother-navigation` makes deep navigation smoother and fixes the mirrored view and the Swedish `+` and `-` keys.** It is pushed and waits for approval to be merged into `main`. Mandelbrot and Julia deep zoom has been in `main` since 2026-12-18.
 
 ## Which version is here?
 
-The work came into `main` on 2026-12-18 as a fast-forward of the branch `feature/deep-zoom-perturbation`, which started from `b7bb39e`. That commit added the original brief. To check what you have, run these read-only commands at the repository root.
+Deep zoom came into `main` on 2026-12-18 as a fast-forward of the branch `feature/deep-zoom-perturbation`, which started from `b7bb39e`. That commit added the original brief. The branch `feature/smoother-navigation` adds six commits on top of `main` at `4b44b36`. To check what you have, run these read-only commands at the repository root.
 
 ```powershell
 git status --short --branch --untracked-files=all
-git log --oneline b7bb39e..HEAD
-git ls-files -- MandelbrotGpu/DeepView.cs MandelbrotGpu/PerturbationOrbit.cs MandelbrotGpu/PerturbationShader.cs MandelbrotGpu.Tests/DeepZoomTests.cs
+git log --oneline 4b44b36..HEAD
+git ls-files -- MandelbrotGpu/DeepView.cs MandelbrotGpu/PerturbationOrbit.cs MandelbrotGpu/KeyboardLayout.cs MandelbrotGpu.Tests/DeepZoomTests.cs
 ```
 
-Expect **four paths** from the last command. If any are missing, update your copy of `main` before resuming.
+On the branch, expect **four paths** from the last command. On `main` before the merge, `KeyboardLayout.cs` is missing. If more is missing, update your copy before resuming.
 
 ## Verified baseline
 
-- On 2026-12-17 and 2026-12-18 a clean clone built every code commit on the branch in Release without warnings, and every test passed with none skipped. For `00fe57f` that was 46 core and 37 GPU tests on an RTX 4060 with driver 621.47.
+- On 2026-12-20 a clean clone of `809fcda` built in Release without warnings, and every test passed with none skipped: 51 core and 40 GPU tests on an RTX 4060 with driver 621.47.
+- On 2026-12-17 and 2026-12-18 a clean clone built every code commit of the deep zoom branch in Release without warnings, and every test passed with none skipped. For `00fe57f` that was 46 core and 37 GPU tests.
 - The implementation commit `a1bfa6b` passed 44 core and 32 GPU tests. Its framework-dependent publish had the [recorded hash](workflows/handoff-codex-perturbation.md#local-evidence). An earlier CPU-only run passed 44 and skipped 32. It was not repeated.
 - [Precision limits](../MandelbrotGpu/ARCHITECTURE.md#perturbation-for-mandelbrot-and-julia) include basic coloring in perturbation mode and an FP64 fallback for Burning Ship, Tricorn and Celtic.
 
@@ -35,13 +36,28 @@ Measured on 2026-12-17 on the RTX 4060 at 1024 × 1024, in a hidden window witho
 | A zoom step past `1e13×` in the app | Black for 25 s | Preview after 0.06 s, done after 1.0 s |
 | Compiling the perturbation shader | 0.7 to 1.6 s | 20 ms up to `3e150×`, about 0.7 s beyond |
 
-The new kernel's images match the old one's. Between 0.04% and 0.12% of the pixels differ by more than 0.01. They are chaotic points, and both kernels are equally far from a 170-bit CPU reference there. Up to `1e150×` every pixel agrees within one millionth. While a navigation key is held, the app shows 11 to 26 pictures per second at `1e13×` and 5 to 9 at `1e16×` and `1e20×`. Computing the reference orbit dominates there, see the [roadmap](ROADMAP.md#reuse-the-reference-orbit-while-navigating).
+The new kernel's images match the old one's. Between 0.04% and 0.12% of the pixels differ by more than 0.01. They are chaotic points, and both kernels are equally far from a 170-bit CPU reference there. Up to `1e150×` every pixel agrees within one millionth. While a navigation key was held, the app showed 11 to 26 pictures per second at `1e13×` and 5 to 9 at `1e16×` and `1e20×`. Computing a new reference orbit for every step dominated there until [the branch reused it](#navigation-at-deep-zoom).
 
 In `00fe57f` a preview waits longer in views where the escapes spread widely. At `1.5e11×` the share of unfinished pixels in the preview fell from 60% to 5%, and the preview took a few tens of milliseconds longer. Other timings stayed within the variation between runs.
 
 The evidence is in `V:\runs\dot-net-and-gpu-mandelbrot\deep-zoom-fixes--m6tz` on the original machine. Start with `summary.md`. Another program kept up to ten of the twelve processor cores busy during the measurements, so frame times vary.
 
+## Navigation at deep zoom
+
+On the branch, navigation keeps the reference orbit while the view stays near it, see [Reuse](../MandelbrotGpu/ARCHITECTURE.md#perturbation-for-mandelbrot-and-julia). Measured on 2026-12-20 with the archived probe, holding a key for three seconds in a hidden 60 Hz window and alternating the builds. The values are medians or ranges of the runs. Before is `97639d6` and after is `809fcda`.
+
+| View and key | Before | After |
+| --- | --- | --- |
+| `1e20×`, `D` | 10.0 pictures/s | 14.3 pictures/s |
+| `1e20×`, keypad `+` | 6.3 pictures/s | 14.7 pictures/s |
+| `1e28×`, `D` | 4.0 to 4.7 pictures/s | 5.0 to 6.3 pictures/s |
+| `1e28×`, keypad `+` | 2.3 to 2.7 pictures/s | 5.0 pictures/s |
+
+At `1e20×` the slowest tenth of the frames fell from 12 to 16 ms to 10.4 ms. The finished image after release still takes 2.5 to 3.7 s at `1e20×` and 5.5 to 7.2 s at `1e28×`. In the tests, reused and new orbits give identical images for Mandelbrot and Julia at `1e20×` and `1e170×`. The evidence is in `V:\runs\dot-net-and-gpu-mandelbrot\orbit-reuse--r7qe` on the original machine. The virtual machine kept about nine of the twelve cores busy.
+
 ## Desktop check
+
+On 2026-12-20 the parts of the [desktop check](TESTING.md#desktop-check) that need no mouse pointer passed on the published build of `809fcda`: 24 of 24 sub-checks for every row without double-clicks, 21 of 21 after a restart, including the new keyboard checks, and 12 of 12 for zooming past `1e13×`. Swedish `+` zoomed in, `-` zoomed out and the acute accent key did nothing. The image analysis matched a panned 2D view to CPU values at the corrected positions, and it failed with the old, mirrored mapping. The script was updated for the corrected orientation. The double-clicks in 2D, in 3D and on the terrain did not run, because a virtual machine held the pointer and nobody was there to release it. Automated tests check the click direction in 2D and 3D. One run blocked the render thread for 20 s during the heavy render before `Esc`, while the virtual machine was busy. Four repeated runs, two of them on `main`, did not show it. The evidence is in `V:\runs\dot-net-and-gpu-mandelbrot\desktop-check--w5ny`.
 
 On 2026-12-18 every row of the [desktop check](TESTING.md#desktop-check) passed on the published build of `49c6874`, 131 of 131 sub-checks. Its code equals `00fe57f`. It ran on the same RTX 4060 with OpenGL 4.3 and Windows 11, on a 3440 × 1440 display at 100% scaling with a second display connected. The main window's client area was 1281 × 1281. A script operated the app's real windows, so nobody has judged how the controls feel.
 
@@ -60,12 +76,12 @@ An earlier run that night, on `40ec0e9`, found a preview at `1.5e11×` that was 
 
 ## Found during the check
 
-The first two are fixed in `852fb51`. The others were already in `b7bb39e` and remain open.
+The first two are fixed in `852fb51`. The others were already in `b7bb39e`. The branch fixes the mirrored view and the keyboard. The settings panel findings remain open.
 
 - **Freeze on first use** — The first perturbation shader took about a second to compile while the window stopped responding. The new kernel compiles in about 20 ms. Beyond `3e150×` the slower kernel still takes about 0.7 seconds the first time.
 - **Slow at high iteration counts** — See the [timings](#deep-zoom-timings).
-- **Mirrored view** — The positive real axis points left in 2D and in the default 3D view. In 2D, `A` moves the view right and `D` moves it left.
-- **Swedish keyboard** — In the main window, `+` zooms out and `-` does nothing. The numeric keypad works. This was tested with simulated key codes.
+- **Mirrored view** — Fixed in `0789883`. The positive real axis pointed left in 2D and in the default 3D view. Bookmarks are now version 2, and older ones load mirrored so they show the same scene the right way round.
+- **Swedish keyboard** — Fixed in `ce60529`. In the main window, `+` zoomed out and `-` did nothing. The zoom keys now follow the active keyboard layout.
 - **Settings panel** — `Auto Iter` ignored the Windows automation interface that screen readers use. The other check boxes are connected the same way. The labels `Adaptive Res (O)` and `Switch 2D (Space)` are cut off.
 
 ## Review findings
@@ -84,10 +100,10 @@ The review evidence is in `V:\runs\dot-net-and-gpu-mandelbrot\deep-zoom-review--
 
 ## Found during the fixes
 
-- **A log write for every render** — The app writes `last-dispatch.log` whenever a heavy render starts, which means every frame while navigating. In a trace of 288 frames on the busy test machine, a write took 19 ms on average and up to 690 ms. That was more than all other work in the update step. This was already in `b7bb39e`.
+- **A log write for every render** — Fixed in `5650ef3`. The app wrote `last-dispatch.log` whenever a heavy render started, which meant every frame while navigating. In a trace of 288 frames on the busy test machine, a write took 19 ms on average and up to 690 ms. Navigation now writes it once and again when a render has lasted half a second.
 
 ## Next action
 
-Stop writing `last-dispatch.log` for every frame while navigating, see [Found during the fixes](#found-during-the-fixes). Those writes cause the longest frames.
+Run the double-click parts of the desktop check, `main` and `pick3d`, on `feature/smoother-navigation` when the mouse pointer can be borrowed. Then the branch can be merged into `main` after approval.
 
 AMD and Intel drivers, a live tagged release, other window sizes and display scaling, and hands-on use remain unverified. [Further work](ROADMAP.md) is optional.

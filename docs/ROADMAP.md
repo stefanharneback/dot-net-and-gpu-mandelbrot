@@ -20,12 +20,6 @@ The [status page](STATUS.md) names the next check. These proposals can be reques
 
 **Done when** — A user can select each scene, pan, save and reload it without changing its exact center or zoom. Legacy bookmarks still load. Check both the keyboard and settings window if either changes.
 
-## Reuse the reference orbit while navigating
-
-**Scope** — Each pan or zoom step at deep zoom computes a new reference orbit on the CPU. On the RTX 4060 machine that took 76 ms at `1e13×` and 347 ms at `1e28×`, which limits navigation to a few pictures per second. Keep an orbit while the view stays near its reference, pass the offset to [PerturbationShader.cs](../MandelbrotGpu/PerturbationShader.cs), and extend the orbit when the iteration limit grows. Rebasing already covers pixels far from the reference.
-
-**Done when** — Holding a navigation key at `1e20×` gives clearly more pictures per second with images that match a fresh reference. Run the deep zoom tests and the desktop check.
-
 ## Optimize only after measuring
 
 **Scope** — If iteration cost dominates, evaluate a series approximation for Mandelbrot in [PerturbationOrbit.cs](../MandelbrotGpu/PerturbationOrbit.cs) and [PerturbationShader.cs](../MandelbrotGpu/PerturbationShader.cs). Keep the existing path available for comparison and for views where skipping iterations is unsafe.
