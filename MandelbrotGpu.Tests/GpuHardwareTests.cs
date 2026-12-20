@@ -3325,6 +3325,78 @@ public sealed class GpuHardwareTests
     }
 
     [TestMethod]
+    public void R5_DispatchBreadcrumb_IsWrittenOncePerNavigationAndRefreshedForLongRenders()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"MandelbrotGpuR5b-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        string breadcrumbPath = Path.Combine(tempDir, "last-dispatch.log");
+        try
+        {
+            GpuTestRunner.Run((gl, window, _) =>
+            {
+                using var app = new MandelbrotApp { DispatchBreadcrumbPathOverride = breadcrumbPath };
+                app.InitializeHeadless(gl, window);
+                while (app.CurrentPerformanceSettings.Profile != PerformanceProfile.Quality)
+                    app.DispatchTestCommand(SilkKey.N);
+                app.DispatchTestCommand(SilkKey.Number6);
+                PumpUntilSettled(app);
+                Assert.IsTrue(File.ReadAllText(breadcrumbPath).Contains("Status: Completed", StringComparison.Ordinal));
+
+                // Holding a key starts a heavy render in every frame. The log must not be written each time.
+                int beforeNavigation = app.DispatchBreadcrumbWriteCount;
+                app.SetSyntheticHeldKey(SilkKey.D, true);
+                for (int i = 0; i < 60; i++)
+                    app.StepHeadlessFrame(1.0 / 60.0);
+                app.SetSyntheticHeldKey(SilkKey.D, false);
+                int duringNavigation = app.DispatchBreadcrumbWriteCount - beforeNavigation;
+                Assert.IsTrue(duringNavigation is >= 1 and <= 3, $"{duringNavigation} log writes during 60 navigation frames.");
+                Assert.IsTrue(File.ReadAllText(breadcrumbPath).Contains("Status: InProgress", StringComparison.Ordinal));
+
+                PumpUntilSettled(app);
+                string completed = File.ReadAllText(breadcrumbPath);
+                StringAssert.Contains(completed, "Status: Completed");
+                StringAssert.Contains(completed, $"Center: {app.GetHudSnapshot().CenterX:G17}, ");
+
+                // A render that is replaced by a long one gets the long one's view once it has lasted a moment.
+                while (app.CurrentPrecisionMode != PrecisionMode.ForceFP64)
+                    app.DispatchTestCommand(SilkKey.M);
+                app.StepHeadlessFrame(1.0 / 60.0);
+                int beforePan = app.DispatchBreadcrumbWriteCount;
+                app.SetSyntheticHeldKey(SilkKey.D, true);
+                app.StepHeadlessFrame(1.0 / 60.0);
+                app.SetSyntheticHeldKey(SilkKey.D, false);
+                Assert.AreEqual(beforePan, app.DispatchBreadcrumbWriteCount, "A replacing render must not write at once.");
+                var clock = Stopwatch.StartNew();
+                while (app.DispatchBreadcrumbWriteCount == beforePan && app.GetHudSnapshot().IsComputing && clock.Elapsed < TimeSpan.FromSeconds(10))
+                    app.StepHeadlessFrame(1.0 / 60.0);
+                string refreshed = File.ReadAllText(breadcrumbPath);
+                Assert.IsTrue(clock.Elapsed >= TimeSpan.FromMilliseconds(500), $"Refreshed after {clock.ElapsedMilliseconds} ms.");
+                StringAssert.Contains(refreshed, app.GetHudSnapshot().IsComputing ? "Status: InProgress" : "Status: Completed");
+                StringAssert.Contains(refreshed, $"Center: {app.GetHudSnapshot().CenterX:G17}, ");
+            });
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+
+        static void PumpUntilSettled(MandelbrotApp app)
+        {
+            var timeout = Stopwatch.StartNew();
+            do
+            {
+                app.StepHeadlessFrame(1.0 / 60.0);
+                if (!app.GetHudSnapshot().IsComputing && app.CurrentDisplayedFrame is { IsComplete: true })
+                    return;
+                Thread.Sleep(0);
+            } while (timeout.Elapsed < TimeSpan.FromSeconds(20));
+
+            Assert.Fail("The render did not finish.");
+        }
+    }
+
+    [TestMethod]
     public void R6_ComputeMemoryLimit_EnforcesExactFitRejectsOversizedPromptlyAndRetriesTemporaryShortage()
     {
         GpuTestRunner.Run((gl, _, _) =>

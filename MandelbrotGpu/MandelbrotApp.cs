@@ -139,6 +139,8 @@ public sealed class MandelbrotApp : IDisposable
     private bool _wroteDispatchBreadcrumb;
     private bool _hasActiveDispatchBreadcrumb;
     private bool _finalizedDispatchBreadcrumb;
+    private long _dispatchBreadcrumbStaleSince;
+    private const double DispatchBreadcrumbRefreshMs = 500.0;
     private bool _checkedInitialGlHealth;
     private HudSnapshot _hudSnapshot;
     private long _lastActivityTimestamp = Stopwatch.GetTimestamp();
@@ -156,6 +158,8 @@ public sealed class MandelbrotApp : IDisposable
     internal string? ScreenshotOutputDirectoryOverride { get; set; }
 
     internal string? DispatchBreadcrumbPathOverride { get; set; }
+
+    internal int DispatchBreadcrumbWriteCount { get; private set; }
 
     internal bool DetectedInterruptedPreviousRun { get; private set; }
 
@@ -1822,18 +1826,22 @@ public sealed class MandelbrotApp : IDisposable
 
         DispatchPlan plan = _compute.PlanDispatch();
         _activeRecomputeHeavy = plan.TotalPasses > 1 || !plan.UseF32;
-        if (_activeRecomputeHeavy)
+        if (_activeRecomputeHeavy && _hasActiveDispatchBreadcrumb)
         {
-            AppDiagnostics.TryWriteDispatchBreadcrumb("InProgress", BuildDiagnosticSnapshot(), DispatchBreadcrumbPathOverride);
-            _wroteDispatchBreadcrumb = true;
+            // Navigation starts a heavy job every frame, and the file already says InProgress.
+            // Writing it each time made frames hitch, so the view is refreshed only once a job lasts.
+            _dispatchBreadcrumbStaleSince = now;
+        }
+        else if (_activeRecomputeHeavy)
+        {
+            WriteDispatchBreadcrumb("InProgress");
             _hasActiveDispatchBreadcrumb = true;
             _finalizedDispatchBreadcrumb = false;
         }
         else if (_hasActiveDispatchBreadcrumb)
         {
-            AppDiagnostics.TryWriteDispatchBreadcrumb("Cancelled", BuildDiagnosticSnapshot(), DispatchBreadcrumbPathOverride);
+            WriteDispatchBreadcrumb("Cancelled");
             _hasActiveDispatchBreadcrumb = false;
-            _wroteDispatchBreadcrumb = true;
             _finalizedDispatchBreadcrumb = false;
         }
 
@@ -1857,8 +1865,22 @@ public sealed class MandelbrotApp : IDisposable
         }
     }
 
+    private void WriteDispatchBreadcrumb(string status)
+    {
+        AppDiagnostics.TryWriteDispatchBreadcrumb(status, BuildDiagnosticSnapshot(), DispatchBreadcrumbPathOverride);
+        DispatchBreadcrumbWriteCount++;
+        _wroteDispatchBreadcrumb = true;
+        _dispatchBreadcrumbStaleSince = 0;
+    }
+
     private void StepRecomputeFractal(double frameBudgetMs = MandelbrotCompute.DefaultFrameBudgetMs)
     {
+        if (_dispatchBreadcrumbStaleSince != 0 && _hasActiveDispatchBreadcrumb &&
+            Stopwatch.GetElapsedTime(_dispatchBreadcrumbStaleSince).TotalMilliseconds >= DispatchBreadcrumbRefreshMs)
+        {
+            WriteDispatchBreadcrumb("InProgress");
+        }
+
         HeightFieldFrame? frame = _compute.StepCompute(frameBudgetMs);
         if (frame == null)
             return;
@@ -1880,9 +1902,8 @@ public sealed class MandelbrotApp : IDisposable
 
         if (_activeRecomputeHeavy || _hasActiveDispatchBreadcrumb)
         {
-            AppDiagnostics.TryWriteDispatchBreadcrumb("Completed", BuildDiagnosticSnapshot(), DispatchBreadcrumbPathOverride);
+            WriteDispatchBreadcrumb("Completed");
             _hasActiveDispatchBreadcrumb = false;
-            _wroteDispatchBreadcrumb = true;
         }
 
         _metricsTracker.OnJobPublished(
