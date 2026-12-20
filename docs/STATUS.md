@@ -1,10 +1,10 @@
 # Project status
 
-**2026-12-20 · The branch `feature/smoother-navigation` makes deep navigation smoother and fixes the mirrored view, the Swedish `+` and `-` keys and a navigation speed that depended on the frame rate.** It is pushed, every test and the [desktop check](#desktop-check) passed on the last fix, and it waits for approval to be merged into `main`. Mandelbrot and Julia deep zoom has been in `main` since 2026-12-18.
+**2026-12-20 · Smoother deep navigation is in `main`, with fixes for the mirrored view, the Swedish `+` and `-` keys and a navigation speed that depended on the frame rate.** Every test and the [desktop check](#desktop-check) passed on the last fix. Mandelbrot and Julia deep zoom has been in `main` since 2026-12-18.
 
 ## Which version is here?
 
-Deep zoom came into `main` on 2026-12-18 as a fast-forward of the branch `feature/deep-zoom-perturbation`, which started from `b7bb39e`. That commit added the original brief. The branch `feature/smoother-navigation` adds nine commits on top of `main` at `4b44b36`. To check what you have, run these read-only commands at the repository root.
+Deep zoom came into `main` on 2026-12-18 as a fast-forward of the branch `feature/deep-zoom-perturbation`, which started from `b7bb39e`. That commit added the original brief. On 2026-12-20 `main` was fast-forwarded to `feature/smoother-navigation`, ten commits on top of `4b44b36`. To check what you have, run these read-only commands at the repository root.
 
 ```powershell
 git status --short --branch --untracked-files=all
@@ -12,7 +12,7 @@ git log --oneline 4b44b36..HEAD
 git ls-files -- MandelbrotGpu/DeepView.cs MandelbrotGpu/PerturbationOrbit.cs MandelbrotGpu/KeyboardLayout.cs MandelbrotGpu.Tests/DeepZoomTests.cs
 ```
 
-On the branch, expect **four paths** from the last command. On `main` before the merge, `KeyboardLayout.cs` is missing. If more is missing, update your copy before resuming.
+Expect **four paths** from the last command. If any are missing, update your copy of `main` before resuming.
 
 ## Verified baseline
 
@@ -117,6 +117,6 @@ The review evidence is in `V:\runs\dot-net-and-gpu-mandelbrot\deep-zoom-review--
 
 ## Next action
 
-Merge `feature/smoother-navigation` into `main` once the owner approves. After that, the [settings panel](#found-during-the-check) findings are the next open problem.
+Fix the [settings panel](#found-during-the-check) findings: connect the check boxes to the Windows automation interface and make the cut-off labels fit. The merged branches `feature/deep-zoom-perturbation` and `feature/smoother-navigation` are still on GitHub. Deleting them needs the owner's approval.
 
 AMD and Intel drivers, a live tagged release, other window sizes and display scaling, and hands-on use remain unverified. [Further work](ROADMAP.md) is optional.
